@@ -1,188 +1,202 @@
 # Lios — Design
 
 Status: draft, 2026-12-26. Architecture: what the server is, what connectors and AI
-backends are, and what the mobile app does.
+backends are, what the mobile app does, and how history is kept.
+Where this differs from [requirements.md](requirements.md), requirements.md wins.
 
 ## Product context
 
-The app has these sections, all fed from a self-hosted backend server:
+One owner, one server, one iPhone app. Open the app for 30 seconds and know: car status,
+financial gain or loss, anything down, weight trend, solar production, new mail per
+category, and AI usage. Sections arrive in slices, starting with AI usage.
 
-| Section    | Data                                                                                      | Likely source                                   |
-|------------|-------------------------------------------------------------------------------------------|-------------------------------------------------|
-| Daily      | important calendar events, important mail, new Paperless documents, OpenRouter / Codex / Claude usage and balance | calendar, mail, document archive, provider APIs, local CLI logs |
-| Finance    | cash and investment values with a trend                                                  | banks and brokers                   |
-| Health     | weight, absolute value and trend                                                          | Apple Health                                     |
-| News       | AI-personalized feed, summarized articles, read flags, send to bookmarks, auto-pruning      | news feeds + LLM + bookmark service                      |
-| Monitoring | infrastructure status                                                                     | infrastructure, energy, vehicle                        |
-| Voice      | button into a voice assistant                                                     | voice assistant                            |
+| Section       | Data                                                                 | Source |
+|---------------|----------------------------------------------------------------------|--------|
+| AI usage      | used and remaining per limit with reset time; spend today/month; prepaid balance | provider APIs (OpenRouter, Claude), LiteLLM |
+| Car           | battery/range, charging, unlocked/open, location                     | Home Assistant (first); direct car connector later |
+| Solar         | production                                                           | Home Assistant |
+| Finance       | investment change and net worth change, separately, today/month     | banks and brokers (automatic fetch, unofficial APIs/scraping OK) |
+| Health        | weight and trend                                                     | Apple Health, read on the phone |
+| Infrastructure| host/VM down, service unreachable, backup failed/overdue, disk       | monitoring sources |
+| Mail          | new since last read by category; opening marks read                  | mail MCP server |
+| Calendar      | today and tomorrow                                                   | calendar MCP server |
+| Documents     | new count with action items highlighted                              | document archive MCP server |
+| News          | AI-prefiltered feed from a stored custom prompt                      | news feeds + AI backend |
 
-All data is pre-processed on the backend server and pushed to the phone.
+## Constraints that shape the architecture
 
-That fixes the split. The server is where collection, normalization, AI
-processing and state live; the app displays a snapshot and receives pushes.
+- **Reachable over VPN only.** Nothing is exposed publicly: no public Ingress, no
+  tunnel, no public DNS. The app and the server talk HTTPS/JSON over the VPN/LAN.
+- **No push notifications.** The server never calls APNs. The app pulls on open and
+  on pull-to-refresh; data is at most 15 minutes old on the server side.
+- **No background upload from the app.** Phone-only data (Apple Health) is uploaded
+  when the app is opened; the app catches up after being offline or off the VPN.
+- **One outside write:** marking mail as read. Every other connector is read-only.
+- **Plugins are first-party.** Connectors are Rust code compiled into the server.
+  No third-party runtime, no WASM, no manifest interpreter.
+- **Data stays home.** Mail, documents and finance are processed by local models only.
 
 ## Architecture at a glance
 
 ```
-  external sources            home server (Rust, container)                 iPhone (Swift)
-  ─────────────────           ─────────────────────────────                 ───────────────
-  Gmail, Calendar   ──┐       ┌──────────────────────────┐
-  Paperless         ──┤ MCP   │ connectors              │
-  OpenRouter/Claude ──┤ HTTP  │  MCP client / Rust HTTP  │
-  Banks, brokers    ──┼──────▶│  sync + actions          │
-  Infrastructure    ──┤       ├──────────────────────────┤   HTTPS/JSON    ┌─────────────┐
-  Apple Health      ──┘       │ store: items, state      │◀───────────────▶│ generic app │
-                              │ scheduler, vault         │   APNs push     │ (renders by │
-  local MCP / Hermes ◀────────│ processors ─▶ AI backends│────────────────▶│  item kind) │
-                              │ API for the app          │                 └─────────────┘
+  external sources            home server (Rust, container)               iPhone (Swift)
+  ─────────────────           ─────────────────────────────               ───────────────
+  OpenRouter / Claude  ──┐    ┌──────────────────────────┐
+  LiteLLM (Codex)      ──┤    │ connectors               │
+  Home Assistant       ──┼───▶│  native Rust HTTP        │
+  mail/calendar/docs   ──┤    │  MCP client              │
+  banks, brokers       ──┤    ├──────────────────────────┤
+  monitoring, news     ──┤    │ append-only history      │◀───────────────▶  HTTPS/JSON
+  AI backends          ──┘    │ scheduler (15 min)       │   over VPN/LAN    (pull only)
+                              │ API (bearer token)       │
                               └──────────────────────────┘
-                                   │
-                                   ▼
-                         hermes, claude-code, codex,
-                         opencode, local/cloud models
+                                   ▲
+                                   │ POST uploads (weight, health)
+                              iPhone app
 ```
 
-- **Server** — Rust, runs as a container on the home server. Owns storage, scheduling,
-  credentials, processing, push and the API the app talks to.
-- **Connectors** — pull data from one external source (and optionally write back an
-  action). No UI, no HTTP routes, no direct store or credential access.
-- **Processors / AI backends** — core code asks the questions; backends run the prompts
-  on existing harnesses or model APIs.
-- **App** — Swift, generic. It knows the server's item kinds, not the connectors; it
-  renders items by kind and falls back to a generic view for unknown kinds.
+- **Server** — Rust, runs as a container on the home server (k3s in practice). Owns
+  storage, scheduling, credentials and the API the app talks to.
+- **Connectors** — pull data from one external source (and optionally write back a
+  declared action). No UI, no HTTP routes, no direct store or credential access.
+- **Processors / AI backends** — core code asks the questions; backends run the
+  prompts on existing harnesses or model APIs.
+- **App** — Swift. Renders the server's sections, reads the latest values, shows when
+  they were fetched, and uploads phone-only data.
 
 ## Connectors
 
-A connector turns one external source into a stream of upserts and deletes in the
-server's item model. It is polled by the server on a schedule, gets an opaque per-account
-cursor for incremental syncs, and is stateless between runs apart from a small key/value
-scratch area. Connectors may also declare **actions** (write-back into the external
-system), see below.
+A connector turns one external source into normalized values. It is polled by the
+server on a schedule, gets an HTTP client that injects the account's credential and
+enforces a host allowlist, and keeps no store access. Connectors may also declare
+**actions** (write-back into the external system), see below.
 
-First party only: no third-party connectors are planned, so there is no sandboxed plugin
-runtime (no WASM, no manifest interpreter). Connectors are Rust code in the server
-workspace, with two implementations behind one trait.
-
-### Two implementations
+### Implementation paths
 
 | Source | Fetch path | Why |
 |---|---|---|
+| AI usage: OpenRouter, Claude | **native Rust HTTP connector** | no MCP exists; numbers must be fetched deterministically |
+| AI usage: Codex via LiteLLM | **native Rust HTTP connector** (LiteLLM `/user/daily/activity`) | only traffic routed through LiteLLM is visible; no limit percentages |
+| Home Assistant (car, solar) — later slice | **native Rust HTTP connector** | car and solar arrive together; car must not be tied to HA |
 | Mail, documents, calendar | **MCP client** of existing MCP servers | reuses maintained integrations; `mark_read` is a tool call |
-| Hermes integration (notes) | **MCP client** | Hermes already speaks MCP |
-| AI usage (OpenRouter/Claude/Codex), finance, monitoring, news feeds | **native Rust HTTP connector** | no MCP exists; numbers must be fetched deterministically |
+| Notes (Hermes) | **MCP client** | Hermes already speaks MCP |
+| Finance, monitoring, news feeds | **native Rust HTTP connector** | no MCP exists |
 | Classification, summaries, importance, ranking | not a connector — `AiBackend` | the only place a model belongs |
 
 **MCP client connector** (`McpConnector`): a configuration entry + small mapping code —
 MCP endpoint (streamable HTTP), the tool that lists items for the kind, the tool that
-performs an action, and a mapping from the tool's output to a core item kind. The core
-schedules it, validates and stores results, and checks for staleness like any other
-connector. Caveat: MCP tools are designed for agent context (pagination, truncation and
-fields vary per server), so an MCP server may need a tool added or output adjusted to
-expose stable message ids, full bodies and cursors — that is an MCP-server change, not a
-new connector.
+performs an action, and a mapping from the tool's output to a core item kind. MCP tools
+are designed for agent context, so an MCP server may need a tool added or output
+adjusted to expose stable ids, full bodies and cursors.
 
-**Rust HTTP connector**: implements the trait directly.
+**Native Rust connector**: implements the trait directly. If many connectors end up
+"GET url, map JSON", add a `RestSource` builder to the SDK — code, not a config format.
 
-### Why not "Hermes agent runs the routine and pushes into the server"
+### Why not "an agent runs the routine and pushes into the server"
 
 Rejected as the default for fetched data:
 
-- **Numbers must not pass through a model.** A finance balance or usage limit pulled by
-  an agent and forwarded as JSON is data a model has touched for no reason. LLM work
-  belongs after collection (classification, summaries).
-- **Silent failure.** A missed agent cron leaves data stale with nobody flagging it; the
-  server would need a validated ingest API plus per-source heartbeat/expected interval to
-  show staleness — a subsystem Hermes does not give you.
-- **Two owners everywhere.** Hermes cron and the Lios scheduler, two credential stores,
-  two retry policies. One source, one fetch owner.
-- **Write-back in the agent path.** Tap a mail → mark read → an agent turn → tools is
-  minutes of latency and LLM flakiness on a click. Direct tool/API call only.
+- **Numbers must not pass through a model.** An LLM work belongs after collection.
+- **Silent failure.** A missed agent cron leaves data stale with nobody flagging it;
+  the server has per-source heartbeat/staleness instead.
+- **Two owners everywhere.** One source, one fetch owner.
+- **Write-back latency.** Tapping a mail to mark it read is a direct tool/API call.
 
-If a source genuinely can only be reached by an agent routine, it becomes a **push
-connector**: a validated ingest endpoint (`POST /v1/ingest/{connector}` with kind schema),
-an expected interval, and a heartbeat, so staleness is visible. Last resort, not the
-pattern.
+If a source genuinely can only be reached by an agent routine, it becomes a validated
+ingest endpoint with an expected interval and a heartbeat so staleness is visible.
+Last resort, not the pattern.
+
+### Home Assistant connector (later slice)
+
+Car and solar come from Home Assistant, read only. The connector reads entity states
+and long-term statistics over the HA HTTP API. Car data (battery/range, charging,
+unlocked/open, location) is a separate kind from the HA transport so a direct car
+connector can replace it later without touching the app or the API. If HA entities
+are unavailable (e.g. car entities stale), the source is reported as failed/stale,
+not zero.
+
+### AI usage connectors (slice 1)
+
+| Provider | Endpoint | Notes |
+|---|---|---|
+| OpenRouter | `GET https://openrouter.ai/api/v1/credits`, `GET .../api/v1/key` | normal API key. Credits: `total_credits`, `total_usage` → prepaid balance. Key: `limit`, `limit_remaining`, `limit_reset`, `usage_daily/weekly/monthly` (this key only). Account spend per day/month is derived from the difference of `total_usage` between snapshots; shown as approximate with the baseline time when there is no snapshot at the period boundary. |
+| Claude | `GET https://api.anthropic.com/api/oauth/usage` + `anthropic-beta: oauth-2025-04-20` | undocumented endpoint, may change. Windows `five_hour`, `seven_day` (+ optional per-model weeks): `utilization` (fraction 0..1, values > 1 treated as percent), `resets_at`; `extra_usage` if enabled. **No login handling in slice 1**: the connector reports "not connected" until a later slice adds credential storage. The parser is built and tested against fixtures. Never reuses another program's login. |
+| Codex via LiteLLM | `GET {LITELLM_BASE_URL}/user/daily/activity?start_date=..&end_date=..` | own custom key from env; the key must be allowed to read `/user/daily/activity`. Counts requests/tokens for `chatgpt/*` models per day; only traffic routed through LiteLLM. No limit percentages (out of scope). 401/403 are stored as a failed snapshot naming the endpoint. |
+
+Every source in the API carries a status so the app never renders missing data as zero:
+
+- `ok` — fetched within the staleness window (default 30 min, 2× the 15 min schedule)
+- `stale` — last successful snapshot is older than the window
+- `failed` — last attempt failed; last good values are still included with their own
+  `fetched_at`, plus `error` and `last_attempt_at`
+- `not_connected` — the connector has no credentials (e.g. Claude)
+- `pending` — no attempt recorded yet
 
 ### Trait and layout
 
 ```
 lios/                    (Cargo workspace)
-  crates/core/           store, scheduler, vault, API, push, processors
-  crates/connector-sdk/  Connector trait, SyncCtx, item types, helpers
-  crates/connectors/     mcp (config-driven), openrouter, claude, codex,
-                         finance, infrastructure, ...
+  crates/connector-sdk/  Connector trait, values, errors, HTTP helper
+  crates/connectors/     openrouter, claude, litellm-codex, (later: mcp, homeassistant, ...)
+  crates/server/         store, scheduler, API
+  app/ios/               SwiftUI app
+  k8s/                   generic manifests (no public Ingress)
 ```
 
 ```rust
 #[async_trait]
 pub trait Connector: Send + Sync {
-    fn id(&self) -> &'static str;
-    fn kinds(&self) -> &'static [&'static str];      // e.g. ["mail.message"]
-    fn auth(&self) -> &'static [AuthSpec];           // what accounts need
-    fn default_schedule(&self) -> Duration;
-    fn actions(&self) -> &'static [ActionSpec];      // e.g. ["mail.mark_read"]
-
-    async fn sync(&self, ctx: &SyncCtx, account: &Account, cursor: Option<&str>)
-        -> Result<SyncOutput, SyncError>;
-
-    async fn perform(&self, ctx: &SyncCtx, account: &Account, action: &ActionRequest)
-        -> Result<ActionOutput, ActionError>;
+    fn id(&self) -> &'static str;                    // "openrouter"
+    fn provider(&self) -> &'static str;              // "openrouter" | "claude" | "codex"
+    fn connection(&self) -> ConnectionStatus;        // Ready | NotConnected(detail)
+    async fn fetch(&self, http: &reqwest::Client, now: DateTime<Utc>)
+        -> Result<ProviderValues, ConnectorError>;
 }
 ```
 
-`SyncCtx` is the host surface: an HTTP client that injects the account's credential,
-enforces a declared host allowlist and rate limit; per-account KV for cursors/ETags;
-`now`; logger. Credentials live in the core vault, never in connector code or logs.
+`fetch` is read-only and idempotent. The server records every attempt in the history;
+one attempt never overwrites another. Credentials come from environment/secret
+configuration in the server, never from connector code, and are never logged.
 
-Boundary rule: connectors depend only on `connector-sdk`, never on `core`. The SDK exposes
-serializable data and named host capabilities only, which also leaves the door open for a
-future out-of-process runtime behind the same trait.
-
-Core owns scheduling, retries, timeouts. `sync` is idempotent: upserts/deletes keyed by
-`(connector, account, kind, external_id)`. If many connectors end up "GET url, map JSON",
-add a `RestSource` builder to the SDK — code, not a config format.
+Boundary rule: connectors depend only on `connector-sdk`, never on `server`. That
+leaves the door open for a future out-of-process runtime behind the same trait.
 
 ### Actions (write-back)
 
-Some interactions must reach the outside world: reading a mail marks it read in Gmail;
-sending an article to a bookmark service; dismissing. Flow:
-
-1. The app writes **user state** locally (read, dismissed) — local state is the source of
-   truth and applies immediately.
-2. If the item's connector declares the matching action, the core enqueues it.
-3. The connector's `perform` executes it (MCP tool call or HTTP), with retry/backoff.
-4. The item records the outcome (`pending` / `done` / `failed`) so the app can show
-   "not yet written back" when the external system is unreachable.
-
-Connectors read item data and perform declared actions; user state is core-owned.
+Only one action in v1: marking mail as read. The app writes user state locally; the
+core enqueues the action; the connector's `perform` executes it (MCP tool call) with
+retry/backoff; the item records `pending` / `done` / `failed` so the app can show
+"not yet written back". User state is core-owned.
 
 ### Who owns what
 
-| Concern                       | Owner                                                     |
-|-------------------------------|-----------------------------------------------------------|
-| OAuth flows, API keys, tokens | core vault. Connectors never see secrets.                 |
-| Scheduling, retries, timeouts | core scheduler (fixed min interval, per-connector caps)   |
-| Outbound HTTP                 | host-proxied: credential injection, allowlist, rate limit |
-| Storage, dedup, history       | core store, keyed by `(connector, account, kind, external_id)` |
-| Cursors, ETags                | connector KV (small, size-limited, NOT a data store)      |
-| Item schema                   | core; connectors produce core kinds                        |
-| User state (read, dismissed, pinned, bookmark "sent") | core; connectors never write it |
-| Classification, summaries     | core processors (AI), stored as derived data              |
+| Concern | Owner |
+|---|---|
+| Login/API keys/tokens | server configuration / secret store. Connectors never see secrets from disk. |
+| Scheduling, retries, timeouts | core scheduler (15 min, per-connector cap) |
+| Outbound HTTP | host-proxied: credential injection, allowlist |
+| Storage, dedup, history | core store; history is append-only |
+| Cursors, ETags | connector KV (small, not a data store) |
+| Item schema | core; connectors produce core kinds |
+| User state (read, dismissed, pinned) | core; connectors never write it |
+| Classification, summaries | core processors (AI), stored as derived data |
 
 ## Data model
 
 Item kinds owned by the core. Connectors produce these; the app renders them.
 
-| Kind                | Key fields                                                 | Feeds             |
-|---------------------|------------------------------------------------------------|-------------------|
-| `mail.message`      | subject, from, received_at, snippet                        | Daily             |
-| `calendar.event`    | title, start, end, all_day, location, calendar             | Daily             |
-| `document`          | title, source (paperless), added_at, url                   | Daily             |
-| `ai.usage`          | provider (`openrouter`/`claude`/`codex`), window, used, limit, balance_remaining | Daily |
-| `finance.balance`   | institution, label, value, currency, as_of | Finance |
-| `health.measurement`| metric (`weight`), value, unit, measured_at                | Health            |
-| `infra.status`      | target, state, summary, checked_at | Monitoring |
-| `news.article`      | title, source, url, published_at                           | News              |
+| Kind | Key fields | Feeds |
+|---|---|---|
+| `ai.usage` | provider, windows (label, used/remaining, reset), balance, spend, requests/tokens | AI usage |
+| `car.status` | battery, range, charging, locked/open, location | Car |
+| `solar.production` | current production, unit | Solar |
+| `finance.balance` | institution, label, value, currency, as_of | Finance |
+| `health.measurement` | metric (`weight`), value, unit, measured_at | Health |
+| `infra.status` | target, state, summary, checked_at | Monitoring |
+| `mail.message` | subject, from, received_at, snippet, bucket | Mail |
+| `calendar.event` | title, start, end, all_day, location | Calendar |
+| `document` | title, source, added_at, url | Documents |
+| `news.article` | title, source, url, published_at | News |
 
 Common envelope: `id`, `kind`, `connector`, `account`, `external_id`, `observed_at`,
 `payload` (JSON validated against the kind's schema).
@@ -190,123 +204,109 @@ Common envelope: `id`, `kind`, `connector`, `account`, `external_id`, `observed_
 Three layers on an item:
 
 - **Collected** — envelope + payload, written only by connectors.
-- **Derived** — processor output attached to the item: `bucket`
-  (`important` / `newsletter` / `fyi` / `actionable`), `summary`, `model`, `derived_at`.
-  Recomputable, never written by connectors.
+- **Derived** — processor output: `bucket` (important / actionable / fyi /
+  newsletter), `summary`, `model`, `derived_at`. Recomputable.
 - **User state** — `read_at`, `dismissed_at`, action outcomes. Core-owned.
 
-Unknown kinds are not an error: the app renders the envelope (title, time, payload
-key-values) generically, so a new kind ships without an App Store release.
+Unknown kinds are not an error: the app falls back to a generic view.
 
-### Daily view as an aggregate
+## History store and recap
 
-The Daily view does not list every new item. It groups unread items by derived bucket:
+- The server stores data locally in SQLite on a persistent volume. History is
+  **append-only**: snapshot rows are inserted on every attempt and database triggers
+  reject `UPDATE` and `DELETE`, so values are kept, never overwritten.
+- History is collected from the first release of each connector, not added when the
+  recap is built. Daily values (balances, weight, solar production, usage and spend,
+  counts) are kept permanently.
+- The AI usage slice stores every fetch attempt (outcome, error, normalized values,
+  timestamp). Derived spend per day/month is computed from `total_usage` at snapshot
+  boundaries, with the baseline timestamp and an `approximate` flag returned.
+- The recap (per month and per year) reads this history:
 
-```
-3 unseen newsletter · 1 important · 2 fyi · 4 events · 2 new documents
-```
+| Area | Shows | Stored for it |
+|---|---|---|
+| Money | net worth, investment gain/loss, AI spend | daily balances, investment values, spend |
+| Health and energy | weight trend, solar production | weight measurements, daily production |
+| Car | distance driven, charging | daily odometer reading, charging sessions or energy |
+| Activity | mails, documents, events counted | daily counts per category (counts, not content) |
 
-Tapping a bucket shows those items; opening one sets `read_at` immediately and enqueues
-`mail.mark_read` on the connector, which marks it read in Gmail. Reading marks read both
-locally and externally, asynchronously.
+- The database file on the persistent volume is what backup/restore covers.
+- The server exposes history for the app and future recap, e.g.
+  `GET /v1/ai-usage/history?provider=…&limit=…`.
+
+## Phone-only data (app upload)
+
+Apple Health and weight exist only on the phone, so the app uploads them:
+
+- `POST /v1/uploads/{kind}` with a bearer token and a batch of measurements keyed by
+  a stable client id (e.g. HealthKit sample UUID), so re-uploads are idempotent
+  (upsert keyed by `(kind, client_id)`) and duplicates are ignored.
+- The app keeps a local high-water mark of what it has uploaded and catches up after
+  being offline or off the VPN. Opening the app always triggers a catch-up.
+- A one-time backfill of past history uses the same endpoint.
+- Uploads cannot be relied on to run in the background; the server therefore treats
+  health data as fresh when the app recently uploaded and stale otherwise.
+
+## API
+
+HTTPS/JSON, reached over VPN/LAN only, authenticated with a bearer token from the
+server's environment (`LIOS_APP_TOKEN`). Every request except `/healthz` needs
+`Authorization: Bearer <token>`.
+
+- `GET /healthz`
+- `GET /v1/ai-usage/latest` — for every provider: `status`, `fetched_at`,
+  `last_attempt_at`, `error`, `values` (windows, balance, spend, requests/tokens),
+  `derived` (OpenRouter account spend today/month with baseline and approximate flag).
+- `GET /v1/ai-usage/history?provider=…&limit=…` — append-only snapshot history.
+- Later slices: `GET /v1/items?kind=…`, `POST /v1/items/{id}/read`, uploads, actions.
+
+The app shows `fetched_at` (when the values were fetched), `generated_at`, and turns a
+source visibly stale or failed instead of showing zero or hiding it.
 
 ## AI: processors and backends
 
 No custom agent harness. Lios sends one schema-constrained request and consumes a
-validated JSON answer; the harness (or model API) does the rest.
+validated JSON answer.
 
-- **Processors** are core code defining what to ask: `mail.classify`
-  (bucket + confidence), `mail.summarize`, `news.summarize`, `news.rank`. They run after
-  connector syncs and on demand; output is derived data. They batch (e.g. 50 mails in one
-  request → JSON array out) to keep startup and token cost low.
-- **AI backends** are thin adapters implementing the request/response contract:
+- **Processors**: `mail.classify`, `mail.summarize`, `news.summarize`, `news.rank`;
+  output is derived data; they batch.
+- **AI backends**:
 
 ```rust
 #[async_trait]
 pub trait AiBackend: Send + Sync {
-    fn id(&self) -> &'static str;          // "hermes", "claude-code", "opencode", ...
-    fn capabilities(&self) -> Capabilities; // structured output, context size
+    fn id(&self) -> &'static str;
+    fn capabilities(&self) -> Capabilities;
     async fn complete(&self, req: &AiRequest) -> Result<AiResponse, AiError>;
 }
-// AiRequest  { task, prompt, output_schema: JSONSchema } -> AiResponse { json, usage }
 ```
 
-Backends, in order of arrival:
-
-1. **Hermes** (first) — through a Hermes agent or its API (transport TBD, see open
-   questions).
-2. **claude-code**, **codex**, **opencode** — non-interactive CLI invocations
-   (`claude -p --output-format json`, `codex exec`, `opencode run`) in an empty working
-   directory with no tool/data access; all input comes in the prompt.
-3. **openai-compatible** — one HTTP adapter covering local (Ollama/llama.cpp) and cloud
-   (OpenRouter, Anthropic-compatible endpoints) via base URL + key.
-
-Every request names a JSON Schema; the processor validates the reply and retries once on
-malformed output. Routing is configuration per task (`mail.classify → hermes`,
-`news.summarize → local`), so swapping backends never touches processors. Harnesses are
-installed on the host while the server runs in a container — either the binary is in the
-image or a small host bridge exposes harnesses over HTTP.
-
-## Configuration (example)
-
-Connector metadata lives in Rust / `McpConnector` config, not in a manifest format.
-Accounts, schedules and AI task routing are configuration:
-
-```toml
-[connectors.gmail]
-impl = "mcp"                   # MCP client connector
-endpoint = "http://mcp-host:PORT/mcp"
-tools = { sync = "list_messages", mark_read = "mark_read" }
-schedule = "every 15m"
-account = "personal"
-
-[connectors.openrouter]
-impl = "openrouter"            # native Rust connector
-schedule = "every 15m"
-account = "default"
-
-[tasks.mail.classify]
-backend = "hermes"
-
-[tasks.mail.summarize]
-backend = "local"
-```
+Backends in order of arrival: Hermes, then CLI harnesses (`claude-code`, `codex`,
+`opencode`) in an empty working directory, then an OpenAI-compatible HTTP adapter for
+local and cloud models. Routing is configuration per task; mail, documents and finance
+never route to a cloud model. News may.
 
 ## Server components
 
-- **store** — items, derived data, user state, actions queue, accounts; SQLite to start;
-  daily snapshots for trend series (finance, health).
-- **scheduler** — polls connectors, backoff on failures, runs processors after syncs,
-  drains the action queue, flags stale sources.
-- **vault** — OAuth tokens, API keys, MCP server credentials; only core and the
-  host-proxied HTTP client touch it.
-- **API** — HTTPS/JSON for the app: `GET /v1/items?kind=…&bucket=…&since=…`,
-  `POST /v1/items/{id}/read`, `POST /v1/items/{id}/dismiss`, account setup, connector
-  health.
-- **push** — APNs. The transport (direct APNs from the server
-  vs. a relay) is open.
+- **store** — append-only snapshot/history in SQLite on a persistent volume.
+- **scheduler** — snapshots every 15 minutes (configurable), records failures, flags
+  stale sources.
+- **configuration** — environment variables (no secret values in the image or repo):
+  bearer token, provider keys, LiteLLM base URL/key, bind address, DB path, intervals.
+- **API** — JSON endpoints for the app, bearer-token authenticated.
+- No push component: there is no APNs integration.
 
 ## Open questions
 
-To answer before requirements are frozen:
+From requirements.md, still open:
 
-1. **Downtime coupling.** Is it acceptable that Lios mail/calendar/paperless data is
-   stale while an MCP server or Hermes is down? This decides whether MCP-client fetching
-   is adequate for Daily.
-2. **MCP tool surface.** Does the `mail` MCP server expose message id, sender, subject,
-   full body, and a mark-read tool, or only agent-summarized views? If the latter, the
-   MCP server needs a tool added.
-3. **Read semantics.** Mark read = direct tool call only, or occasionally agent
-   judgment? (Proposed: direct only; judgment belongs to classification.)
-4. **Hermes transport.** Is Hermes callable as an HTTP API from the container, or only as
-   CLI/host process? Decides whether the first `AiBackend` is HTTP or a subprocess bridge.
-
-Design questions still open:
-
-- Item-kind schemas and the `mail.classify` bucket definitions — settle before the first
-  processor.
-- Push transport from a home server to iOS, and how the app reaches the server outside
-  the home network.
-- Prompt/response format per harness and how to validate structured output cheaply.
-- Trend series as daily snapshots + raw items (leaning) vs. on-demand aggregation.
-- Whether processors can be declared per connector or stay purely core.
+1. Is automatic access possible for each bank and broker? Not checked.
+2. May calendar data leave the home? Assumed local only until decided.
+3. News sources.
+4. How the app authenticates to the server inside the VPN — this slice uses a bearer
+   token from env; whether to add per-device tokens or mTLS later is open.
+5. Whether stale mail/calendar data is acceptable while an MCP server or Hermes is down.
+6. Whether the mail MCP server exposes stable ids, full body and a mark-read tool.
+7. Hermes transport: HTTP API from the container or CLI/host bridge.
+8. Claude connector login handling and credential storage (later slice); the endpoint
+   is undocumented and may change.

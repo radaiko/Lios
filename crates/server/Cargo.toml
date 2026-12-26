@@ -1,0 +1,26 @@
+[package]
+name = "lios-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "lios-server"
+path = "src/main.rs"
+
+[dependencies]
+lios-connector-sdk = { path = "../connector-sdk" }
+lios-connectors = { path = "../connectors" }
+axum.workspace = true
+chrono.workspace = true
+reqwest.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+http-body-util = "0.1"
+tower = { version = "0.5", features = ["util"] }
