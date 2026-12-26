@@ -76,7 +76,7 @@ enforces a host allowlist, and keeps no store access. Connectors may also declar
 | Source | Fetch path | Why |
 |---|---|---|
 | AI usage: OpenRouter, Claude | **native Rust HTTP connector** | no MCP exists; numbers must be fetched deterministically |
-| AI usage: Codex via LiteLLM | **native Rust HTTP connector** (LiteLLM `/user/daily/activity`) | only traffic routed through LiteLLM is visible; no limit percentages |
+| AI usage: Codex | **native Rust HTTP connector** (OAuth login + `GET /backend-api/wham/usage`; optional LiteLLM `/user/daily/activity` for history traffic counts) | own ChatGPT login, never another tool's auth file; limits come from the usage endpoint, traffic counts from LiteLLM |
 | Home Assistant (car, solar) — later slice | **native Rust HTTP connector** | car and solar arrive together; car must not be tied to HA |
 | Mail, documents, calendar | **MCP client** of existing MCP servers | reuses maintained integrations; `mark_read` is a tool call |
 | Notes (Hermes) | **MCP client** | Hermes already speaks MCP |
@@ -121,7 +121,8 @@ not zero.
 |---|---|---|
 | OpenRouter | `GET https://openrouter.ai/api/v1/credits`, `GET .../api/v1/key`, `GET .../api/v1/activity` | normal API key for credits/key; management key (`OPENROUTER_MANAGEMENT_KEY`) only for `/activity`. Credits: `total_credits`, `total_usage` → prepaid balance. Key: `limit`, `limit_remaining`, `limit_reset`, `usage_daily` (today). Account spend today is derived from the difference of `total_usage` between snapshots; shown as approximate with the baseline time when there is no snapshot at the period boundary. `/activity` rows (date, model, endpoint_id, requests, prompt_tokens, completion_tokens, usage) cover the last 30 completed UTC days (today excluded); requests are summed per day and upserted into the per-day history so month/year recap keeps days that drop out of the window. Week = last 7 completed UTC days, month = current UTC calendar month (marked incomplete if the month's first days are missing). Without the management key or on 401/403 the request counts show "needs management key", never 0; the other values keep working. |
 | Claude | `GET https://api.anthropic.com/api/oauth/usage` + `anthropic-beta: oauth-2025-04-20` | undocumented endpoint, may change. Windows `five_hour`, `seven_day` (+ optional per-model weeks): `utilization` is a **percentage** (live endpoint observed 5.0 and 14.0 for 5% and 14%; values are clamped to 0..100, never scaled), `resets_at`; `extra_usage` if enabled. Reset times are shown as the provider reports them. **No login handling in slice 1**: the connector reports "not connected" until a later slice adds credential storage. The parser is built and tested against fixtures. Never reuses another program's login. |
-| Codex via LiteLLM | `GET {LITELLM_BASE_URL}/user/daily/activity?start_date=..&end_date=..&page=N` | own custom key from env; the key must be allowed to read `/user/daily/activity`. Numbers live in `results[].breakdown.models.<name>.metrics` (`api_requests`, `total_tokens`, ...); a `chatgpt/*` entry without readable metrics is a parse failure, never 0. Responses are paginated via `metadata {page, total_pages, has_more}`; all pages are followed. Fetches the last 30 days so days missed while the server was down are filled in, and stores the per-day requests/tokens series (per date) for the recap. LiteLLM's dates are its own (UTC). Only traffic routed through LiteLLM is counted. No limit percentages (out of scope). 401/403 are stored as a failed snapshot naming the endpoint. |
+| Codex | `GET https://chatgpt.com/backend-api/wham/usage` | Lios' own ChatGPT login via the device-code flow (`auth.openai.com`: usercode → browser approval → code → tokens); refresh at `/oauth/token`, rotating refresh tokens written atomically. Tokens live in `/data/codex-auth.json` (0600), never in the history DB, logs or API. `rate_limit.primary_window` / `secondary_window`: `used_percent`, `reset_at`, `limit_window_seconds` (labels by duration: 5-hour / weekly); `plan_type`; windows missing from the payload are omitted, a payload without readable windows is a parse error, never 0% or 100%. The app shows `100 - used_percent` available, reset times and plan; request/token counts are not shown. Rejected login/refresh clears the tokens and reports `not_connected`; last good values stay visible under the stale rules. |
+| Codex traffic counts (history only) | `GET {LITELLM_BASE_URL}/user/daily/activity?start_date=..&end_date=..&page=N` | optional, with `LITELLM_API_KEY`; numbers live in `results[].breakdown.models.<name>.metrics` (`api_requests`, `total_tokens`, ...); a `chatgpt/*` entry without readable metrics is a parse failure, never 0. Paginated via `metadata {page, total_pages, has_more}`; fetches the last 30 days and stores per-day requests/tokens per snapshot for the recap. LiteLLM's dates are UTC. Only traffic routed through LiteLLM is counted. 401/403 are stored as a failed snapshot naming the endpoint. |
 
 Every source in the API carries a status so the app never renders missing data as zero:
 
@@ -129,7 +130,9 @@ Every source in the API carries a status so the app never renders missing data a
 - `stale` — last successful snapshot is older than the window
 - `failed` — last attempt failed; last good values are still included with their own
   `fetched_at`, plus `error` and `last_attempt_at`
-- `not_connected` — the connector has no credentials (e.g. Claude)
+- `not_connected` — the connector has no credentials or its login was rejected (e.g.
+  Claude, Codex before connecting); any last good values are kept under the normal
+  stale rules and missing values are never shown as 0% or 100%
 - `pending` — no attempt recorded yet
 
 ### Trait and layout
@@ -270,6 +273,9 @@ server's environment (`LIOS_APP_TOKEN`). Every request except `/healthz` needs
   `derived` (OpenRouter account spend today/month with baseline and approximate flag
   using `LIOS_TZ`; Codex merged `daily`, `today` and `last_7_days`).
 - `GET /v1/ai-usage/history?provider=…&limit=…` — append-only snapshot history.
+- `POST /v1/codex/connect` and `GET /v1/codex/connect/{flow_id}` — authenticated
+  device-code login flow; responses carry the verification URL/user code and poll
+  status only, never tokens.
 - Later slices: `GET /v1/items?kind=…`, `POST /v1/items/{id}/read`, uploads, actions.
 
 The app shows `fetched_at` (when the values were fetched), `generated_at`, and turns a
@@ -304,7 +310,8 @@ never route to a cloud model. News may.
 - **scheduler** — snapshots every 15 minutes (configurable), records failures, flags
   stale sources.
 - **configuration** — environment variables (no secret values in the image or repo):
-  bearer token, provider keys, LiteLLM base URL/key, bind address, DB path, intervals.
+  bearer token, provider keys, LiteLLM base URL/key, Codex token file path, bind
+  address, DB path, intervals.
 - **API** — JSON endpoints for the app, bearer-token authenticated.
 - No push component: there is no APNs integration.
 

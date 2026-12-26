@@ -35,6 +35,7 @@ struct UsageWindow: Decodable, Identifiable {
 
 struct ProviderValues: Decodable {
     let provider: String
+    let plan: String?
     let windows: [UsageWindow]
     let balance: Money?
     let spendToday: Money?
@@ -46,6 +47,7 @@ struct ProviderValues: Decodable {
 
     enum CodingKeys: String, CodingKey {
         case provider
+        case plan
         case windows
         case balance
         case spendToday = "spend_today"
@@ -138,7 +140,7 @@ struct Source: Decodable, Identifiable {
         switch provider {
         case "openrouter": return "OpenRouter"
         case "claude": return "Claude"
-        case "codex": return "Codex (LiteLLM)"
+        case "codex": return "Codex"
         default: return provider.capitalized
         }
     }
@@ -153,6 +155,38 @@ struct LatestResponse: Decodable {
         case generatedAt = "generated_at"
         case staleAfterSeconds = "stale_after_seconds"
         case sources
+    }
+}
+
+struct CodexConnectStart: Decodable {
+    let flowId: String
+    let verificationUrl: String
+    let userCode: String
+    let intervalSeconds: Int
+    let expiresInSeconds: Int
+
+    enum CodingKeys: String, CodingKey {
+        case flowId = "flow_id"
+        case verificationUrl = "verification_url"
+        case userCode = "user_code"
+        case intervalSeconds = "interval_seconds"
+        case expiresInSeconds = "expires_in_seconds"
+    }
+}
+
+struct CodexConnectStatus: Decodable {
+    let status: String
+    let verificationUrl: String?
+    let userCode: String?
+    let intervalSeconds: Int?
+    let error: String?
+
+    enum CodingKeys: String, CodingKey {
+        case status
+        case verificationUrl = "verification_url"
+        case userCode = "user_code"
+        case intervalSeconds = "interval_seconds"
+        case error
     }
 }
 

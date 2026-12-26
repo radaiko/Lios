@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use lios_connector_sdk::Connector;
+use lios_connector_sdk::{Connector, ErrorKind};
 use tracing::{info, warn};
 
 use crate::store::Store;
@@ -49,10 +49,19 @@ pub async fn run_cycle(
             },
             Ok(Err(err)) => {
                 let message = err.to_string();
-                if let Err(e) = store.record(provider, now, "failed", Some(&message), None) {
+                let outcome = if err.kind == ErrorKind::NotConnected {
+                    "not_connected"
+                } else {
+                    "failed"
+                };
+                if let Err(e) = store.record(provider, now, outcome, Some(&message), None) {
                     warn!(provider, error = %e, "failed to record failure");
                 }
-                warn!(provider, "fetch failed: {message}");
+                if outcome == "not_connected" {
+                    info!(provider, "connector not connected: {message}");
+                } else {
+                    warn!(provider, "fetch failed: {message}");
+                }
             }
             Err(_) => {
                 let message = format!("fetch timed out after {}s", FETCH_TIMEOUT.as_secs());

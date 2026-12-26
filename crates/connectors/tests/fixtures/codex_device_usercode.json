@@ -1,0 +1,6 @@
+{
+  "device_auth_id": "device-fixture-1",
+  "user_code": "ABCD-1234",
+  "interval": "5",
+  "expires_in": 900
+}
