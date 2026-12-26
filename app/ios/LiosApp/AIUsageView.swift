@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 
 @MainActor
@@ -25,6 +26,7 @@ final class UsageModel: ObservableObject {
 struct AIUsageView: View {
     @StateObject private var model = UsageModel()
     @State private var showSettings = false
+    @State private var clock = Date()
 
     var body: some View {
         NavigationStack {
@@ -49,11 +51,11 @@ struct AIUsageView: View {
                                 .foregroundStyle(.secondary)
                         }
                     } footer: {
-                        Text("Stale after \(response.staleAfterSeconds / 60) minutes. Pull down to refresh.")
+                        Text("Stale after \(staleLimitText(response.staleAfterSeconds)). Pull down to refresh.")
                     }
 
                     ForEach(response.sources) { source in
-                        SourceSection(source: source)
+                        SourceSection(source: source, status: effectiveStatus(source, response: response))
                     }
                 } else if !model.isLoading {
                     Section {
@@ -83,7 +85,38 @@ struct AIUsageView: View {
                     await model.load()
                 }
             }
+            .onReceive(Timer.publish(every: 15, on: .main, in: .common).autoconnect()) { _ in
+                clock = Date()
+            }
         }
+    }
+
+    /// A source may only show OK when the last refresh succeeded and its value is
+    /// within the stale limit. After a failed refresh, or once the displayed data is
+    /// older than the stale limit, an OK source is shown as stale instead.
+    private func effectiveStatus(_ source: Source, response: LatestResponse) -> String {
+        guard source.status == "ok" else { return source.status }
+        if model.errorText != nil {
+            return "stale"
+        }
+        if let fetched = source.fetchedAt,
+           clock.timeIntervalSince(fetched) > Double(response.staleAfterSeconds) {
+            return "stale"
+        }
+        return source.status
+    }
+
+    private func staleLimitText(_ seconds: Int) -> String {
+        if seconds < 60 {
+            return seconds == 1 ? "1 second" : "\(seconds) seconds"
+        }
+        let minutes = seconds / 60
+        let rest = seconds % 60
+        let minuteText = minutes == 1 ? "1 minute" : "\(minutes) minutes"
+        if rest == 0 {
+            return minuteText
+        }
+        return "\(minuteText) \(rest) s"
     }
 
     private func dateText(_ date: Date) -> String {
@@ -128,6 +161,7 @@ struct SettingsView: View {
 
 struct SourceSection: View {
     let source: Source
+    let status: String
 
     var body: some View {
         Section {
@@ -135,19 +169,19 @@ struct SourceSection: View {
                 Text(source.displayName)
                     .font(.headline)
                 Spacer()
-                StatusBadge(status: source.status)
+                StatusBadge(status: status)
             }
 
             if let fetchedAt = source.fetchedAt {
                 HStack {
-                    Text(source.status == "failed" ? "Last good values from" : "Fetched")
+                    Text(status == "failed" || status == "stale" ? "Last good values from" : "Fetched")
                     Spacer()
                     Text(fetchedAt.formatted(date: .abbreviated, time: .shortened))
                         .foregroundStyle(.secondary)
                 }
             }
 
-            if source.status == "failed" || source.status == "stale" {
+            if status == "failed" || status == "stale" {
                 if let attempt = source.lastAttemptAt {
                     HStack {
                         Text("Last attempt")
@@ -163,15 +197,15 @@ struct SourceSection: View {
                 }
             }
 
-            if let error = source.error, source.status == "not_connected" {
+            if let error = source.error, status == "not_connected" {
                 Text(error)
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }
 
             if let values = source.values {
-                ValuesView(values: values, derived: source.derived, dimmed: source.status != "ok")
-            } else if source.status == "ok" || source.status == "stale" {
+                ValuesView(values: values, derived: source.derived, dimmed: status != "ok")
+            } else if status == "ok" || status == "stale" {
                 Text("No values in snapshot")
                     .foregroundStyle(.secondary)
             }
