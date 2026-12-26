@@ -40,13 +40,31 @@ The order within steps 2 and 3 is not decided yet.
 | Documents | count of new documents, with those needing action highlighted |
 | News | AI-prefiltered feed, driven by a stored custom prompt |
 
+## History and recap
+
+- The server stores the data locally, on the owner's own hardware, so it can show a recap per month
+  and per year.
+- History is collected from the first release of each connector, not added when the recap is built:
+  values that were never stored usually cannot be fetched later.
+- Daily values (balances, weight, solar production, usage and spend, counts) are kept permanently.
+  *Assumption.*
+- A recap stores counts for mail and documents, not copies of their content. *Assumption.*
+- The history is backed up and restorable. *Assumption.*
+
+## Phone-only data
+
+- Data that exists only on the phone, such as Apple Health, is sent by the app to the server.
+- The app keeps track of what was uploaded and catches up after being offline or off the VPN,
+  without duplicates. It can also upload past history once.
+- Uploads cannot be relied on to happen in the background, so opening the app always catches up.
+
 ## Data sources
 
 - Car and solar come from Home Assistant, read only. A direct car connector should also
   be possible later, so the car data must not be tied to Home Assistant.
 - Finance is fetched automatically; manual file import is not wanted. Unofficial APIs or
   scraping are acceptable.
-- Weight is read on the phone and uploaded by the app.
+- Weight is read on the phone (see above).
 
 ## AI
 
@@ -62,4 +80,5 @@ The order within steps 2 and 3 is not decided yet.
 - Which AI usage figures can each provider actually deliver? Not checked.
 - May calendar data leave the home? Assumed local only until decided.
 - News sources.
+- What the monthly and yearly recap shows.
 - How the app authenticates to the server inside the VPN.
