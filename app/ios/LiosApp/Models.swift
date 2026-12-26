@@ -1,0 +1,180 @@
+import Foundation
+
+struct Money: Decodable {
+    let amount: Double
+    let currency: String
+}
+
+struct UsageWindow: Decodable, Identifiable {
+    let label: String
+    let usedPercent: Double?
+    let remainingPercent: Double?
+    let used: Double?
+    let limit: Double?
+    let remaining: Double?
+    let unit: String?
+    let resetsAt: Date?
+    let resetsText: String?
+    let scope: String?
+
+    var id: String { label }
+
+    enum CodingKeys: String, CodingKey {
+        case label
+        case usedPercent = "used_percent"
+        case remainingPercent = "remaining_percent"
+        case used
+        case limit
+        case remaining
+        case unit
+        case resetsAt = "resets_at"
+        case resetsText = "resets_text"
+        case scope
+    }
+}
+
+struct ProviderValues: Decodable {
+    let provider: String
+    let windows: [UsageWindow]
+    let balance: Money?
+    let spendToday: Money?
+    let spendThisWeek: Money?
+    let spendThisMonth: Money?
+    let totalUsage: Double?
+    let totalCredits: Double?
+    let details: [String]?
+
+    enum CodingKeys: String, CodingKey {
+        case provider
+        case windows
+        case balance
+        case spendToday = "spend_today"
+        case spendThisWeek = "spend_this_week"
+        case spendThisMonth = "spend_this_month"
+        case totalUsage = "total_usage"
+        case totalCredits = "total_credits"
+        case details
+    }
+}
+
+struct DerivedSpend: Decodable {
+    let amount: Double
+    let currency: String
+    let baselineAt: Date?
+    let approximate: Bool?
+
+    enum CodingKeys: String, CodingKey {
+        case amount
+        case currency
+        case baselineAt = "baseline_at"
+        case approximate
+    }
+}
+
+struct DailyUsage: Decodable, Identifiable {
+    let date: String
+    let requests: Int
+    let tokens: Int
+
+    var id: String { date }
+}
+
+struct DerivedWeek: Decodable {
+    let from: String
+    let to: String
+    let requests: Int
+    let tokens: Int
+}
+
+struct Derived: Decodable {
+    let accountSpendToday: DerivedSpend?
+    let accountSpendThisMonth: DerivedSpend?
+    let today: DailyUsage?
+    let last7Days: DerivedWeek?
+    let daily: [DailyUsage]?
+
+    enum CodingKeys: String, CodingKey {
+        case accountSpendToday = "account_spend_today"
+        case accountSpendThisMonth = "account_spend_this_month"
+        case today
+        case last7Days = "last_7_days"
+        case daily
+    }
+}
+
+struct Source: Decodable, Identifiable {
+    let provider: String
+    let status: String
+    let fetchedAt: Date?
+    let lastAttemptAt: Date?
+    let error: String?
+    let values: ProviderValues?
+    let derived: Derived?
+
+    var id: String { provider }
+
+    enum CodingKeys: String, CodingKey {
+        case provider
+        case status
+        case fetchedAt = "fetched_at"
+        case lastAttemptAt = "last_attempt_at"
+        case error
+        case values
+        case derived
+    }
+
+    var displayName: String {
+        switch provider {
+        case "openrouter": return "OpenRouter"
+        case "claude": return "Claude"
+        case "codex": return "Codex (LiteLLM)"
+        default: return provider.capitalized
+        }
+    }
+}
+
+struct LatestResponse: Decodable {
+    let generatedAt: Date
+    let staleAfterSeconds: Int
+    let sources: [Source]
+
+    enum CodingKeys: String, CodingKey {
+        case generatedAt = "generated_at"
+        case staleAfterSeconds = "stale_after_seconds"
+        case sources
+    }
+}
+
+enum LiosJSON {
+    static func decoder() -> JSONDecoder {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .custom { decoder in
+            let container = try decoder.singleValueContainer()
+            let text = try container.decode(String.self)
+            if let date = parse(text) {
+                return date
+            }
+            throw DecodingError.dataCorruptedError(
+                in: container,
+                debugDescription: "Unrecognized date: \(text)"
+            )
+        }
+        return decoder
+    }
+
+    private static let formatterWithFraction: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return f
+    }()
+
+    private static let formatterPlain: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime]
+        return f
+    }()
+
+    static func parse(_ text: String) -> Date? {
+        formatterWithFraction.date(from: text) ?? formatterPlain.date(from: text)
+    }
+}

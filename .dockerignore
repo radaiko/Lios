@@ -1,0 +1,6 @@
+target
+.git
+app
+docs
+k8s
+*.md

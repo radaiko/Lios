@@ -1,0 +1,99 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: lios-server
+  labels:
+    app.kubernetes.io/name: lios
+    app.kubernetes.io/component: server
+spec:
+  replicas: 1
+  # The data volume is ReadWriteOnce and the SQLite history is append-only:
+  # never run two instances against the same volume.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: lios
+      app.kubernetes.io/component: server
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: lios
+        app.kubernetes.io/component: server
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+      containers:
+        - name: server
+          # Replace with the built image reference.
+          image: lios-server:0.1.0
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8080
+          env:
+            - name: LIOS_BIND
+              value: 0.0.0.0:8080
+            - name: LIOS_DB_PATH
+              value: /data/lios.db
+            - name: LIOS_SNAPSHOT_INTERVAL_SECS
+              value: "900"
+            - name: LIOS_STALE_AFTER_SECS
+              value: "1800"
+            - name: LIOS_TZ
+              value: "UTC"
+            - name: LIOS_APP_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: lios-secret
+                  key: LIOS_APP_TOKEN
+            - name: OPENROUTER_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: lios-secret
+                  key: OPENROUTER_API_KEY
+                  optional: true
+            - name: LITELLM_BASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: lios-secret
+                  key: LITELLM_BASE_URL
+                  optional: true
+            - name: LITELLM_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: lios-secret
+                  key: LITELLM_API_KEY
+                  optional: true
+          volumeMounts:
+            - name: data
+              mountPath: /data
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 30
+          resources:
+            requests:
+              cpu: 50m
+              memory: 32Mi
+            limits:
+              memory: 128Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: lios-data

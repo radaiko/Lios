@@ -1,0 +1,13 @@
+{
+  "data": {
+    "label": "test key",
+    "limit": 50.0,
+    "limit_remaining": 37.5,
+    "limit_reset": "daily",
+    "usage": 12.5,
+    "usage_daily": 1.25,
+    "usage_weekly": 5.5,
+    "usage_monthly": 10.25,
+    "is_free_tier": false
+  }
+}

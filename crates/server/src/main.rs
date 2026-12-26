@@ -1,0 +1,116 @@
+use std::sync::Arc;
+
+use lios_connector_sdk::Connector;
+use lios_server::api::{router, AppState};
+use lios_server::config::Config;
+use lios_server::scheduler;
+use lios_server::store::Store;
+use tracing::{error, info, warn};
+
+#[tokio::main]
+async fn main() {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .init();
+
+    let parsed = match Config::from_env() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("lios-server: configuration error: {e}");
+            std::process::exit(2);
+        }
+    };
+    for warning in &parsed.warnings {
+        warn!("{warning}");
+    }
+    let config = parsed.config;
+
+    if let Some(parent) = std::path::Path::new(&config.db_path).parent() {
+        if !parent.as_os_str().is_empty() {
+            if let Err(e) = std::fs::create_dir_all(parent) {
+                eprintln!("lios-server: cannot create data directory: {e}");
+                std::process::exit(2);
+            }
+        }
+    }
+    let store = match Store::open(&config.db_path) {
+        Ok(s) => Arc::new(s),
+        Err(e) => {
+            eprintln!("lios-server: cannot open database {}: {e}", config.db_path);
+            std::process::exit(2);
+        }
+    };
+
+    let connectors: Vec<Arc<dyn Connector>> = vec![
+        Arc::new(config.openrouter.clone()),
+        Arc::new(config.claude.clone()),
+        Arc::new(config.codex.clone()),
+    ];
+    let http = match reqwest::Client::builder()
+        .user_agent("lios-server/0.1")
+        .timeout(scheduler::FETCH_TIMEOUT)
+        .build()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("lios-server: cannot build HTTP client: {e}");
+            std::process::exit(2);
+        }
+    };
+
+    tokio::spawn(scheduler::run_loop(
+        store.clone(),
+        connectors,
+        http,
+        config.snapshot_interval,
+    ));
+
+    let state = AppState::new(store, config.app_token, config.stale_after, config.tz);
+    let app = router(state);
+    let listener = match tokio::net::TcpListener::bind(&config.bind).await {
+        Ok(l) => l,
+        Err(e) => {
+            error!("cannot bind {}: {e}", config.bind);
+            std::process::exit(2);
+        }
+    };
+    info!(
+        "lios-server listening on {} (snapshot every {}s, stale after {}s, tz {})",
+        config.bind,
+        config.snapshot_interval.as_secs(),
+        config.stale_after.as_secs(),
+        config.tz
+    );
+
+    let shutdown = async {
+        let ctrl_c = async {
+            let _ = tokio::signal::ctrl_c().await;
+        };
+        #[cfg(unix)]
+        let terminate = async {
+            if let Ok(mut sig) =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            {
+                sig.recv().await;
+            }
+        };
+        #[cfg(not(unix))]
+        let terminate = std::future::pending::<()>();
+        tokio::select! {
+            _ = ctrl_c => {},
+            _ = terminate => {},
+        }
+        info!("shutting down");
+    };
+
+    if let Err(e) = axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown)
+        .await
+    {
+        error!("server error: {e}");
+        std::process::exit(1);
+    }
+}
