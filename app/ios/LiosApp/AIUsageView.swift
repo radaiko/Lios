@@ -25,7 +25,6 @@ final class UsageModel: ObservableObject {
 
 struct AIUsageView: View {
     @StateObject private var model = UsageModel()
-    @State private var showSettings = false
     @State private var clock = Date()
 
     var body: some View {
@@ -71,18 +70,6 @@ struct AIUsageView: View {
             .navigationTitle("AI Usage")
             .refreshable {
                 await model.load()
-            }
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        showSettings = true
-                    } label: {
-                        Image(systemName: "gearshape")
-                    }
-                }
-            }
-            .sheet(isPresented: $showSettings) {
-                SettingsView()
             }
             .task {
                 if model.response == nil {
@@ -132,33 +119,33 @@ struct AIUsageView: View {
 }
 
 struct SettingsView: View {
-    @Environment(\.dismiss) private var dismiss
     @State private var url = LiosConfig.serverUrl
     @State private var token = LiosConfig.token
 
     var body: some View {
         NavigationStack {
             Form {
-                Section("Server") {
+                Section {
                     TextField("Base URL (LAN/VPN, e.g. http://…:8080)", text: $url)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         .keyboardType(.URL)
+                        .onChange(of: url) { _, newValue in
+                            LiosConfig.serverUrl = newValue
+                        }
                     SecureField("Bearer token", text: $token)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
+                        .onChange(of: token) { _, newValue in
+                            LiosConfig.token = newValue
+                        }
+                } header: {
+                    Text("Server")
+                } footer: {
+                    Text("Saved automatically on this device. Use the LAN or VPN address of your Lios server.")
                 }
             }
             .navigationTitle("Settings")
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Done") {
-                        LiosConfig.serverUrl = url.trimmingCharacters(in: .whitespacesAndNewlines)
-                        LiosConfig.token = token.trimmingCharacters(in: .whitespacesAndNewlines)
-                        dismiss()
-                    }
-                }
-            }
         }
     }
 }
