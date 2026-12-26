@@ -48,7 +48,7 @@ Checked 2026-12-26.
 |---|---|---|---|
 | Claude (subscription) | used % and reset time for the session and week windows; extra-usage spend if enabled | money spent or balance for the subscription itself | OAuth login; undocumented endpoint, may change |
 | Codex (subscription) | used % and reset time for the 5-hour and weekly windows, plan, credit balance (seen in the CLI\x27s saved logs; live call not yet tested) | money spent | OAuth login through the CLI |
-| OpenRouter | account credits bought and used (so the balance); per key: limit, remaining, spend today, this week, this month | account-wide spend per day or month with a normal key | API key |
+| OpenRouter | account credits bought and used (so the balance); per key: limit, remaining, spend today; per day request counts (last 30 completed UTC days) with a management key | account-wide spend per day with a normal key | API key; management key for request counts |
 
 So "money spent" applies to OpenRouter only. Account-wide spend per day and month is derived from
 daily snapshots of the total used.

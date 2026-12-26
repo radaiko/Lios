@@ -86,16 +86,27 @@ struct DerivedWeek: Decodable {
     let tokens: Int
 }
 
+struct DerivedRequests: Decodable {
+    let from: String
+    let to: String
+    let requests: Int
+    let complete: Bool?
+}
+
 struct Derived: Decodable {
     let accountSpendToday: DerivedSpend?
-    let accountSpendThisMonth: DerivedSpend?
+    let needsManagementKey: Bool?
+    let requestsWeek: DerivedRequests?
+    let requestsMonth: DerivedRequests?
     let today: DailyUsage?
     let last7Days: DerivedWeek?
     let daily: [DailyUsage]?
 
     enum CodingKeys: String, CodingKey {
         case accountSpendToday = "account_spend_today"
-        case accountSpendThisMonth = "account_spend_this_month"
+        case needsManagementKey = "needs_management_key"
+        case requestsWeek = "requests_week"
+        case requestsMonth = "requests_month"
         case today
         case last7Days = "last_7_days"
         case daily

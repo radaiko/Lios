@@ -38,6 +38,7 @@ Environment variables:
 | `LIOS_STALE_AFTER_SECS` | no | `1800` | age at which a source is reported stale |
 | `LIOS_TZ` | no | `UTC` | IANA timezone for server-side day/month boundaries (e.g. `Europe/Vienna`) |
 | `OPENROUTER_API_KEY` | for OpenRouter | — | normal OpenRouter API key |
+| `OPENROUTER_MANAGEMENT_KEY` | no | — | OpenRouter management key, used only for `GET /api/v1/activity` (weekly/monthly request counts; without it the app shows "needs management key") |
 | `LITELLM_BASE_URL` | for Codex | — | LiteLLM proxy base URL |
 | `LITELLM_API_KEY` | for Codex | — | dedicated key allowed to read `GET /user/daily/activity` |
 
@@ -63,7 +64,10 @@ There is no Ingress: the service is reachable on the LAN/VPN only.
 SwiftUI app in `app/ios` (xcodegen `project.yml`, bundle id `dev.radaiko.lios`).
 Set the server base URL and bearer token in the app's Settings sheet; the screen lists
 each source with its status (OK / stale / failed / not connected), when the values were
-fetched, usd limits, balance and spend, and supports pull to refresh.
+fetched, usd limits, balance and spend, and supports pull to refresh. For OpenRouter it
+shows the account balance, account spend today and the number of requests for the last
+7 completed UTC days and the current UTC month (today excluded; activity days are UTC).
+Per-API-key values (key limit/remaining and key spend) are not shown.
 
 ## License
 

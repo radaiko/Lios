@@ -7,7 +7,9 @@ use chrono::{DateTime, Utc};
 use lios_connector_sdk::{ConnectionState, Connector, ErrorKind};
 use lios_connectors::claude::{parse_claude_usage, ClaudeConnector};
 use lios_connectors::litellm_codex::{parse_litellm_page, LiteLlmCodexConnector};
-use lios_connectors::openrouter::{parse_openrouter, OpenRouterConnector};
+use lios_connectors::openrouter::{
+    completed_utc_window, parse_openrouter, parse_openrouter_activity, OpenRouterConnector,
+};
 use serde_json::{json, Value};
 
 fn fixture(name: &str) -> Value {
@@ -53,8 +55,11 @@ fn openrouter_parses_credits_and_key() {
     assert_eq!(values.total_usage, Some(12.5));
     assert_eq!(values.balance.as_ref().unwrap().amount, 87.5);
     assert_eq!(values.spend_today.as_ref().unwrap().amount, 1.25);
-    assert_eq!(values.spend_this_week.as_ref().unwrap().amount, 5.5);
-    assert_eq!(values.spend_this_month.as_ref().unwrap().amount, 10.25);
+    // Weekly/monthly spend is replaced by request counts; key fields are not used.
+    assert!(values.spend_this_week.is_none());
+    assert!(values.spend_this_month.is_none());
+    assert!(values.daily.is_empty());
+    assert!(!values.needs_management_key);
 
     assert_eq!(values.windows.len(), 1);
     let w = &values.windows[0];
@@ -81,6 +86,56 @@ fn openrouter_key_without_limit_still_reports_balance() {
 fn openrouter_missing_credentials_field_is_a_parse_error() {
     let err = parse_openrouter(&json!({"data": {}}), &json!({"data": {}})).unwrap_err();
     assert_eq!(err.kind, ErrorKind::Parse);
+}
+
+#[test]
+fn openrouter_activity_sums_several_rows_per_day() {
+    let daily = parse_openrouter_activity(&fixture("openrouter_activity.json")).unwrap();
+    assert_eq!(daily.len(), 3);
+    let day = |date: &str| {
+        daily
+            .iter()
+            .find(|d| d.date == date)
+            .unwrap_or_else(|| panic!("missing {date}"))
+    };
+    // Three rows on 2026-12-25 (4 + 3 + 1 requests; 1500 + 1100 + 150 tokens).
+    assert_eq!(
+        (day("2026-12-25").requests, day("2026-12-25").tokens),
+        (8, 2750)
+    );
+    assert_eq!(
+        (day("2026-12-24").requests, day("2026-12-24").tokens),
+        (5, 500)
+    );
+    assert_eq!(
+        (day("2026-12-20").requests, day("2026-12-20").tokens),
+        (2, 250)
+    );
+    assert_eq!(
+        daily.iter().map(|d| d.date.as_str()).collect::<Vec<_>>(),
+        vec!["2026-12-20", "2026-12-24", "2026-12-25"]
+    );
+}
+
+#[test]
+fn openrouter_activity_empty_data_is_empty_not_an_error() {
+    let daily = parse_openrouter_activity(&json!({"data": []})).unwrap();
+    assert!(daily.is_empty());
+}
+
+#[test]
+fn openrouter_activity_row_without_requests_is_a_parse_error() {
+    let payload = json!({"data": [{"date": "2026-12-25", "prompt_tokens": 10}]});
+    let err = parse_openrouter_activity(&payload).unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Parse);
+    assert!(err.message.contains("requests"), "{}", err.message);
+}
+
+#[test]
+fn openrouter_activity_window_is_last_30_completed_utc_days() {
+    let window = completed_utc_window(now());
+    assert_eq!(window.from, "2026-11-26");
+    assert_eq!(window.to, "2026-12-25");
 }
 
 #[test]
@@ -227,8 +282,102 @@ fn litellm_reports_not_connected_without_env() {
 }
 
 #[tokio::test]
-async fn openrouter_fetch_reads_both_endpoints() {
-    // A mock that returns credits for /credits and key for /key.
+async fn openrouter_fetch_reads_credits_key_and_activity() {
+    let seen: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let app = Router::new()
+        .route(
+            "/credits",
+            get({
+                let seen = seen.clone();
+                move |headers: axum::http::HeaderMap| {
+                    let seen = seen.clone();
+                    async move {
+                        let auth = headers
+                            .get("authorization")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("")
+                            .to_string();
+                        seen.lock().unwrap().push(("credits".into(), auth));
+                        Json(fixture("openrouter_credits.json"))
+                    }
+                }
+            }),
+        )
+        .route(
+            "/key",
+            get({
+                let seen = seen.clone();
+                move |headers: axum::http::HeaderMap| {
+                    let seen = seen.clone();
+                    async move {
+                        let auth = headers
+                            .get("authorization")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("")
+                            .to_string();
+                        seen.lock().unwrap().push(("key".into(), auth));
+                        Json(fixture("openrouter_key.json"))
+                    }
+                }
+            }),
+        )
+        .route(
+            "/activity",
+            get({
+                let seen = seen.clone();
+                move |headers: axum::http::HeaderMap| {
+                    let seen = seen.clone();
+                    async move {
+                        let auth = headers
+                            .get("authorization")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("")
+                            .to_string();
+                        seen.lock().unwrap().push(("activity".into(), auth));
+                        Json(fixture("openrouter_activity.json"))
+                    }
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let connector = OpenRouterConnector::new(
+        Some("test-key".into()),
+        Some("mgmt-key".into()),
+        Some(format!("http://{addr}")),
+    );
+    assert!(connector.connection().is_ready());
+    let values = connector
+        .fetch(&reqwest::Client::new(), now())
+        .await
+        .unwrap();
+    assert_eq!(values.balance.unwrap().amount, 87.5);
+    assert!(!values.needs_management_key);
+    assert_eq!(values.daily.len(), 3);
+    let day = values
+        .daily
+        .iter()
+        .find(|d| d.date == "2026-12-25")
+        .unwrap();
+    assert_eq!(day.requests, 8);
+    let window = values.daily_window.unwrap();
+    assert_eq!(window.from, "2026-11-26");
+    assert_eq!(window.to, "2026-12-25");
+
+    // The management key is only sent to /activity; the normal key does the rest.
+    let seen = seen.lock().unwrap().clone();
+    assert!(seen.contains(&("credits".into(), "Bearer test-key".into())));
+    assert!(seen.contains(&("key".into(), "Bearer test-key".into())));
+    assert!(seen.contains(&("activity".into(), "Bearer mgmt-key".into())));
+    assert!(!seen.contains(&("activity".into(), "Bearer test-key".into())));
+}
+
+#[tokio::test]
+async fn openrouter_without_management_key_keeps_other_values() {
     let app = Router::new()
         .route(
             "/credits",
@@ -244,20 +393,68 @@ async fn openrouter_fetch_reads_both_endpoints() {
         let _ = axum::serve(listener, app).await;
     });
 
-    let connector =
-        OpenRouterConnector::new(Some("test-key".into()), Some(format!("http://{addr}")));
-    assert!(connector.connection().is_ready());
+    let connector = OpenRouterConnector::new(
+        Some("test-key".into()),
+        None,
+        Some(format!("http://{addr}")),
+    );
     let values = connector
         .fetch(&reqwest::Client::new(), now())
         .await
         .unwrap();
     assert_eq!(values.balance.unwrap().amount, 87.5);
+    assert_eq!(values.spend_today.unwrap().amount, 1.25);
+    assert!(values.needs_management_key);
+    assert!(values.daily.is_empty());
+    assert!(values.daily_window.is_none());
+}
+
+#[tokio::test]
+async fn openrouter_activity_403_needs_management_key() {
+    let app = Router::new()
+        .route(
+            "/credits",
+            get(|| async { Json(fixture("openrouter_credits.json")) }),
+        )
+        .route(
+            "/key",
+            get(|| async { Json(fixture("openrouter_key.json")) }),
+        )
+        .route(
+            "/activity",
+            get(|| async {
+                (
+                    axum::http::StatusCode::FORBIDDEN,
+                    Json(json!({"error": "management key required"})),
+                )
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let connector = OpenRouterConnector::new(
+        Some("test-key".into()),
+        Some("wrong-key".into()),
+        Some(format!("http://{addr}")),
+    );
+    let values = connector
+        .fetch(&reqwest::Client::new(), now())
+        .await
+        .unwrap();
+    assert!(values.needs_management_key);
+    assert_eq!(values.balance.unwrap().amount, 87.5);
+    assert_eq!(values.windows.len(), 1);
+    assert!(values.daily.is_empty());
+    assert!(values.daily_window.is_none());
 }
 
 #[tokio::test]
 async fn openrouter_403_is_a_forbidden_error() {
     let base = spawn_mock(403, json!({"error": {"message": "no"}})).await;
-    let connector = OpenRouterConnector::new(Some("test-key".into()), Some(base));
+    let connector = OpenRouterConnector::new(Some("test-key".into()), None, Some(base));
     let err = connector
         .fetch(&reqwest::Client::new(), now())
         .await
@@ -268,7 +465,7 @@ async fn openrouter_403_is_a_forbidden_error() {
 
 #[tokio::test]
 async fn openrouter_without_key_is_not_connected() {
-    let connector = OpenRouterConnector::new(None, None);
+    let connector = OpenRouterConnector::new(None, None, None);
     assert_eq!(connector.connection().state, ConnectionState::NotConnected);
 }
 

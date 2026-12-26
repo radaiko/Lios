@@ -72,6 +72,7 @@ impl Config {
         let mut warnings = Vec::new();
         let openrouter = OpenRouterConnector::new(
             env_nonempty("OPENROUTER_API_KEY"),
+            env_nonempty("OPENROUTER_MANAGEMENT_KEY"),
             env_nonempty("OPENROUTER_BASE_URL"),
         );
         let claude = ClaudeConnector::new();
@@ -82,6 +83,11 @@ impl Config {
         if !openrouter.connection().is_ready() {
             warnings.push(
                 "OpenRouter connector not connected: OPENROUTER_API_KEY is not set".to_string(),
+            );
+        } else if env_nonempty("OPENROUTER_MANAGEMENT_KEY").is_none() {
+            warnings.push(
+                "OpenRouter request counts need OPENROUTER_MANAGEMENT_KEY (activity endpoint)"
+                    .to_string(),
             );
         }
         if !codex.connection().is_ready() {

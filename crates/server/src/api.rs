@@ -203,26 +203,15 @@ fn start_of_day(now: DateTime<Utc>, tz: Tz) -> DateTime<Utc> {
         .unwrap_or(now)
 }
 
-/// Start of the local month containing `now`, expressed in UTC.
-fn start_of_month(now: DateTime<Utc>, tz: Tz) -> DateTime<Utc> {
-    let local = now.with_timezone(&tz);
-    let first =
-        NaiveDate::from_ymd_opt(local.year(), local.month(), 1).unwrap_or(local.date_naive());
-    let naive = first
-        .and_hms_opt(0, 0, 0)
-        .expect("midnight is a valid time");
-    tz.from_local_datetime(&naive)
-        .earliest()
-        .map(|t| t.with_timezone(&Utc))
-        .unwrap_or(now)
-}
-
 /// Server-derived fields per provider.
 ///
-/// OpenRouter: account spend per local day / month = difference of `total_usage`
-/// between snapshots, using the configured `LIOS_TZ` boundaries (default UTC).
-/// `None` (JSON null) when there are not two snapshots to compare, so the app never
-/// shows a fabricated zero.
+/// OpenRouter: account spend today = difference of `total_usage` between snapshots,
+/// using the configured `LIOS_TZ` day boundary (default UTC); `None` (JSON null) when
+/// there are not two snapshots to compare, so the app never shows a fabricated zero.
+/// Request counts for the last 7 completed UTC days and the current UTC month are read
+/// from the stored per-day series (activity endpoint days are UTC and exclude today).
+/// When the management key is missing or rejected both are null with
+/// `needs_management_key: true`, never 0.
 ///
 /// Codex: per-day request/token series merged across snapshots (the latest reading of
 /// each date wins; snapshot rows themselves stay append-only), plus today and the last
@@ -248,22 +237,72 @@ fn derived_openrouter(
     let Some(values) = values else {
         return Ok(None);
     };
-    let (Some(latest_total), Some(latest_row)) =
-        (values.total_usage, state.store.last_ok("openrouter")?)
-    else {
-        return Ok(None);
-    };
-    let points = state.store.usage_points("openrouter")?;
-    let latest_at = latest_row.fetched_at;
-    let day_start = start_of_day(now, state.tz);
-    let month_start = start_of_month(now, state.tz);
 
-    let today = spend_since(&points, latest_at, latest_total, day_start);
-    let month = spend_since(&points, latest_at, latest_total, month_start);
+    let account_today = match (values.total_usage, state.store.last_ok("openrouter")?) {
+        (Some(latest_total), Some(latest_row)) => {
+            let points = state.store.usage_points("openrouter")?;
+            spend_since(
+                &points,
+                latest_row.fetched_at,
+                latest_total,
+                start_of_day(now, state.tz),
+            )
+        }
+        _ => Value::Null,
+    };
+
+    let mut requests_week = Value::Null;
+    let mut requests_month = Value::Null;
+    if !values.needs_management_key {
+        if let Some((covered_from, covered_to)) = state.store.daily_coverage("openrouter")? {
+            // Activity days are UTC and cover completed days only (today is never in it).
+            let today = now.date_naive();
+            let yesterday = today - chrono::Duration::days(1);
+            let to_text = yesterday.format("%Y-%m-%d").to_string();
+
+            let week_from_date = today - chrono::Duration::days(7);
+            let week_from = week_from_date.format("%Y-%m-%d").to_string();
+            if covered_to.as_str() >= to_text.as_str() {
+                let (week_requests, _) =
+                    state.store.daily_sum("openrouter", &week_from, &to_text)?;
+                requests_week = json!({
+                    "from": week_from,
+                    "to": to_text,
+                    "requests": week_requests,
+                });
+            }
+
+            let month_from_date =
+                NaiveDate::from_ymd_opt(today.year(), today.month(), 1).unwrap_or(today);
+            let month_from = month_from_date.format("%Y-%m-%d").to_string();
+            if month_from_date <= yesterday {
+                let (month_requests, _) =
+                    state.store.daily_sum("openrouter", &month_from, &to_text)?;
+                let complete = covered_from.as_str() <= month_from.as_str()
+                    && covered_to.as_str() >= to_text.as_str();
+                requests_month = json!({
+                    "from": month_from,
+                    "to": to_text,
+                    "requests": month_requests,
+                    "complete": complete,
+                });
+            } else {
+                // The 1st of a month: no completed day of this month exists yet.
+                requests_month = json!({
+                    "from": month_from,
+                    "to": month_from,
+                    "requests": 0,
+                    "complete": true,
+                });
+            }
+        }
+    }
 
     Ok(Some(json!({
-        "account_spend_today": today,
-        "account_spend_this_month": month,
+        "account_spend_today": account_today,
+        "needs_management_key": values.needs_management_key,
+        "requests_week": requests_week,
+        "requests_month": requests_month,
     })))
 }
 
