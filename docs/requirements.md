@@ -40,6 +40,19 @@ The order within steps 2 and 3 is not decided yet.
 | Documents | count of new documents, with those needing action highlighted |
 | News | AI-prefiltered feed, driven by a stored custom prompt |
 
+## What the AI providers report
+
+Checked 2026-12-26.
+
+| Provider | Reports | Does not report | Access |
+|---|---|---|---|
+| Claude (subscription) | used % and reset time for the session and week windows; extra-usage spend if enabled | money spent or balance for the subscription itself | OAuth login; undocumented endpoint, may change |
+| Codex (subscription) | used % and reset time for the 5-hour and weekly windows, plan, credit balance (seen in the CLI\x27s saved logs; live call not yet tested) | money spent | OAuth login through the CLI |
+| OpenRouter | account credits bought and used (so the balance); per key: limit, remaining, spend today, this week, this month | account-wide spend per day or month with a normal key | API key |
+
+So "money spent" applies to OpenRouter only. Account-wide spend per day and month is derived from
+daily snapshots of the total used.
+
 ## History and recap
 
 - The server stores the data locally, on the owner's own hardware, so it can show a recap per month
@@ -88,7 +101,6 @@ Odometer and charging are needed for the recap even though the daily view does n
 ## Open
 
 - Is automatic access possible for each bank and broker? Not checked.
-- Which AI usage figures can each provider actually deliver? Not checked.
 - May calendar data leave the home? Assumed local only until decided.
 - News sources.
 - How the app authenticates to the server inside the VPN.
