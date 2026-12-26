@@ -51,6 +51,17 @@ The order within steps 2 and 3 is not decided yet.
 - A recap stores counts for mail and documents, not copies of their content. *Assumption.*
 - The history is backed up and restorable. *Assumption.*
 
+The recap shows, per month and per year:
+
+| Area | Shows | Stored for it |
+|---|---|---|
+| Money | net worth, investment gain or loss, AI spend | daily balances, investment values, spend |
+| Health and energy | weight trend, solar production | weight measurements, daily production |
+| Car | distance driven, charging | daily odometer reading, charging sessions or energy |
+| Activity | mails, documents and events counted | daily counts per category |
+
+Odometer and charging are needed for the recap even though the daily view does not show them.
+
 ## Phone-only data
 
 - Data that exists only on the phone, such as Apple Health, is sent by the app to the server.
@@ -80,5 +91,4 @@ The order within steps 2 and 3 is not decided yet.
 - Which AI usage figures can each provider actually deliver? Not checked.
 - May calendar data leave the home? Assumed local only until decided.
 - News sources.
-- What the monthly and yearly recap shows.
 - How the app authenticates to the server inside the VPN.
