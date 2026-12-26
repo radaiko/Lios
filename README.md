@@ -1,14 +1,15 @@
 # Lios
 
-**Life OS** — a plugin-based server with a mobile app that lets you set up your own
-Life OS on top of your personal data.
+**Life OS** — a plugin-based server with a mobile app: my own Life OS on top of my
+personal data.
 
-- **Server:** plugin-based core; each plugin owns one area of your life (notes, tasks,
-  health, finance, …) and stores its data on your own server.
-- **Mobile app:** talks to your server, your data stays yours.
-- **Plugins:** open plugin interface — anyone can add plugins; the core stays small.
+- **Server:** plugin-based core; each plugin owns one area of life (notes, tasks,
+  health, finance, …) and stores its data on the self-hosted server.
+- **Mobile app:** talks to that server, so the data stays private.
+- **Plugins:** written only by the project owner for now. Opening them up to others may
+  come later, if the system proves good.
 
-> Status: early. This repository currently holds the project description and license.
+> Status: early. This repository currently holds the project description, design draft and license.
 
 ## License
 
