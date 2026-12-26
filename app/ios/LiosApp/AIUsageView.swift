@@ -224,40 +224,44 @@ struct ValuesView: View {
                 .foregroundStyle(.secondary)
         }
 
-        ForEach(values.windows) { window in
-            VStack(alignment: .leading, spacing: 4) {
-                HStack {
-                    Text(window.label)
-                    Spacer()
-                    if let used = window.usedPercent {
-                        Text("\(Int(used.rounded()))% used")
-                            .monospacedDigit()
-                    } else if let used = window.used, let limit = window.limit {
-                        Text("\(formatAmount(used)) / \(formatAmount(limit))")
-                    } else {
-                        Text("—")
+        // Per-API-key values (key limit/remaining, key spend) are not shown for
+        // OpenRouter; the server may still keep recording them in history.
+        if values.provider != "openrouter" {
+            ForEach(values.windows) { window in
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack {
+                        Text(window.label)
+                        Spacer()
+                        if let used = window.usedPercent {
+                            Text("\(Int(used.rounded()))% used")
+                                .monospacedDigit()
+                        } else if let used = window.used, let limit = window.limit {
+                            Text("\(formatAmount(used)) / \(formatAmount(limit))")
+                        } else {
+                            Text("—")
+                        }
                     }
-                }
-                if let used = window.usedPercent {
-                    ProgressView(value: min(max(used, 0), 100), total: 100)
-                }
-                if let remaining = window.remainingPercent {
-                    Text("\(Int(remaining.rounded()))% remaining")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                } else if let remaining = window.remaining, let limit = window.limit {
-                    Text("\(formatAmount(remaining)) of \(formatAmount(limit)) remaining")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                if let resetsAt = window.resetsAt {
-                    Text("Resets \(resetsAt.formatted(date: .abbreviated, time: .shortened))")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                } else if let resetsText = window.resetsText {
-                    Text("Resets \(resetsText)")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    if let used = window.usedPercent {
+                        ProgressView(value: min(max(used, 0), 100), total: 100)
+                    }
+                    if let remaining = window.remainingPercent {
+                        Text("\(Int(remaining.rounded()))% remaining")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else if let remaining = window.remaining, let limit = window.limit {
+                        Text("\(formatAmount(remaining)) of \(formatAmount(limit)) remaining")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    if let resetsAt = window.resetsAt {
+                        Text("Resets \(resetsAt.formatted(date: .abbreviated, time: .shortened))")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else if let resetsText = window.resetsText {
+                        Text("Resets \(resetsText)")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                 }
             }
         }
@@ -270,8 +274,6 @@ struct ValuesView: View {
                 today.approximate == true ? "Account spend today (approx.)" : "Account spend today",
                 money(Money(amount: today.amount, currency: today.currency))
             )
-        } else if let today = values.spendToday {
-            row("Key spend today", money(today))
         } else if values.provider == "openrouter" {
             row("Account spend today", "—")
         }
@@ -298,10 +300,7 @@ struct ValuesView: View {
                 }
             }
         } else if let month = values.spendThisMonth {
-            row("Key spend this month", money(month))
-        }
-        if values.provider != "openrouter", let week = values.spendThisWeek {
-            row("Key spend this week", money(week))
+            row("Extra usage this month", money(month))
         }
         if values.provider == "codex" || derived?.today != nil || derived?.last7Days != nil {
             if let today = derived?.today {
