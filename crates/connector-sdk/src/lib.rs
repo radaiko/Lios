@@ -101,6 +101,9 @@ pub struct DailyWindow {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 pub struct ProviderValues {
     pub provider: String,
+    /// Subscription plan name when the provider reports one (e.g. Codex `plus`).
+    #[serde(default)]
+    pub plan: Option<String>,
     #[serde(default)]
     pub windows: Vec<UsageWindow>,
     /// Prepaid balance, when the provider has one.
@@ -137,6 +140,9 @@ pub enum ErrorKind {
     Parse,
     Network,
     NotConfigured,
+    /// The login was rejected or is missing; the source is not connected.
+    NotConnected,
+    Io,
 }
 
 impl ErrorKind {
@@ -149,6 +155,8 @@ impl ErrorKind {
             ErrorKind::Parse => "parse",
             ErrorKind::Network => "network",
             ErrorKind::NotConfigured => "not_configured",
+            ErrorKind::NotConnected => "not_connected",
+            ErrorKind::Io => "io",
         }
     }
 }
@@ -228,6 +236,17 @@ pub trait Connector: Send + Sync {
         http: &reqwest::Client,
         now: DateTime<Utc>,
     ) -> Result<ProviderValues, ConnectorError>;
+
+    /// Extra values to persist with a failed or not-connected attempt, for example
+    /// traffic counts that have credentials of their own. The main success path uses
+    /// `fetch`; this is only consulted when the provider's main values are unavailable.
+    async fn fetch_supplementary(
+        &self,
+        _http: &reqwest::Client,
+        _now: DateTime<Utc>,
+    ) -> Option<ProviderValues> {
+        None
+    }
 }
 
 /// GET a JSON document, turning status codes and transport errors into ConnectorErrors.

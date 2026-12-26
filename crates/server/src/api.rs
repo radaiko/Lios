@@ -1,10 +1,10 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::extract::{Query, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use std::collections::BTreeMap;
 
@@ -13,6 +13,7 @@ use chrono_tz::Tz;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use crate::codex_connect::{CodexConnectManager, ConnectStatus};
 use crate::store::{SnapshotRow, Store};
 
 pub const PROVIDERS: [&str; 3] = ["openrouter", "claude", "codex"];
@@ -24,6 +25,9 @@ pub struct AppState {
     pub stale_after: Duration,
     /// Timezone for server-side day and month boundaries (env LIOS_TZ).
     pub tz: Tz,
+    pub http: reqwest::Client,
+    pub codex_connect: Option<Arc<CodexConnectManager>>,
+    pub codex_connector: Option<Arc<lios_connectors::CodexConnector>>,
 }
 
 impl AppState {
@@ -33,7 +37,25 @@ impl AppState {
             app_token: Arc::new(app_token),
             stale_after,
             tz,
+            http: reqwest::Client::new(),
+            codex_connect: None,
+            codex_connector: None,
         }
+    }
+
+    pub fn with_codex_connect(
+        mut self,
+        manager: Arc<CodexConnectManager>,
+        http: reqwest::Client,
+    ) -> Self {
+        self.codex_connect = Some(manager);
+        self.http = http;
+        self
+    }
+
+    pub fn with_codex_connector(mut self, connector: Arc<lios_connectors::CodexConnector>) -> Self {
+        self.codex_connector = Some(connector);
+        self
     }
 }
 
@@ -42,11 +64,90 @@ pub fn router(state: AppState) -> Router {
         .route("/healthz", get(healthz))
         .route("/v1/ai-usage/latest", get(latest))
         .route("/v1/ai-usage/history", get(history))
+        .route("/v1/codex/connect", post(codex_connect_start))
+        .route("/v1/codex/connect/{flow_id}", get(codex_connect_poll))
         .with_state(state)
 }
 
 async fn healthz() -> Json<Value> {
     Json(json!({ "status": "ok" }))
+}
+
+async fn codex_connect_start(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(resp) = authorize(&state, &headers) {
+        return resp;
+    }
+    let Some(manager) = &state.codex_connect else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "Codex connect is not available" })),
+        )
+            .into_response();
+    };
+    match manager.start(&state.http, Utc::now()).await {
+        Ok(start) => Json(json!({
+            "flow_id": start.flow_id,
+            "verification_url": start.verification_url,
+            "user_code": start.user_code,
+            "interval_seconds": start.interval_seconds,
+            "expires_in_seconds": start.expires_in_seconds,
+        }))
+        .into_response(),
+        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "error": e.message }))).into_response(),
+    }
+}
+
+async fn codex_connect_poll(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(flow_id): Path<String>,
+) -> Response {
+    if let Err(resp) = authorize(&state, &headers) {
+        return resp;
+    }
+    let Some(manager) = &state.codex_connect else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "Codex connect is not available" })),
+        )
+            .into_response();
+    };
+    match manager.poll(&state.http, &flow_id, Utc::now()).await {
+        ConnectStatus::Pending {
+            verification_url,
+            user_code,
+            interval_seconds,
+        } => Json(json!({
+            "status": "pending",
+            "verification_url": verification_url,
+            "user_code": user_code,
+            "interval_seconds": interval_seconds,
+        }))
+        .into_response(),
+        ConnectStatus::Connected => {
+            // Store a fresh Codex snapshot before reporting success, so the app's
+            // reload right after the login does not still see "not connected".
+            if let Some(connector) = &state.codex_connector {
+                crate::scheduler::run_connector(
+                    &state.store,
+                    connector.as_ref(),
+                    &state.http,
+                    Utc::now(),
+                )
+                .await;
+            }
+            Json(json!({ "status": "connected" })).into_response()
+        }
+        ConnectStatus::Expired => Json(json!({ "status": "expired" })).into_response(),
+        ConnectStatus::Failed(error) => {
+            Json(json!({ "status": "failed", "error": error })).into_response()
+        }
+        ConnectStatus::Unknown => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "unknown flow" })),
+        )
+            .into_response(),
+    }
 }
 
 /// Constant-time comparison of the presented bearer token with the configured one.
@@ -141,15 +242,34 @@ fn build_source(
                 derived,
             ))
         }
-        "not_connected" => Ok(source_json(
-            provider,
-            "not_connected",
-            None,
-            Some(latest_row.fetched_at),
-            latest_row.error.as_deref(),
-            None,
-            None,
-        )),
+        "not_connected" => {
+            // Keep any last good values so they age under the normal stale rules instead
+            // of vanishing; a fresh last good stays "not_connected", an old one is "stale".
+            let good: Option<SnapshotRow> = last_ok;
+            let fetched_at = good.as_ref().map(|r| r.fetched_at);
+            let values = good.and_then(|r| r.values);
+            let status = match (fetched_at, &values) {
+                (Some(at), Some(_)) => {
+                    let age = now.signed_duration_since(at);
+                    if age.to_std().map(|d| d > state.stale_after).unwrap_or(false) {
+                        "stale"
+                    } else {
+                        "not_connected"
+                    }
+                }
+                _ => "not_connected",
+            };
+            let derived = derived_for(state, provider, &values, now)?;
+            Ok(source_json(
+                provider,
+                status,
+                fetched_at,
+                Some(latest_row.fetched_at),
+                latest_row.error.as_deref(),
+                values,
+                derived,
+            ))
+        }
         _ => {
             // Failed attempt: keep the last good values available, labelled failed.
             let good: Option<SnapshotRow> = last_ok;
@@ -313,7 +433,7 @@ fn derived_codex(state: &AppState, now: DateTime<Utc>) -> Result<Option<Value>, 
     let mut merged: BTreeMap<String, (u64, u64)> = BTreeMap::new();
     for row in state
         .store
-        .ok_snapshots_desc("codex", CODEX_MERGE_SNAPSHOTS)?
+        .snapshots_with_values_desc("codex", CODEX_MERGE_SNAPSHOTS)?
     {
         let Some(values) = row.values else {
             continue;

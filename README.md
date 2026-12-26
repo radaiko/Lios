@@ -18,8 +18,9 @@ Requirements and design live in [docs/requirements.md](docs/requirements.md) and
 ## Server
 
 Workspace: `crates/connector-sdk` (connector trait), `crates/connectors` (OpenRouter,
-Claude, Codex via LiteLLM), `crates/server` (append-only SQLite history, 15-minute
-scheduler, bearer-token JSON API).
+Claude, Codex with its own OAuth login and optional LiteLLM traffic counts),
+`crates/server` (append-only SQLite history, 15-minute scheduler, bearer-token JSON
+API).
 
 ```sh
 cargo test
@@ -39,14 +40,38 @@ Environment variables:
 | `LIOS_TZ` | no | `UTC` | IANA timezone for server-side day/month boundaries (e.g. `Europe/Vienna`) |
 | `OPENROUTER_API_KEY` | for OpenRouter | — | normal OpenRouter API key |
 | `OPENROUTER_MANAGEMENT_KEY` | no | — | OpenRouter management key, used only for `GET /api/v1/activity` (weekly/monthly request counts; without it the app shows "needs management key") |
-| `LITELLM_BASE_URL` | for Codex | — | LiteLLM proxy base URL |
-| `LITELLM_API_KEY` | for Codex | — | dedicated key allowed to read `GET /user/daily/activity` |
+| `LIOS_CODEX_AUTH_PATH` | no | `/data/codex-auth.json` | Codex OAuth token file (written with mode 0600, never stored in the history DB or returned by the API) |
+| `LIOS_CODEX_ISSUER` | no | `https://auth.openai.com` | Codex OAuth issuer override (fixture/E2E runs) |
+| `LIOS_CODEX_USAGE_URL` | no | `https://chatgpt.com/backend-api/wham/usage` | Codex usage endpoint override (fixture/E2E runs) |
+| `LITELLM_BASE_URL` | no | — | LiteLLM proxy base URL; with `LITELLM_API_KEY`, per-day request/token counts are kept in history only (not shown in the Codex UI) |
+| `LITELLM_API_KEY` | no | — | dedicated key allowed to read `GET /user/daily/activity` |
 
-Endpoints (all except `/healthz` require `Authorization: Bearer <LIOS_APP_TOKEN>`):
+Endpoints (all except `/healthz` require `Authorization: Bearer <LIOS_...>`):
 
 - `GET /healthz`
 - `GET /v1/ai-usage/latest`
 - `GET /v1/ai-usage/history?provider=openrouter&limit=100`
+- `POST /v1/codex/connect` — start the Codex device-code login; returns `flow_id`,
+  `verification_url`, `user_code`, `interval_seconds` and `expires_in_seconds`
+- `GET /v1/codex/connect/{flow_id}` — poll the login: `pending`, `connected`,
+  `expired`, or `failed` (the app shows the verification URL and user code and polls
+  until the browser approval completes)
+
+### Codex login
+
+Codex uses Lios' own ChatGPT login through the Codex device-code flow: the server asks
+for a user code, the user approves it in the browser, and the resulting access/refresh
+tokens are stored in `LIOS_CODEX_AUTH_PATH` (default `/data/codex-auth.json`, mode
+0600). Tokens are never logged, never written to the history database and never
+returned by the API. Access tokens are refreshed at `https://auth.openai.com/oauth/token`;
+refresh tokens rotate, and a rotated pair is written atomically (temp file + rename) so
+a crash cannot truncate the file. A rejected login or refresh clears the stored tokens,
+reports `not_connected` and never shows 0% or 100%; any last good values stay visible
+under the normal stale rules. When the device-code flow completes, the server fetches
+and stores a Codex snapshot before answering `connected`, so the app's reload already
+shows the current values. If LiteLLM traffic counts are configured, their per-day
+history is still recorded when Codex is not connected, its login is rejected or the
+usage endpoint fails.
 
 Container:
 
@@ -68,6 +93,13 @@ fetched, usd limits, balance and spend, and supports pull to refresh. For OpenRo
 shows the account balance, account spend today and the number of requests for the last
 7 completed UTC days and the current UTC month (today excluded; activity days are UTC).
 Per-API-key values (key limit/remaining and key spend) are not shown.
+
+For Codex it shows the share still **available** (`100 - used_percent`) for the 5-hour
+and weekly windows, with reset times and the plan. Request and token counts are still
+recorded in history when LiteLLM is configured, but are not shown. When Codex is not
+connected the section shows "not connected" with a "Connect Codex" button that starts
+the device-code flow and displays the verification URL and user code until the login
+completes; it never shows 0% or 100% in place of missing data.
 
 ## License
 

@@ -131,8 +131,9 @@ impl Store {
         rows.collect()
     }
 
-    /// Successful snapshots with payloads, newest first (for daily-series merging).
-    pub fn ok_snapshots_desc(
+    /// Snapshots that carry a payload, newest first (for daily-series merging).
+    /// Failed and not-connected rows can carry traffic history alongside their error.
+    pub fn snapshots_with_values_desc(
         &self,
         provider: &str,
         limit: u32,
@@ -140,7 +141,7 @@ impl Store {
         let conn = self.conn.lock().expect("store mutex poisoned");
         let mut stmt = conn.prepare(
             "SELECT id, provider, fetched_at, outcome, error, payload
-             FROM snapshots WHERE provider = ?1 AND outcome = 'ok' AND payload IS NOT NULL
+             FROM snapshots WHERE provider = ?1 AND payload IS NOT NULL
              ORDER BY fetched_at DESC, id DESC LIMIT ?2",
         )?;
         let rows = stmt.query_map(params![provider, limit], row_from_sql)?;

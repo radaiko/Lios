@@ -55,7 +55,11 @@ struct AIUsageView: View {
                     }
 
                     ForEach(response.sources) { source in
-                        SourceSection(source: source, status: effectiveStatus(source, response: response))
+                        SourceSection(
+                            source: source,
+                            status: effectiveStatus(source, response: response),
+                            onRefresh: { Task { await model.load() } }
+                        )
                     }
                 } else if !model.isLoading {
                     Section {
@@ -162,6 +166,8 @@ struct SettingsView: View {
 struct SourceSection: View {
     let source: Source
     let status: String
+    var onRefresh: () -> Void = {}
+    @State private var showCodexConnect = false
 
     var body: some View {
         Section {
@@ -174,7 +180,7 @@ struct SourceSection: View {
 
             if let fetchedAt = source.fetchedAt {
                 HStack {
-                    Text(status == "failed" || status == "stale" ? "Last good values from" : "Fetched")
+                    Text(status == "failed" || status == "stale" || (status == "not_connected" && source.values != nil) ? "Last good values from" : "Fetched")
                     Spacer()
                     Text(fetchedAt.formatted(date: .abbreviated, time: .shortened))
                         .foregroundStyle(.secondary)
@@ -203,6 +209,15 @@ struct SourceSection: View {
                     .foregroundStyle(.secondary)
             }
 
+            if source.provider == "codex" && status == "not_connected" {
+                Button("Connect Codex") {
+                    showCodexConnect = true
+                }
+                .sheet(isPresented: $showCodexConnect) {
+                    CodexConnectView(onConnected: onRefresh)
+                }
+            }
+
             if let values = source.values {
                 ValuesView(values: values, derived: source.derived, dimmed: status != "ok")
             } else if status == "ok" || status == "stale" {
@@ -226,7 +241,40 @@ struct ValuesView: View {
 
         // Per-API-key values (key limit/remaining, key spend) are not shown for
         // OpenRouter; the server may still keep recording them in history.
-        if values.provider != "openrouter" {
+        if values.provider == "codex" {
+            if let plan = values.plan {
+                row("Plan", plan)
+            }
+            ForEach(values.windows) { window in
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack {
+                        Text(window.label)
+                        Spacer()
+                        if let used = window.usedPercent {
+                            Text("\(Int((100 - used).rounded()))% available")
+                                .monospacedDigit()
+                        } else if let remaining = window.remainingPercent {
+                            Text("\(Int(remaining.rounded()))% available")
+                                .monospacedDigit()
+                        } else {
+                            Text("—")
+                        }
+                    }
+                    if let used = window.usedPercent {
+                        ProgressView(value: min(max(100 - used, 0), 100), total: 100)
+                    }
+                    if let resetsAt = window.resetsAt {
+                        Text("Resets \(resetsAt.formatted(date: .abbreviated, time: .shortened))")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else if let resetsText = window.resetsText {
+                        Text("Resets \(resetsText)")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+        } else if values.provider != "openrouter" {
             ForEach(values.windows) { window in
                 VStack(alignment: .leading, spacing: 4) {
                     HStack {
@@ -302,22 +350,6 @@ struct ValuesView: View {
         } else if let month = values.spendThisMonth {
             row("Extra usage this month", money(month))
         }
-        if values.provider == "codex" || derived?.today != nil || derived?.last7Days != nil {
-            if let today = derived?.today {
-                row("Requests today", String(today.requests))
-                row("Tokens today", formatNumber(today.tokens))
-            } else {
-                row("Requests today", "—")
-                row("Tokens today", "—")
-            }
-            if let week = derived?.last7Days {
-                row("Requests 7 days", String(week.requests))
-                row("Tokens 7 days", formatNumber(week.tokens))
-            } else {
-                row("Requests 7 days", "—")
-                row("Tokens 7 days", "—")
-            }
-        }
         if let details = values.details {
             let visible = details.filter { line in
                 !(values.provider == "openrouter" && line.hasPrefix("API key"))
@@ -352,6 +384,114 @@ struct ValuesView: View {
         let formatter = NumberFormatter()
         formatter.numberStyle = .decimal
         return formatter.string(from: NSNumber(value: value)) ?? String(value)
+    }
+}
+
+struct CodexConnectView: View {
+    @Environment(\.dismiss) private var dismiss
+    let onConnected: () -> Void
+    @State private var start: CodexConnectStart?
+    @State private var phase = "starting"
+    @State private var errorText: String?
+
+    private let client = ApiClient()
+
+    var body: some View {
+        NavigationStack {
+            VStack(alignment: .leading, spacing: 16) {
+                if phase == "starting" {
+                    ProgressView("Starting…")
+                } else if phase == "waiting", let start = start {
+                    Text("1. Open this URL in your browser:")
+                        .font(.headline)
+                    Text(start.verificationUrl)
+                        .textSelection(.enabled)
+                    if let url = URL(string: start.verificationUrl) {
+                        Link("Open verification page", destination: url)
+                    }
+                    Text("2. Enter this code:")
+                        .font(.headline)
+                    Text(start.userCode)
+                        .font(.system(.title, design: .monospaced))
+                        .textSelection(.enabled)
+                    HStack(spacing: 8) {
+                        ProgressView()
+                        Text("Waiting for sign-in…")
+                            .foregroundStyle(.secondary)
+                    }
+                } else if phase == "connected" {
+                    Label("Connected", systemImage: "checkmark.circle.fill")
+                        .foregroundStyle(.green)
+                } else {
+                    if let errorText = errorText {
+                        Text(errorText)
+                            .foregroundStyle(.red)
+                    }
+                    Button("Try again") {
+                        Task { await begin() }
+                    }
+                }
+                Spacer()
+            }
+            .padding()
+            .navigationTitle("Connect Codex")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Close") { dismiss() }
+                }
+            }
+        }
+        .task {
+            if start == nil && errorText == nil {
+                await begin()
+            }
+        }
+    }
+
+    private func begin() async {
+        phase = "starting"
+        errorText = nil
+        start = nil
+        do {
+            let started = try await client.startCodexConnect()
+            start = started
+            phase = "waiting"
+            await poll(flowId: started.flowId, intervalSeconds: started.intervalSeconds)
+        } catch {
+            errorText = error.localizedDescription
+            phase = "failed"
+        }
+    }
+
+    private func poll(flowId: String, intervalSeconds: Int) async {
+        let interval = max(intervalSeconds, 3)
+        while !Task.isCancelled {
+            try? await Task.sleep(nanoseconds: UInt64(interval) * 1_000_000_000)
+            if Task.isCancelled { return }
+            do {
+                let status = try await client.pollCodexConnect(flowId: flowId)
+                switch status.status {
+                case "connected":
+                    phase = "connected"
+                    onConnected()
+                    return
+                case "expired":
+                    errorText = "The code expired. Start the connection again."
+                    phase = "failed"
+                    return
+                case "failed":
+                    errorText = status.error ?? "Codex login failed."
+                    phase = "failed"
+                    return
+                default:
+                    continue
+                }
+            } catch {
+                errorText = error.localizedDescription
+                phase = "failed"
+                return
+            }
+        }
     }
 }
 

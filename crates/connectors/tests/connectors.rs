@@ -1,11 +1,17 @@
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use axum::extract::Query;
-use axum::routing::get;
+use axum::extract::{Form, Query};
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::{DateTime, Utc};
 use lios_connector_sdk::{ConnectionState, Connector, ErrorKind};
 use lios_connectors::claude::{parse_claude_usage, ClaudeConnector};
+use lios_connectors::codex::{
+    exchange_device_code, parse_codex_usage, poll_device_authorization, request_device_code,
+    CodexAuthStore, CodexConnector, CodexEndpoints, CodexTokens, DevicePoll, CODEX_CLIENT_ID,
+};
 use lios_connectors::litellm_codex::{parse_litellm_page, LiteLlmCodexConnector};
 use lios_connectors::openrouter::{
     completed_utc_window, parse_openrouter, parse_openrouter_activity, OpenRouterConnector,
@@ -568,4 +574,462 @@ async fn litellm_fetches_30_days_and_follows_all_pages() {
         (day("2026-12-26").requests, day("2026-12-26").tokens),
         (3, 220)
     );
+}
+
+fn temp_dir(tag: &str) -> std::path::PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("lios-{tag}-{}-{nanos}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn jwt_with_exp(exp: i64, account_id: &str) -> String {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use base64::Engine as _;
+    let header = URL_SAFE_NO_PAD.encode(br#"{"alg":"none","typ":"JWT"}"#);
+    let payload = serde_json::json!({
+        "exp": exp,
+        "https://api.openai.com/auth": {
+            "chatgpt_account_id": account_id,
+            "chatgpt_data_residency": "us"
+        }
+    });
+    let payload = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&payload).unwrap());
+    format!("{header}.{payload}.sig")
+}
+
+#[test]
+fn codex_parses_usage_fixture_available_windows_and_plan() {
+    let values = parse_codex_usage(&fixture("codex_usage.json")).unwrap();
+    assert_eq!(values.provider, "codex");
+    assert_eq!(values.plan.as_deref(), Some("Plus"));
+    assert_eq!(values.windows.len(), 2);
+
+    let session = &values.windows[0];
+    assert_eq!(session.label, "5-hour");
+    assert!((session.used_percent.unwrap() - 12.0).abs() < 1e-9);
+    assert!((session.remaining_percent.unwrap() - 88.0).abs() < 1e-9);
+    assert_eq!(
+        session.resets_at.unwrap().to_rfc3339(),
+        "2026-12-26T17:00:00+00:00"
+    );
+
+    let weekly = &values.windows[1];
+    assert_eq!(weekly.label, "Weekly");
+    assert!((weekly.used_percent.unwrap() - 37.5).abs() < 1e-9);
+    assert!((weekly.remaining_percent.unwrap() - 62.5).abs() < 1e-9);
+    assert_eq!(
+        weekly.resets_at.unwrap().to_rfc3339(),
+        "2026-12-30T00:00:00+00:00"
+    );
+}
+
+#[test]
+fn codex_usage_never_fabricates_percent_on_empty_or_broken_payload() {
+    for payload in [
+        json!({}),
+        json!({"rate_limit": {}}),
+        json!({"rate_limit": {"primary_window": {}}}),
+        json!({"rate_limit": {"primary_window": {"used_percent": -1.0}}}),
+        json!({"rate_limit": {"primary_window": {"used_percent": "12"}}}),
+    ] {
+        let err = parse_codex_usage(&payload).unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Parse, "payload {payload}");
+    }
+}
+
+#[test]
+fn codex_usage_labels_by_duration_and_accepts_numeric_reset() {
+    let payload = json!({
+        "plan_type": "self_serve_business_usage_based",
+        "rate_limit": {
+            "primary_window": {
+                "used_percent": 5.0,
+                "reset_at": 1798300000,
+                "limit_window_seconds": 604800
+            }
+        }
+    });
+    let values = parse_codex_usage(&payload).unwrap();
+    assert_eq!(
+        values.plan.as_deref(),
+        Some("Self Serve Business Usage Based")
+    );
+    assert_eq!(values.windows.len(), 1);
+    let window = &values.windows[0];
+    assert_eq!(window.label, "Weekly");
+    assert_eq!(
+        window.resets_at.unwrap(),
+        DateTime::from_timestamp(1798300000, 0).unwrap()
+    );
+}
+
+#[tokio::test]
+async fn codex_connector_not_connected_without_token_file() {
+    let dir = temp_dir("codex-missing");
+    let store = CodexAuthStore::new(dir.join("codex-auth.json"));
+    let connector = CodexConnector::new(store, None);
+    assert_eq!(connector.connection().state, ConnectionState::NotConnected);
+    let err = connector
+        .fetch(&reqwest::Client::new(), now())
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind, ErrorKind::NotConnected);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn codex_fetch_uses_oauth_token_headers_and_records_litellm_daily() {
+    let dir = temp_dir("codex-fetch");
+    let access = jwt_with_exp(2_000_000_000, "acct-fixture");
+    let store = CodexAuthStore::new(dir.join("codex-auth.json"));
+    store
+        .save_tokens(&CodexTokens::new(access.clone(), "refresh-fixture"))
+        .await
+        .unwrap();
+
+    let seen_usage: Arc<Mutex<Vec<(String, String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_usage_handler = seen_usage.clone();
+    let app = Router::new()
+        .route(
+            "/backend-api/wham/usage",
+            get(move |headers: axum::http::HeaderMap| {
+                let seen = seen_usage_handler.clone();
+                async move {
+                    let auth = headers
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    let account = headers
+                        .get("chatgpt-account-id")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    let residency = headers
+                        .get("x-openai-internal-codex-residency")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    seen.lock().unwrap().push((auth, account, residency));
+                    Json(fixture("codex_usage.json"))
+                }
+            }),
+        )
+        .route(
+            "/user/daily/activity",
+            get(|Query(params): Query<HashMap<String, String>>| async move {
+                if params.get("page").map(String::as_str) == Some("2") {
+                    Json(fixture("litellm_activity_page2.json"))
+                } else {
+                    Json(fixture("litellm_activity_page1.json"))
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let base = format!("http://{addr}");
+    let endpoints = CodexEndpoints {
+        issuer: base.clone(),
+        usage_url: format!("{base}/backend-api/wham/usage"),
+        client_id: CODEX_CLIENT_ID.to_string(),
+    };
+    let litellm = LiteLlmCodexConnector::new(Some(base), Some("litellm-key".into()));
+    let connector = CodexConnector::with_endpoints(store, Some(litellm), endpoints);
+    assert!(connector.connection().is_ready());
+
+    let values = connector
+        .fetch(&reqwest::Client::new(), now())
+        .await
+        .unwrap();
+    assert_eq!(values.plan.as_deref(), Some("Plus"));
+    assert_eq!(values.windows.len(), 2);
+    assert!(!values.daily.is_empty());
+    assert_eq!(
+        values
+            .daily
+            .iter()
+            .find(|d| d.date == "2026-12-25")
+            .unwrap()
+            .requests,
+        5
+    );
+    let seen = seen_usage.lock().unwrap().clone();
+    assert_eq!(
+        seen,
+        vec![(
+            format!("Bearer {access}"),
+            "acct-fixture".to_string(),
+            "us".to_string()
+        )]
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn codex_refresh_rotates_refresh_token_atomically_with_0600() {
+    let dir = temp_dir("codex-refresh");
+    let expired = jwt_with_exp(1_000_000_000, "acct-old");
+    let fresh = jwt_with_exp(2_000_000_000, "acct-fixture");
+    let path = dir.join("codex-auth.json");
+    let store = CodexAuthStore::new(&path);
+    store
+        .save_tokens(&CodexTokens::new(expired, "old-refresh-token"))
+        .await
+        .unwrap();
+
+    let seen_form: Arc<Mutex<Vec<HashMap<String, String>>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_usage: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+    let form_handler = seen_form.clone();
+    let usage_handler = seen_usage.clone();
+    let fresh_for_token = fresh.clone();
+    let app = Router::new()
+        .route(
+            "/oauth/token",
+            post(move |Form(form): Form<HashMap<String, String>>| {
+                let seen = form_handler.clone();
+                let fresh = fresh_for_token.clone();
+                async move {
+                    seen.lock().unwrap().push(form);
+                    Json(json!({
+                        "access_token": fresh,
+                        "refresh_token": "new-refresh-token",
+                        "expires_in": 3600
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/backend-api/wham/usage",
+            get(move |headers: axum::http::HeaderMap| {
+                let seen = usage_handler.clone();
+                async move {
+                    *seen.lock().unwrap() = headers
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    Json(fixture("codex_usage.json"))
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let base = format!("http://{addr}");
+    let endpoints = CodexEndpoints {
+        issuer: base.clone(),
+        usage_url: format!("{base}/backend-api/wham/usage"),
+        client_id: CODEX_CLIENT_ID.to_string(),
+    };
+    let connector = CodexConnector::with_endpoints(store, None, endpoints);
+    let values = connector
+        .fetch(&reqwest::Client::new(), now())
+        .await
+        .unwrap();
+    assert_eq!(values.windows.len(), 2);
+
+    let forms = seen_form.lock().unwrap().clone();
+    assert_eq!(forms.len(), 1);
+    assert_eq!(
+        forms[0].get("grant_type").map(String::as_str),
+        Some("refresh_token")
+    );
+    assert_eq!(
+        forms[0].get("refresh_token").map(String::as_str),
+        Some("old-refresh-token")
+    );
+    assert_eq!(
+        forms[0].get("client_id").map(String::as_str),
+        Some(CODEX_CLIENT_ID)
+    );
+    assert_eq!(*seen_usage.lock().unwrap(), format!("Bearer {fresh}"));
+
+    let raw = std::fs::read_to_string(&path).unwrap();
+    assert!(raw.contains("new-refresh-token"), "rotated token stored");
+    assert!(!raw.contains("old-refresh-token"), "spent token replaced");
+    assert!(!raw.contains("\"tokens\""));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "token file must be 0600");
+    }
+    let entries = std::fs::read_dir(&dir).unwrap().count();
+    assert_eq!(entries, 1, "no temporary files left behind");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn codex_rejected_refresh_becomes_not_connected_and_clears_tokens() {
+    let dir = temp_dir("codex-rejected");
+    let path = dir.join("codex-auth.json");
+    let store = CodexAuthStore::new(&path);
+    store
+        .save_tokens(&CodexTokens::new(
+            jwt_with_exp(1_000_000_000, "acct-old"),
+            "spent-refresh",
+        ))
+        .await
+        .unwrap();
+    let app = Router::new().route(
+        "/oauth/token",
+        post(|| async {
+            (
+                axum::http::StatusCode::BAD_REQUEST,
+                Json(json!({"error": "invalid_grant"})),
+            )
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let base = format!("http://{addr}");
+    let endpoints = CodexEndpoints {
+        issuer: base.clone(),
+        usage_url: format!("{base}/backend-api/wham/usage"),
+        client_id: CODEX_CLIENT_ID.to_string(),
+    };
+    let connector = CodexConnector::with_endpoints(store, None, endpoints);
+    let err = connector
+        .fetch(&reqwest::Client::new(), now())
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind, ErrorKind::NotConnected);
+    assert!(!path.exists());
+    assert_eq!(connector.connection().state, ConnectionState::NotConnected);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn codex_device_flow_helpers_poll_then_exchange() {
+    let claims = jwt_with_exp(2_000_000_000, "acct-fixture");
+    let poll_count = Arc::new(AtomicUsize::new(0));
+    let poll_handler = poll_count.clone();
+    let seen_exchange: Arc<Mutex<Vec<HashMap<String, String>>>> = Arc::new(Mutex::new(Vec::new()));
+    let exchange_handler = seen_exchange.clone();
+    let claims_for_exchange = claims.clone();
+    let app = Router::new()
+        .route(
+            "/api/accounts/deviceauth/usercode",
+            post(|Json(body): Json<Value>| async move {
+                assert_eq!(body["client_id"], CODEX_CLIENT_ID);
+                Json(fixture("codex_device_usercode.json"))
+            }),
+        )
+        .route(
+            "/api/accounts/deviceauth/token",
+            post(move |Json(body): Json<Value>| {
+                let count = poll_handler.clone();
+                async move {
+                    assert_eq!(body["device_auth_id"], "device-fixture-1");
+                    assert_eq!(body["user_code"], "ABCD-1234");
+                    if count.fetch_add(1, Ordering::SeqCst) == 0 {
+                        (
+                            axum::http::StatusCode::FORBIDDEN,
+                            Json(json!({"error": "pending"})),
+                        )
+                    } else {
+                        (
+                            axum::http::StatusCode::OK,
+                            Json(fixture("codex_device_token.json")),
+                        )
+                    }
+                }
+            }),
+        )
+        .route(
+            "/oauth/token",
+            post(move |Form(form): Form<HashMap<String, String>>| {
+                let seen = exchange_handler.clone();
+                let access = claims_for_exchange.clone();
+                async move {
+                    seen.lock().unwrap().push(form);
+                    Json(json!({
+                        "access_token": access,
+                        "refresh_token": "refresh-from-login"
+                    }))
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let base = format!("http://{addr}");
+    let endpoints = CodexEndpoints {
+        issuer: base.clone(),
+        usage_url: format!("{base}/backend-api/wham/usage"),
+        client_id: CODEX_CLIENT_ID.to_string(),
+    };
+    let http = reqwest::Client::new();
+
+    let device = request_device_code(&http, &endpoints).await.unwrap();
+    assert_eq!(device.device_auth_id, "device-fixture-1");
+    assert_eq!(device.user_code, "ABCD-1234");
+    assert_eq!(device.verification_url, format!("{base}/codex/device"));
+    assert_eq!(device.interval_seconds, 5);
+    assert_eq!(device.expires_in_seconds, 900);
+
+    assert_eq!(
+        poll_device_authorization(&http, &endpoints, &device.device_auth_id, &device.user_code)
+            .await
+            .unwrap(),
+        DevicePoll::Pending
+    );
+    let authorized =
+        poll_device_authorization(&http, &endpoints, &device.device_auth_id, &device.user_code)
+            .await
+            .unwrap();
+    let DevicePoll::Authorized {
+        authorization_code,
+        code_verifier,
+    } = authorized
+    else {
+        panic!("expected authorization");
+    };
+    assert_eq!(authorization_code, "code-fixture-1");
+    assert_eq!(code_verifier, "verifier-fixture-1");
+
+    let tokens = exchange_device_code(&http, &endpoints, &authorization_code, &code_verifier)
+        .await
+        .unwrap();
+    let dir = temp_dir("codex-exchange");
+    let path = dir.join("codex-auth.json");
+    let store = CodexAuthStore::new(&path);
+    store.save_tokens(&tokens).await.unwrap();
+    assert!(store.has_tokens());
+
+    let forms = seen_exchange.lock().unwrap().clone();
+    assert_eq!(forms.len(), 1);
+    assert_eq!(
+        forms[0].get("grant_type").map(String::as_str),
+        Some("authorization_code")
+    );
+    assert_eq!(
+        forms[0].get("code").map(String::as_str),
+        Some("code-fixture-1")
+    );
+    assert_eq!(
+        forms[0].get("redirect_uri").map(String::as_str),
+        Some(format!("{base}/deviceauth/callback").as_str())
+    );
+    assert_eq!(
+        forms[0].get("code_verifier").map(String::as_str),
+        Some("verifier-fixture-1")
+    );
+    let _ = std::fs::remove_dir_all(dir);
 }

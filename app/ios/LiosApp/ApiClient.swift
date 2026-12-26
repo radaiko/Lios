@@ -33,18 +33,21 @@ struct LiosConfig {
 }
 
 struct ApiClient {
-    func fetchLatest() async throws -> LatestResponse {
+    private func request(path: String, method: String) throws -> URLRequest {
         let base = LiosConfig.serverUrl.trimmingCharacters(in: .whitespacesAndNewlines)
         let token = LiosConfig.token.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !base.isEmpty, !token.isEmpty, let url = URL(string: base + "/v1/ai-usage/latest") else {
+        guard !base.isEmpty, !token.isEmpty, let url = URL(string: base + path) else {
             throw ApiError.notConfigured
         }
         var request = URLRequest(url: url)
-        request.httpMethod = "GET"
+        request.httpMethod = method
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.timeoutInterval = 15
+        return request
+    }
 
+    private func data(for request: URLRequest) async throws -> Data {
         let (data, response) = try await URLSession.shared.data(for: request)
         guard let http = response as? HTTPURLResponse else {
             throw ApiError.invalidResponse
@@ -52,6 +55,26 @@ struct ApiClient {
         guard (200...299).contains(http.statusCode) else {
             throw ApiError.server(http.statusCode)
         }
+        return data
+    }
+
+    func fetchLatest() async throws -> LatestResponse {
+        let request = try request(path: "/v1/ai-usage/latest", method: "GET")
+        let data = try await data(for: request)
         return try LiosJSON.decoder().decode(LatestResponse.self, from: data)
+    }
+
+    func startCodexConnect() async throws -> CodexConnectStart {
+        var request = try request(path: "/v1/codex/connect", method: "POST")
+        request.httpBody = Data()
+        let data = try await data(for: request)
+        return try LiosJSON.decoder().decode(CodexConnectStart.self, from: data)
+    }
+
+    func pollCodexConnect(flowId: String) async throws -> CodexConnectStatus {
+        let encoded = flowId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? flowId
+        let request = try request(path: "/v1/codex/connect/\(encoded)", method: "GET")
+        let data = try await data(for: request)
+        return try LiosJSON.decoder().decode(CodexConnectStatus.self, from: data)
     }
 }

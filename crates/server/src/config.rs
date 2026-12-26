@@ -2,10 +2,14 @@ use std::time::Duration;
 
 use chrono_tz::Tz;
 use lios_connector_sdk::Connector;
-use lios_connectors::{ClaudeConnector, LiteLlmCodexConnector, OpenRouterConnector};
+use lios_connectors::{
+    ClaudeConnector, CodexAuthStore, CodexConnector, CodexEndpoints, LiteLlmCodexConnector,
+    OpenRouterConnector,
+};
 
 pub const DEFAULT_BIND: &str = "0.0.0.0:8080";
 pub const DEFAULT_DB_PATH: &str = "/data/lios.db";
+pub const DEFAULT_CODEX_AUTH_PATH: &str = "/data/codex-auth.json";
 pub const DEFAULT_INTERVAL_SECS: u64 = 900;
 pub const DEFAULT_STALE_AFTER_SECS: u64 = 1800;
 pub const DEFAULT_TZ: &str = "UTC";
@@ -21,7 +25,8 @@ pub struct Config {
     pub tz: Tz,
     pub openrouter: OpenRouterConnector,
     pub claude: ClaudeConnector,
-    pub codex: LiteLlmCodexConnector,
+    pub codex: CodexConnector,
+    pub codex_endpoints: CodexEndpoints,
 }
 
 pub struct ParsedEnv {
@@ -76,10 +81,26 @@ impl Config {
             env_nonempty("OPENROUTER_BASE_URL"),
         );
         let claude = ClaudeConnector::new();
-        let codex = LiteLlmCodexConnector::new(
+        let codex_auth_path = env_nonempty("LIOS_CODEX_AUTH_PATH")
+            .unwrap_or_else(|| DEFAULT_CODEX_AUTH_PATH.to_string());
+        let codex_store = CodexAuthStore::new(codex_auth_path);
+        let litellm = LiteLlmCodexConnector::new(
             env_nonempty("LITELLM_BASE_URL"),
             env_nonempty("LITELLM_API_KEY"),
         );
+        let litellm = if litellm.connection().is_ready() {
+            Some(litellm)
+        } else {
+            None
+        };
+        let mut codex_endpoints = CodexEndpoints::default();
+        if let Some(issuer) = env_nonempty("LIOS_CODEX_ISSUER") {
+            codex_endpoints.issuer = issuer.trim_end_matches('/').to_string();
+        }
+        if let Some(usage_url) = env_nonempty("LIOS_CODEX_USAGE_URL") {
+            codex_endpoints.usage_url = usage_url;
+        }
+        let codex = CodexConnector::with_endpoints(codex_store, litellm, codex_endpoints.clone());
         if !openrouter.connection().is_ready() {
             warnings.push(
                 "OpenRouter connector not connected: OPENROUTER_API_KEY is not set".to_string(),
@@ -91,10 +112,10 @@ impl Config {
             );
         }
         if !codex.connection().is_ready() {
-            warnings.push(format!(
-                "Codex (LiteLLM) connector not connected: {}",
-                codex.connection().detail.unwrap_or_default()
-            ));
+            warnings.push(
+                "Codex connector not connected: start the Codex connect flow from the app"
+                    .to_string(),
+            );
         }
 
         Ok(ParsedEnv {
@@ -108,6 +129,7 @@ impl Config {
                 openrouter,
                 claude,
                 codex,
+                codex_endpoints,
             },
             warnings,
         })

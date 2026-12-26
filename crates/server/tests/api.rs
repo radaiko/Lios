@@ -1,18 +1,89 @@
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::Body;
+use axum::extract::Json;
 use axum::http::{Request, StatusCode};
+use axum::routing::{get, post};
+use axum::Router;
 use chrono::{DateTime, Utc};
 use chrono_tz::Tz;
 use http_body_util::BodyExt;
-use lios_connector_sdk::{Money, ProviderValues};
+use lios_connector_sdk::{Connector, Money, ProviderValues};
+use lios_connectors::codex::{CodexTokens, CODEX_CLIENT_ID};
+use lios_connectors::{CodexAuthStore, CodexConnector, CodexEndpoints, LiteLlmCodexConnector};
 use lios_server::api::{build_latest, router, AppState};
+use lios_server::codex_connect::CodexConnectManager;
+use lios_server::scheduler;
 use lios_server::store::Store;
-use serde_json::Value;
+use serde_json::{json, Value};
 use tower::ServiceExt;
 
 const TOKEN: &str = "test-token-0123456789abcdef";
+
+fn fixture(name: &str) -> Value {
+    let path = format!(
+        "{}/../connectors/tests/fixtures/{name}",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    serde_json::from_str(&std::fs::read_to_string(path).expect("fixture readable"))
+        .expect("fixture is JSON")
+}
+
+fn unique_dir(tag: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "lios-{tag}-{}-{}",
+        std::process::id(),
+        Utc::now().timestamp_nanos_opt().unwrap_or(0)
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// Mock for the LiteLLM activity pages plus a Codex usage endpoint that answers with
+/// `usage_status` and an OAuth token endpoint that rejects refresh tokens with 400.
+async fn spawn_codex_mock(usage_status: u16) -> String {
+    let app = Router::new()
+        .route(
+            "/user/daily/activity",
+            get(|uri: axum::http::Uri| async move {
+                let page2 = uri
+                    .query()
+                    .map(|q| q.split('&').any(|part| part == "page=2"))
+                    .unwrap_or(false);
+                if page2 {
+                    Json(fixture("litellm_activity_page2.json"))
+                } else {
+                    Json(fixture("litellm_activity_page1.json"))
+                }
+            }),
+        )
+        .route(
+            "/backend-api/wham/usage",
+            get(move || async move {
+                (
+                    StatusCode::from_u16(usage_status).unwrap(),
+                    Json(json!({"error": "usage failure"})),
+                )
+            }),
+        )
+        .route(
+            "/oauth/token",
+            post(|| async {
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"error": "invalid_grant"})),
+                )
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    format!("http://{addr}")
+}
 
 fn ts(s: &str) -> DateTime<Utc> {
     DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc)
@@ -688,4 +759,443 @@ fn codex_today_uses_configured_timezone_and_is_null_without_data() {
         .unwrap();
     assert!(codex["derived"]["today"].is_null());
     assert!(codex["derived"]["last_7_days"]["requests"] == 4);
+}
+
+#[test]
+fn not_connected_keeps_old_values_under_stale_rules() {
+    let store = Arc::new(Store::open_in_memory().unwrap());
+    let old_values = ProviderValues {
+        provider: "codex".to_string(),
+        plan: Some("Plus".to_string()),
+        windows: vec![lios_connector_sdk::UsageWindow {
+            label: "5-hour".to_string(),
+            used_percent: Some(12.0),
+            remaining_percent: Some(88.0),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let good_at = ts("2026-12-26T10:00:00Z");
+    store
+        .record("codex", good_at, "ok", None, Some(&old_values))
+        .unwrap();
+    store
+        .record(
+            "codex",
+            ts("2026-12-26T10:10:00Z"),
+            "not_connected",
+            Some("Codex login was rejected; connect Codex again"),
+            None,
+        )
+        .unwrap();
+
+    // Still inside the 30 minute stale limit: not connected, but the last good values remain.
+    let fresh = build_latest(&state(store.clone()), ts("2026-12-26T10:15:00Z")).unwrap();
+    let codex = fresh["sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["provider"] == "codex")
+        .unwrap();
+    assert_eq!(codex["status"], "not_connected");
+    assert_eq!(codex["fetched_at"], good_at.to_rfc3339());
+    assert_eq!(
+        codex["last_attempt_at"],
+        ts("2026-12-26T10:10:00Z").to_rfc3339()
+    );
+    assert_eq!(codex["values"]["plan"], "Plus");
+    assert_eq!(codex["values"]["windows"][0]["remaining_percent"], 88.0);
+    assert_eq!(
+        codex["error"],
+        "Codex login was rejected; connect Codex again"
+    );
+
+    // Past the stale limit the old values are reported stale, never as fresh values or 0%.
+    let old = build_latest(&state(store), ts("2026-12-26T11:00:00Z")).unwrap();
+    let codex = old["sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["provider"] == "codex")
+        .unwrap();
+    assert_eq!(codex["status"], "stale");
+    assert_eq!(codex["values"]["windows"][0]["used_percent"], 12.0);
+    assert_eq!(codex["values"]["windows"][0]["remaining_percent"], 88.0);
+}
+
+#[tokio::test]
+async fn codex_connect_flow_is_authenticated_and_never_exposes_tokens() {
+    let dir = std::env::temp_dir().join(format!(
+        "lios-codex-connect-{}-{}",
+        std::process::id(),
+        Utc::now().timestamp_nanos_opt().unwrap_or(0)
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let token_path = dir.join("codex-auth.json");
+    let auth_store = CodexAuthStore::new(&token_path);
+
+    let polls = Arc::new(AtomicUsize::new(0));
+    let polls_handler = polls.clone();
+    let upstream = Router::new()
+        .route(
+            "/api/accounts/deviceauth/usercode",
+            post(|Json(body): Json<Value>| async move {
+                assert_eq!(body["client_id"], CODEX_CLIENT_ID);
+                Json(json!({
+                    "device_auth_id": "device-1",
+                    "user_code": "WXYZ-9876",
+                    "interval": "3",
+                    "expires_in": 900
+                }))
+            }),
+        )
+        .route(
+            "/api/accounts/deviceauth/token",
+            post(move |Json(body): Json<Value>| {
+                let polls = polls_handler.clone();
+                async move {
+                    assert_eq!(body["device_auth_id"], "device-1");
+                    assert_eq!(body["user_code"], "WXYZ-9876");
+                    if polls.fetch_add(1, Ordering::SeqCst) == 0 {
+                        (
+                            StatusCode::FORBIDDEN,
+                            Json(json!({"error": "authorization_pending"})),
+                        )
+                    } else {
+                        (
+                            StatusCode::OK,
+                            Json(json!({
+                                "authorization_code": "auth-code-1",
+                                "code_verifier": "verifier-1"
+                            })),
+                        )
+                    }
+                }
+            }),
+        )
+        .route(
+            "/oauth/token",
+            post(|body: String| async move {
+                assert!(body.contains("grant_type=authorization_code"));
+                assert!(body.contains("code=auth-code-1"));
+                assert!(body.contains("code_verifier=verifier-1"));
+                Json(json!({
+                    "access_token": "fixture-access-value",
+                    "refresh_token": "fixture-refresh-value"
+                }))
+            }),
+        )
+        .route(
+            "/backend-api/wham/usage",
+            get(|| async { Json(fixture("codex_usage.json")) }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, upstream).await;
+    });
+    let base = format!("http://{addr}");
+    let endpoints = CodexEndpoints {
+        issuer: base.clone(),
+        usage_url: format!("{base}/backend-api/wham/usage"),
+        client_id: CODEX_CLIENT_ID.to_string(),
+    };
+    let manager = Arc::new(CodexConnectManager::new(
+        auth_store.clone(),
+        endpoints.clone(),
+    ));
+    let connector = Arc::new(CodexConnector::with_endpoints(auth_store, None, endpoints));
+    let store = Arc::new(Store::open_in_memory().unwrap());
+    let state = AppState::new(
+        store.clone(),
+        TOKEN.to_string(),
+        Duration::from_secs(1800),
+        Tz::UTC,
+    )
+    .with_codex_connect(manager, reqwest::Client::new())
+    .with_codex_connector(connector);
+    let app = router(state);
+
+    // Both endpoints require the bearer token.
+    let start_no_auth = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/codex/connect")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(start_no_auth.status(), StatusCode::UNAUTHORIZED);
+
+    let poll_unknown_no_auth = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/codex/connect/unknown")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(poll_unknown_no_auth.status(), StatusCode::UNAUTHORIZED);
+
+    let start = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/codex/connect")
+                .header("Authorization", format!("Bearer {TOKEN}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(start.status(), StatusCode::OK);
+    let start_bytes = start.into_body().collect().await.unwrap().to_bytes();
+    let start_text = String::from_utf8_lossy(&start_bytes).to_string();
+    assert!(!start_text.contains("fixture-access-value"));
+    assert!(!start_text.contains("fixture-refresh-value"));
+    let start_body: Value = serde_json::from_slice(&start_bytes).unwrap();
+    assert_eq!(
+        start_body["verification_url"],
+        format!("{base}/codex/device")
+    );
+    assert_eq!(start_body["user_code"], "WXYZ-9876");
+    assert_eq!(start_body["interval_seconds"], 3);
+    assert_eq!(start_body["expires_in_seconds"], 900);
+    let flow_id = start_body["flow_id"].as_str().unwrap().to_string();
+
+    let pending = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/v1/codex/connect/{flow_id}"))
+                .header("Authorization", format!("Bearer {TOKEN}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let pending_bytes = pending.into_body().collect().await.unwrap().to_bytes();
+    let pending_body: Value = serde_json::from_slice(&pending_bytes).unwrap();
+    assert_eq!(pending_body["status"], "pending");
+    assert_eq!(pending_body["user_code"], "WXYZ-9876");
+    assert!(!String::from_utf8_lossy(&pending_bytes).contains("fixture-"));
+
+    let connected = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/v1/codex/connect/{flow_id}"))
+                .header("Authorization", format!("Bearer {TOKEN}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let connected_bytes = connected.into_body().collect().await.unwrap().to_bytes();
+    let connected_text = String::from_utf8_lossy(&connected_bytes).to_string();
+    assert_eq!(connected_text, r#"{"status":"connected"}"#);
+    assert!(!connected_text.contains("fixture-"));
+
+    // The snapshot is stored before the status call returns "connected".
+    let immediate = store
+        .latest_attempt("codex")
+        .unwrap()
+        .expect("snapshot stored during connect");
+    assert_eq!(immediate.outcome, "ok");
+    let values = immediate.values.expect("usage values stored");
+    assert_eq!(values.plan.as_deref(), Some("Plus"));
+    assert_eq!(values.windows.len(), 2);
+
+    let file = std::fs::read_to_string(&token_path).unwrap();
+    assert!(file.contains("fixture-access-value"));
+    assert!(file.contains("fixture-refresh-value"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&token_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    // The completed flow is unknown afterwards, and unknown ids are 404.
+    let again = app
+        .oneshot(
+            Request::builder()
+                .uri(format!("/v1/codex/connect/{flow_id}"))
+                .header("Authorization", format!("Bearer {TOKEN}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(again.status(), StatusCode::NOT_FOUND);
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn litellm_daily_history_recorded_without_codex_login() {
+    let base = spawn_codex_mock(500).await;
+    let dir = unique_dir("litellm-no-login");
+    let endpoints = CodexEndpoints {
+        issuer: base.clone(),
+        usage_url: format!("{base}/backend-api/wham/usage"),
+        client_id: CODEX_CLIENT_ID.to_string(),
+    };
+    let litellm = LiteLlmCodexConnector::new(Some(base.clone()), Some("litellm-key".into()));
+    let connector = CodexConnector::with_endpoints(
+        CodexAuthStore::new(dir.join("codex-auth.json")),
+        Some(litellm),
+        endpoints,
+    );
+    assert!(!connector.connection().is_ready());
+    let connectors: Vec<Arc<dyn Connector>> = vec![Arc::new(connector)];
+    let store = Arc::new(Store::open_in_memory().unwrap());
+    let at = ts("2026-12-26T12:00:00Z");
+
+    scheduler::run_cycle(&store, &connectors, &reqwest::Client::new(), at).await;
+
+    let latest = store.latest_attempt("codex").unwrap().unwrap();
+    assert_eq!(latest.outcome, "not_connected");
+    assert_eq!(latest.error.as_deref(), Some("Codex is not connected"));
+    let values = latest.values.as_ref().expect("daily history recorded");
+    assert!(values.plan.is_none());
+    assert!(values.windows.is_empty());
+    assert_eq!(values.daily.len(), 4);
+    assert_eq!(
+        values
+            .daily
+            .iter()
+            .find(|d| d.date == "2026-12-25")
+            .unwrap()
+            .requests,
+        5
+    );
+    assert_eq!(
+        store
+            .daily_sum("codex", "2026-12-25", "2026-12-25")
+            .unwrap(),
+        (5, 400)
+    );
+
+    let body = build_latest(&state(store.clone()), at).unwrap();
+    let codex = body["sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["provider"] == "codex")
+        .unwrap();
+    assert_eq!(codex["status"], "not_connected");
+    assert!(codex["values"].is_null(), "no percentages without login");
+    assert_eq!(codex["derived"]["daily"].as_array().unwrap().len(), 4);
+    assert_eq!(codex["derived"]["today"]["requests"], 3);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn litellm_daily_history_survives_rejected_codex_login() {
+    let base = spawn_codex_mock(401).await;
+    let dir = unique_dir("litellm-rejected");
+    let path = dir.join("codex-auth.json");
+    let auth = CodexAuthStore::new(&path);
+    auth.save_tokens(&CodexTokens::new("rejected-access", "spent-refresh"))
+        .await
+        .unwrap();
+    let endpoints = CodexEndpoints {
+        issuer: base.clone(),
+        usage_url: format!("{base}/backend-api/wham/usage"),
+        client_id: CODEX_CLIENT_ID.to_string(),
+    };
+    let litellm = LiteLlmCodexConnector::new(Some(base.clone()), Some("litellm-key".into()));
+    let connector = CodexConnector::with_endpoints(auth, Some(litellm), endpoints);
+    assert!(connector.connection().is_ready());
+    let connectors: Vec<Arc<dyn Connector>> = vec![Arc::new(connector)];
+    let store = Arc::new(Store::open_in_memory().unwrap());
+    let at = ts("2026-12-26T12:00:00Z");
+
+    scheduler::run_cycle(&store, &connectors, &reqwest::Client::new(), at).await;
+
+    assert!(!path.exists(), "rejected login clears stored tokens");
+    let latest = store.latest_attempt("codex").unwrap().unwrap();
+    assert_eq!(latest.outcome, "not_connected");
+    assert!(latest
+        .error
+        .as_deref()
+        .unwrap()
+        .contains("Codex login was rejected"));
+    let values = latest.values.as_ref().expect("daily history recorded");
+    assert!(values.plan.is_none());
+    assert!(values.windows.is_empty());
+    assert_eq!(values.daily.len(), 4);
+
+    let body = build_latest(&state(store), at).unwrap();
+    let codex = body["sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["provider"] == "codex")
+        .unwrap();
+    assert_eq!(codex["status"], "not_connected");
+    assert!(codex["values"].is_null(), "no percentages after rejection");
+    assert_eq!(codex["derived"]["daily"].as_array().unwrap().len(), 4);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn litellm_daily_history_survives_usage_endpoint_failure() {
+    let base = spawn_codex_mock(500).await;
+    let dir = unique_dir("litellm-usage-failure");
+    let auth = CodexAuthStore::new(dir.join("codex-auth.json"));
+    auth.save_tokens(&CodexTokens::new("opaque-access", "refresh"))
+        .await
+        .unwrap();
+    let endpoints = CodexEndpoints {
+        issuer: base.clone(),
+        usage_url: format!("{base}/backend-api/wham/usage"),
+        client_id: CODEX_CLIENT_ID.to_string(),
+    };
+    let litellm = LiteLlmCodexConnector::new(Some(base.clone()), Some("litellm-key".into()));
+    let connector = CodexConnector::with_endpoints(auth, Some(litellm), endpoints);
+    let connectors: Vec<Arc<dyn Connector>> = vec![Arc::new(connector)];
+    let store = Arc::new(Store::open_in_memory().unwrap());
+    // An earlier reading survives when a later usage fetch fails.
+    store
+        .record(
+            "codex",
+            ts("2026-12-26T10:00:00Z"),
+            "ok",
+            None,
+            Some(&codex_values(&[("2026-12-15", 7, 700)])),
+        )
+        .unwrap();
+    let at = ts("2026-12-26T12:00:00Z");
+
+    scheduler::run_cycle(&store, &connectors, &reqwest::Client::new(), at).await;
+
+    let latest = store.latest_attempt("codex").unwrap().unwrap();
+    assert_eq!(latest.outcome, "failed");
+    assert!(latest.error.as_deref().unwrap().contains("HTTP 500"));
+    let values = latest.values.as_ref().expect("daily history recorded");
+    assert!(values.plan.is_none());
+    assert!(values.windows.is_empty());
+    assert_eq!(values.daily.len(), 4);
+
+    let body = build_latest(&state(store), ts("2026-12-26T12:01:00Z")).unwrap();
+    let codex = body["sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["provider"] == "codex")
+        .unwrap();
+    assert_eq!(codex["status"], "failed");
+    let daily = codex["derived"]["daily"].as_array().unwrap();
+    assert_eq!(daily.len(), 5, "old and new daily history both kept");
+    assert!(daily.iter().any(|d| d["date"] == "2026-12-15"));
+    assert_eq!(codex["derived"]["today"]["requests"], 3);
+    let _ = std::fs::remove_dir_all(dir);
 }
