@@ -30,7 +30,21 @@ pub async fn run_cycle(
         let result = tokio::time::timeout(FETCH_TIMEOUT, connector.fetch(http, now)).await;
         match result {
             Ok(Ok(values)) => match store.record(provider, now, "ok", None, Some(&values)) {
-                Ok(id) => info!(provider, snapshot_id = id, "snapshot stored"),
+                Ok(id) => {
+                    if !values.daily.is_empty() {
+                        if let Err(e) = store.upsert_daily(provider, &values.daily) {
+                            warn!(provider, error = %e, "failed to store daily usage");
+                        }
+                    }
+                    if let Some(window) = &values.daily_window {
+                        if let Err(e) =
+                            store.upsert_daily_coverage(provider, &window.from, &window.to)
+                        {
+                            warn!(provider, error = %e, "failed to store daily coverage");
+                        }
+                    }
+                    info!(provider, snapshot_id = id, "snapshot stored");
+                }
                 Err(e) => warn!(provider, error = %e, "failed to store snapshot"),
             },
             Ok(Err(err)) => {

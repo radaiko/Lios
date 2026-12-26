@@ -275,17 +275,32 @@ struct ValuesView: View {
         } else if values.provider == "openrouter" {
             row("Account spend today", "—")
         }
-        if let month = derived?.accountSpendThisMonth {
-            row(
-                month.approximate == true ? "Account spend this month (approx.)" : "Account spend this month",
-                money(Money(amount: month.amount, currency: month.currency))
-            )
+        if values.provider == "openrouter" {
+            if derived?.needsManagementKey == true {
+                row("Requests, 7 days (UTC, excl. today)", "needs management key")
+                row("Requests, this month (UTC, excl. today)", "needs management key")
+            } else {
+                if let week = derived?.requestsWeek {
+                    row("Requests, 7 days (UTC, excl. today)", formatNumber(week.requests))
+                } else {
+                    row("Requests, 7 days (UTC, excl. today)", "—")
+                }
+                if let month = derived?.requestsMonth {
+                    let suffix = month.complete == false ? " (incomplete)" : ""
+                    row("Requests, this month (UTC, excl. today)", formatNumber(month.requests) + suffix)
+                } else {
+                    row("Requests, this month (UTC, excl. today)", "—")
+                }
+                if derived?.requestsMonth?.complete == false {
+                    Text("Incomplete: the first days of this month are not in the stored history yet.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
         } else if let month = values.spendThisMonth {
             row("Key spend this month", money(month))
-        } else if values.provider == "openrouter" {
-            row("Account spend this month", "—")
         }
-        if let week = values.spendThisWeek {
+        if values.provider != "openrouter", let week = values.spendThisWeek {
             row("Key spend this week", money(week))
         }
         if values.provider == "codex" || derived?.today != nil || derived?.last7Days != nil {

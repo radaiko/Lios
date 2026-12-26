@@ -119,7 +119,7 @@ not zero.
 
 | Provider | Endpoint | Notes |
 |---|---|---|
-| OpenRouter | `GET https://openrouter.ai/api/v1/credits`, `GET .../api/v1/key` | normal API key. Credits: `total_credits`, `total_usage` → prepaid balance. Key: `limit`, `limit_remaining`, `limit_reset`, `usage_daily/weekly/monthly` (this key only). Account spend per day/month is derived from the difference of `total_usage` between snapshots; shown as approximate with the baseline time when there is no snapshot at the period boundary. |
+| OpenRouter | `GET https://openrouter.ai/api/v1/credits`, `GET .../api/v1/key`, `GET .../api/v1/activity` | normal API key for credits/key; management key (`OPENROUTER_MANAGEMENT_KEY`) only for `/activity`. Credits: `total_credits`, `total_usage` → prepaid balance. Key: `limit`, `limit_remaining`, `limit_reset`, `usage_daily` (today). Account spend today is derived from the difference of `total_usage` between snapshots; shown as approximate with the baseline time when there is no snapshot at the period boundary. `/activity` rows (date, model, endpoint_id, requests, prompt_tokens, completion_tokens, usage) cover the last 30 completed UTC days (today excluded); requests are summed per day and upserted into the per-day history so month/year recap keeps days that drop out of the window. Week = last 7 completed UTC days, month = current UTC calendar month (marked incomplete if the month's first days are missing). Without the management key or on 401/403 the request counts show "needs management key", never 0; the other values keep working. |
 | Claude | `GET https://api.anthropic.com/api/oauth/usage` + `anthropic-beta: oauth-2025-04-20` | undocumented endpoint, may change. Windows `five_hour`, `seven_day` (+ optional per-model weeks): `utilization` is a **percentage** (live endpoint observed 5.0 and 14.0 for 5% and 14%; values are clamped to 0..100, never scaled), `resets_at`; `extra_usage` if enabled. Reset times are shown as the provider reports them. **No login handling in slice 1**: the connector reports "not connected" until a later slice adds credential storage. The parser is built and tested against fixtures. Never reuses another program's login. |
 | Codex via LiteLLM | `GET {LITELLM_BASE_URL}/user/daily/activity?start_date=..&end_date=..&page=N` | own custom key from env; the key must be allowed to read `/user/daily/activity`. Numbers live in `results[].breakdown.models.<name>.metrics` (`api_requests`, `total_tokens`, ...); a `chatgpt/*` entry without readable metrics is a parse failure, never 0. Responses are paginated via `metadata {page, total_pages, has_more}`; all pages are followed. Fetches the last 30 days so days missed while the server was down are filled in, and stores the per-day requests/tokens series (per date) for the recap. LiteLLM's dates are its own (UTC). Only traffic routed through LiteLLM is counted. No limit percentages (out of scope). 401/403 are stored as a failed snapshot naming the endpoint. |
 
@@ -223,6 +223,10 @@ Unknown kinds are not an error: the app falls back to a generic view.
   boundaries, with the baseline timestamp and an `approximate` flag returned. Day and
   month boundaries use the server timezone from `LIOS_TZ` (IANA name, default UTC);
   provider reset times are left as the provider reports them.
+- OpenRouter per-day request/token counts come from `/activity` (last 30 completed UTC
+  days) and are upserted into a per-day table (latest reading of a date wins, older
+  dates stay when they drop out of the 30-day window). Weekly/monthly request sums and
+  the incomplete-month flag are derived from that table at query time.
 - Codex per-day request/token counts are stored in each snapshot for the last 30
   days. At query time the dates are merged across snapshots with the latest reading
   of each date winning (older dates from earlier snapshots are kept); snapshot rows

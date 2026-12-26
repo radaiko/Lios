@@ -40,6 +40,18 @@ CREATE TRIGGER IF NOT EXISTS snapshots_no_delete
     BEGIN
         SELECT RAISE(ABORT, 'history is append-only: snapshots cannot be deleted');
     END;
+CREATE TABLE IF NOT EXISTS daily_usage (
+    provider TEXT NOT NULL,
+    date TEXT NOT NULL,
+    requests INTEGER NOT NULL,
+    tokens INTEGER NOT NULL,
+    PRIMARY KEY (provider, date)
+);
+CREATE TABLE IF NOT EXISTS daily_coverage (
+    provider TEXT PRIMARY KEY,
+    covered_from TEXT NOT NULL,
+    covered_to TEXT NOT NULL
+);
 "#;
 
 impl Store {
@@ -133,6 +145,88 @@ impl Store {
         )?;
         let rows = stmt.query_map(params![provider, limit], row_from_sql)?;
         rows.collect()
+    }
+
+    /// Upsert per-day traffic counters (latest reading of a date wins; older dates stay).
+    pub fn upsert_daily(
+        &self,
+        provider: &str,
+        days: &[lios_connector_sdk::DailyUsage],
+    ) -> Result<(), rusqlite::Error> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO daily_usage (provider, date, requests, tokens)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(provider, date) DO UPDATE SET
+                     requests = excluded.requests,
+                     tokens = excluded.tokens",
+            )?;
+            for day in days {
+                stmt.execute(params![
+                    provider,
+                    day.date,
+                    day.requests as i64,
+                    day.tokens as i64
+                ])?;
+            }
+        }
+        tx.commit()
+    }
+
+    /// Record the day range a provider's daily series fully covers (expanding, never
+    /// shrinking: an older fetch keeps the days that have since dropped out of its window).
+    pub fn upsert_daily_coverage(
+        &self,
+        provider: &str,
+        from: &str,
+        to: &str,
+    ) -> Result<(), rusqlite::Error> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute(
+            "INSERT INTO daily_coverage (provider, covered_from, covered_to)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(provider) DO UPDATE SET
+                 covered_from = MIN(daily_coverage.covered_from, excluded.covered_from),
+                 covered_to = MAX(daily_coverage.covered_to, excluded.covered_to)",
+            params![provider, from, to],
+        )?;
+        Ok(())
+    }
+
+    pub fn daily_coverage(
+        &self,
+        provider: &str,
+    ) -> Result<Option<(String, String)>, rusqlite::Error> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let mut stmt = conn
+            .prepare("SELECT covered_from, covered_to FROM daily_coverage WHERE provider = ?1")?;
+        let mut rows = stmt.query_map(params![provider], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        rows.next().transpose()
+    }
+
+    /// Sum requests/tokens for dates in inclusive range `from..=to`.
+    pub fn daily_sum(
+        &self,
+        provider: &str,
+        from: &str,
+        to: &str,
+    ) -> Result<(u64, u64), rusqlite::Error> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.query_row(
+            "SELECT COALESCE(SUM(requests), 0), COALESCE(SUM(tokens), 0)
+             FROM daily_usage WHERE provider = ?1 AND date >= ?2 AND date <= ?3",
+            params![provider, from, to],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?.max(0) as u64,
+                    row.get::<_, i64>(1)?.max(0) as u64,
+                ))
+            },
+        )
     }
 
     /// Snapshot points for `provider` that carry a `total_usage`, ascending by time.

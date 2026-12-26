@@ -87,6 +87,15 @@ pub struct DailyUsage {
     pub tokens: u64,
 }
 
+/// Inclusive day range that a `daily` series fully covers (days without traffic are zero).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct DailyWindow {
+    /// First covered `YYYY-MM-DD`.
+    pub from: String,
+    /// Last covered `YYYY-MM-DD`.
+    pub to: String,
+}
+
 /// Normalized values one connector fetch produces. This is what gets stored in the
 /// append-only history and served to the app.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
@@ -108,6 +117,13 @@ pub struct ProviderValues {
     /// Per-day request/token counts (providers that report traffic instead of limits).
     #[serde(default)]
     pub daily: Vec<DailyUsage>,
+    /// Day range fully covered by `daily` (every day in range is known, missing = zero).
+    #[serde(default)]
+    pub daily_window: Option<DailyWindow>,
+    /// The provider has per-day traffic only with a management key that is missing or
+    /// was rejected; the request counts must not be shown as zero.
+    #[serde(default)]
+    pub needs_management_key: bool,
     #[serde(default)]
     pub details: Vec<String>,
 }

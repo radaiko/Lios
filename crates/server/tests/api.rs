@@ -282,11 +282,9 @@ fn openrouter_account_spend_is_diff_of_total_usage() {
     assert_eq!(today["amount"], 1.6);
     assert_eq!(today["baseline_at"], "2026-12-25T23:50:00+00:00");
     assert_eq!(today["approximate"], true);
-
-    let month = &openrouter["derived"]["account_spend_this_month"];
-    assert_eq!(month["amount"], 3.5);
-    assert_eq!(month["baseline_at"], "2026-11-30T23:50:00+00:00");
-    assert_eq!(month["approximate"], true);
+    // Monthly spend was replaced by request counts, which need stored daily history.
+    assert!(openrouter["derived"]["requests_month"].is_null());
+    assert!(openrouter["derived"]["requests_week"].is_null());
 }
 
 #[test]
@@ -310,7 +308,8 @@ fn spend_is_null_when_only_one_snapshot_exists() {
         .find(|s| s["provider"] == "openrouter")
         .unwrap();
     assert!(openrouter["derived"]["account_spend_today"].is_null());
-    assert!(openrouter["derived"]["account_spend_this_month"].is_null());
+    assert!(openrouter["derived"]["requests_week"].is_null());
+    assert!(openrouter["derived"]["requests_month"].is_null());
 }
 
 #[test]
@@ -445,36 +444,163 @@ fn openrouter_day_and_month_boundaries_follow_timezone() {
     );
 }
 
-#[test]
-fn openrouter_month_boundary_follows_timezone() {
-    // 23:15 UTC on Dec 31 is already Jan 1 00:15 in Europe/Vienna.
-    let store = Arc::new(Store::open_in_memory().unwrap());
-    for (at, total) in [
-        ("2026-12-15T10:00:00Z", 5.0),
-        ("2026-12-31T22:50:00Z", 6.0),
-        ("2026-12-31T23:10:00Z", 7.0),
-    ] {
-        store
-            .record(
-                "openrouter",
-                ts(at),
-                "ok",
-                None,
-                Some(&openrouter_values(total, 100.0)),
-            )
-            .unwrap();
+fn day(date: &str, requests: u64, tokens: u64) -> lios_connector_sdk::DailyUsage {
+    lios_connector_sdk::DailyUsage {
+        date: date.to_string(),
+        requests,
+        tokens,
     }
-    let now = ts("2026-12-31T23:15:00Z");
+}
 
-    let utc = build_latest(&state_in_tz(store.clone(), Tz::UTC), now).unwrap();
-    let utc_month = &utc["sources"][0]["derived"]["account_spend_this_month"];
-    assert_eq!(utc_month["amount"], 2.0);
+#[test]
+fn openrouter_requests_week_and_month_from_daily_history() {
+    let store = Arc::new(Store::open_in_memory().unwrap());
+    store
+        .record(
+            "openrouter",
+            ts("2026-12-26T12:00:00Z"),
+            "ok",
+            None,
+            Some(&openrouter_values(12.0, 100.0)),
+        )
+        .unwrap();
+    store
+        .upsert_daily(
+            "openrouter",
+            &[
+                day("2026-11-15", 99, 1),
+                day("2026-12-01", 10, 100),
+                day("2026-12-19", 1, 10),
+                day("2026-12-20", 2, 20),
+                day("2026-12-25", 5, 50),
+                day("2026-12-26", 500, 5000),
+            ],
+        )
+        .unwrap();
+    store
+        .upsert_daily_coverage("openrouter", "2026-11-26", "2026-12-25")
+        .unwrap();
 
-    let vienna: Tz = "Europe/Vienna".parse().unwrap();
-    let local = build_latest(&state_in_tz(store, vienna), now).unwrap();
-    let local_month = &local["sources"][0]["derived"]["account_spend_this_month"];
-    assert_eq!(local_month["amount"], 1.0);
-    assert_eq!(local_month["baseline_at"], "2026-12-31T22:50:00+00:00");
+    let body = build_latest(&state(store), ts("2026-12-26T12:01:00Z")).unwrap();
+    let openrouter = body["sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["provider"] == "openrouter")
+        .unwrap();
+    let derived = &openrouter["derived"];
+    assert_eq!(derived["needs_management_key"], false);
+
+    // Last 7 completed UTC days: 2026-12-19 .. 2026-12-25; today is excluded.
+    let week = &derived["requests_week"];
+    assert_eq!(week["from"], "2026-12-19");
+    assert_eq!(week["to"], "2026-12-25");
+    assert_eq!(week["requests"], 8);
+
+    // Current UTC calendar month, completed days only (2026-12-01 .. 2026-12-25).
+    let month = &derived["requests_month"];
+    assert_eq!(month["from"], "2026-12-01");
+    assert_eq!(month["to"], "2026-12-25");
+    assert_eq!(month["requests"], 18);
+    assert_eq!(month["complete"], true);
+}
+
+#[test]
+fn openrouter_month_requests_incomplete_when_first_days_missing() {
+    let store = Arc::new(Store::open_in_memory().unwrap());
+    store
+        .record(
+            "openrouter",
+            ts("2026-12-26T12:00:00Z"),
+            "ok",
+            None,
+            Some(&openrouter_values(12.0, 100.0)),
+        )
+        .unwrap();
+    store
+        .upsert_daily(
+            "openrouter",
+            &[day("2026-12-10", 7, 70), day("2026-12-25", 3, 30)],
+        )
+        .unwrap();
+    store
+        .upsert_daily_coverage("openrouter", "2026-12-10", "2026-12-25")
+        .unwrap();
+
+    let body = build_latest(&state(store), ts("2026-12-26T12:01:00Z")).unwrap();
+    let openrouter = body["sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["provider"] == "openrouter")
+        .unwrap();
+    let derived = &openrouter["derived"];
+    assert_eq!(derived["requests_week"]["requests"], 3);
+    let month = &derived["requests_month"];
+    assert_eq!(month["requests"], 10);
+    assert_eq!(month["complete"], false);
+}
+
+#[test]
+fn openrouter_requests_need_management_key_not_zero() {
+    let store = Arc::new(Store::open_in_memory().unwrap());
+    let mut values = openrouter_values(12.0, 100.0);
+    values.needs_management_key = true;
+    store
+        .record(
+            "openrouter",
+            ts("2026-12-26T12:00:00Z"),
+            "ok",
+            None,
+            Some(&values),
+        )
+        .unwrap();
+
+    let body = build_latest(&state(store), ts("2026-12-26T12:01:00Z")).unwrap();
+    let openrouter = body["sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["provider"] == "openrouter")
+        .unwrap();
+    // Other values keep working and the counts are null, never 0.
+    assert_eq!(openrouter["values"]["balance"]["amount"], 88.0);
+    let derived = &openrouter["derived"];
+    assert_eq!(derived["needs_management_key"], true);
+    assert!(derived["requests_week"].is_null());
+    assert!(derived["requests_month"].is_null());
+}
+
+#[test]
+fn openrouter_daily_upsert_keeps_days_that_drop_out_of_window() {
+    let store = Store::open_in_memory().unwrap();
+    store
+        .upsert_daily("openrouter", &[day("2026-11-01", 4, 40)])
+        .unwrap();
+    // A later fetch only covers the last 30 days, but the older day stays stored.
+    store
+        .upsert_daily(
+            "openrouter",
+            &[day("2026-11-01", 6, 60), day("2026-12-25", 2, 20)],
+        )
+        .unwrap();
+    store
+        .upsert_daily_coverage("openrouter", "2026-11-26", "2026-12-25")
+        .unwrap();
+    store
+        .upsert_daily_coverage("openrouter", "2026-11-27", "2026-12-26")
+        .unwrap();
+
+    assert_eq!(
+        store
+            .daily_sum("openrouter", "2026-11-01", "2026-11-01")
+            .unwrap(),
+        (6, 60)
+    );
+    assert_eq!(
+        store.daily_coverage("openrouter").unwrap().unwrap(),
+        ("2026-11-26".to_string(), "2026-12-26".to_string())
+    );
 }
 
 #[test]
