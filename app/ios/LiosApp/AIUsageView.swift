@@ -319,7 +319,10 @@ struct ValuesView: View {
             }
         }
         if let details = values.details {
-            ForEach(details, id: \.self) { line in
+            let visible = details.filter { line in
+                !(values.provider == "openrouter" && line.hasPrefix("API key"))
+            }
+            ForEach(visible, id: \.self) { line in
                 Text(line)
                     .font(.caption)
                     .foregroundStyle(.secondary)
