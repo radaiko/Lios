@@ -27,6 +27,7 @@ pub struct AppState {
     pub tz: Tz,
     pub http: reqwest::Client,
     pub codex_connect: Option<Arc<CodexConnectManager>>,
+    pub codex_connector: Option<Arc<lios_connectors::CodexConnector>>,
 }
 
 impl AppState {
@@ -38,6 +39,7 @@ impl AppState {
             tz,
             http: reqwest::Client::new(),
             codex_connect: None,
+            codex_connector: None,
         }
     }
 
@@ -48,6 +50,11 @@ impl AppState {
     ) -> Self {
         self.codex_connect = Some(manager);
         self.http = http;
+        self
+    }
+
+    pub fn with_codex_connector(mut self, connector: Arc<lios_connectors::CodexConnector>) -> Self {
+        self.codex_connector = Some(connector);
         self
     }
 }
@@ -117,7 +124,20 @@ async fn codex_connect_poll(
             "interval_seconds": interval_seconds,
         }))
         .into_response(),
-        ConnectStatus::Connected => Json(json!({ "status": "connected" })).into_response(),
+        ConnectStatus::Connected => {
+            // Store a fresh Codex snapshot before reporting success, so the app's
+            // reload right after the login does not still see "not connected".
+            if let Some(connector) = &state.codex_connector {
+                crate::scheduler::run_connector(
+                    &state.store,
+                    connector.as_ref(),
+                    &state.http,
+                    Utc::now(),
+                )
+                .await;
+            }
+            Json(json!({ "status": "connected" })).into_response()
+        }
         ConnectStatus::Expired => Json(json!({ "status": "expired" })).into_response(),
         ConnectStatus::Failed(error) => {
             Json(json!({ "status": "failed", "error": error })).into_response()
@@ -413,7 +433,7 @@ fn derived_codex(state: &AppState, now: DateTime<Utc>) -> Result<Option<Value>, 
     let mut merged: BTreeMap<String, (u64, u64)> = BTreeMap::new();
     for row in state
         .store
-        .ok_snapshots_desc("codex", CODEX_MERGE_SNAPSHOTS)?
+        .snapshots_with_values_desc("codex", CODEX_MERGE_SNAPSHOTS)?
     {
         let Some(values) = row.values else {
             continue;

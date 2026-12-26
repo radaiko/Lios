@@ -45,10 +45,11 @@ async fn main() {
         }
     };
 
+    let codex_connector = Arc::new(config.codex.clone());
     let connectors: Vec<Arc<dyn Connector>> = vec![
         Arc::new(config.openrouter.clone()),
         Arc::new(config.claude.clone()),
-        Arc::new(config.codex.clone()),
+        codex_connector.clone(),
     ];
     let http = match reqwest::Client::builder()
         .user_agent("lios-server/0.1")
@@ -75,7 +76,8 @@ async fn main() {
     ));
 
     let state = AppState::new(store, config.app_token, config.stale_after, config.tz)
-        .with_codex_connect(codex_connect, http);
+        .with_codex_connect(codex_connect, http)
+        .with_codex_connector(codex_connector);
     let app = router(state);
     let listener = match tokio::net::TcpListener::bind(&config.bind).await {
         Ok(l) => l,

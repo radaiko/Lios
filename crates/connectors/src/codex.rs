@@ -614,6 +614,21 @@ impl CodexConnector {
     pub fn endpoints(&self) -> CodexEndpoints {
         self.endpoints.clone()
     }
+
+    /// Fetch LiteLLM traffic counts when they are configured, regardless of the Codex login.
+    async fn fetch_traffic(
+        &self,
+        http: &reqwest::Client,
+        now: DateTime<Utc>,
+    ) -> Result<Option<ProviderValues>, ConnectorError> {
+        let Some(litellm) = &self.litellm else {
+            return Ok(None);
+        };
+        if !litellm.connection().is_ready() {
+            return Ok(None);
+        }
+        litellm.fetch(http, now).await.map(Some)
+    }
 }
 
 #[async_trait::async_trait]
@@ -704,21 +719,26 @@ impl Connector for CodexConnector {
         };
 
         let mut values = parse_codex_usage(&payload)?;
-        if let Some(litellm) = &self.litellm {
-            if litellm.connection().is_ready() {
-                match litellm.fetch(http, now).await {
-                    Ok(traffic) => {
-                        // Recorded in history only; the app does not show request/token counts.
-                        values.daily = traffic.daily;
-                        values.daily_window = traffic.daily_window;
-                    }
-                    Err(e) => values
-                        .details
-                        .push(format!("Traffic counts unavailable: {}", e.message)),
-                }
+        match self.fetch_traffic(http, now).await {
+            Ok(Some(traffic)) => {
+                // Recorded in history only; the app does not show request/token counts.
+                values.daily = traffic.daily;
+                values.daily_window = traffic.daily_window;
             }
+            Ok(None) => {}
+            Err(e) => values
+                .details
+                .push(format!("Traffic counts unavailable: {}", e.message)),
         }
         Ok(values)
+    }
+
+    async fn fetch_supplementary(
+        &self,
+        http: &reqwest::Client,
+        now: DateTime<Utc>,
+    ) -> Option<ProviderValues> {
+        self.fetch_traffic(http, now).await.ok().flatten()
     }
 }
 

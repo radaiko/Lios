@@ -67,7 +67,11 @@ returned by the API. Access tokens are refreshed at `https://auth.openai.com/oau
 refresh tokens rotate, and a rotated pair is written atomically (temp file + rename) so
 a crash cannot truncate the file. A rejected login or refresh clears the stored tokens,
 reports `not_connected` and never shows 0% or 100%; any last good values stay visible
-under the normal stale rules.
+under the normal stale rules. When the device-code flow completes, the server fetches
+and stores a Codex snapshot before answering `connected`, so the app's reload already
+shows the current values. If LiteLLM traffic counts are configured, their per-day
+history is still recorded when Codex is not connected, its login is rejected or the
+usage endpoint fails.
 
 Container:
 

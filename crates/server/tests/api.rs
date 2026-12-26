@@ -5,21 +5,85 @@ use std::time::Duration;
 use axum::body::Body;
 use axum::extract::Json;
 use axum::http::{Request, StatusCode};
-use axum::routing::post;
+use axum::routing::{get, post};
 use axum::Router;
 use chrono::{DateTime, Utc};
 use chrono_tz::Tz;
 use http_body_util::BodyExt;
-use lios_connector_sdk::{Money, ProviderValues};
-use lios_connectors::codex::CODEX_CLIENT_ID;
-use lios_connectors::{CodexAuthStore, CodexEndpoints};
+use lios_connector_sdk::{Connector, Money, ProviderValues};
+use lios_connectors::codex::{CodexTokens, CODEX_CLIENT_ID};
+use lios_connectors::{CodexAuthStore, CodexConnector, CodexEndpoints, LiteLlmCodexConnector};
 use lios_server::api::{build_latest, router, AppState};
 use lios_server::codex_connect::CodexConnectManager;
+use lios_server::scheduler;
 use lios_server::store::Store;
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
 const TOKEN: &str = "test-token-0123456789abcdef";
+
+fn fixture(name: &str) -> Value {
+    let path = format!(
+        "{}/../connectors/tests/fixtures/{name}",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    serde_json::from_str(&std::fs::read_to_string(path).expect("fixture readable"))
+        .expect("fixture is JSON")
+}
+
+fn unique_dir(tag: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "lios-{tag}-{}-{}",
+        std::process::id(),
+        Utc::now().timestamp_nanos_opt().unwrap_or(0)
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// Mock for the LiteLLM activity pages plus a Codex usage endpoint that answers with
+/// `usage_status` and an OAuth token endpoint that rejects refresh tokens with 400.
+async fn spawn_codex_mock(usage_status: u16) -> String {
+    let app = Router::new()
+        .route(
+            "/user/daily/activity",
+            get(|uri: axum::http::Uri| async move {
+                let page2 = uri
+                    .query()
+                    .map(|q| q.split('&').any(|part| part == "page=2"))
+                    .unwrap_or(false);
+                if page2 {
+                    Json(fixture("litellm_activity_page2.json"))
+                } else {
+                    Json(fixture("litellm_activity_page1.json"))
+                }
+            }),
+        )
+        .route(
+            "/backend-api/wham/usage",
+            get(move || async move {
+                (
+                    StatusCode::from_u16(usage_status).unwrap(),
+                    Json(json!({"error": "usage failure"})),
+                )
+            }),
+        )
+        .route(
+            "/oauth/token",
+            post(|| async {
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"error": "invalid_grant"})),
+                )
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    format!("http://{addr}")
+}
 
 fn ts(s: &str) -> DateTime<Utc> {
     DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc)
@@ -820,6 +884,10 @@ async fn codex_connect_flow_is_authenticated_and_never_exposes_tokens() {
                     "refresh_token": "fixture-refresh-value"
                 }))
             }),
+        )
+        .route(
+            "/backend-api/wham/usage",
+            get(|| async { Json(fixture("codex_usage.json")) }),
         );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -832,14 +900,20 @@ async fn codex_connect_flow_is_authenticated_and_never_exposes_tokens() {
         usage_url: format!("{base}/backend-api/wham/usage"),
         client_id: CODEX_CLIENT_ID.to_string(),
     };
-    let manager = Arc::new(CodexConnectManager::new(auth_store, endpoints));
+    let manager = Arc::new(CodexConnectManager::new(
+        auth_store.clone(),
+        endpoints.clone(),
+    ));
+    let connector = Arc::new(CodexConnector::with_endpoints(auth_store, None, endpoints));
+    let store = Arc::new(Store::open_in_memory().unwrap());
     let state = AppState::new(
-        Arc::new(Store::open_in_memory().unwrap()),
+        store.clone(),
         TOKEN.to_string(),
         Duration::from_secs(1800),
         Tz::UTC,
     )
-    .with_codex_connect(manager, reqwest::Client::new());
+    .with_codex_connect(manager, reqwest::Client::new())
+    .with_codex_connector(connector);
     let app = router(state);
 
     // Both endpoints require the bearer token.
@@ -928,6 +1002,16 @@ async fn codex_connect_flow_is_authenticated_and_never_exposes_tokens() {
     assert_eq!(connected_text, r#"{"status":"connected"}"#);
     assert!(!connected_text.contains("fixture-"));
 
+    // The snapshot is stored before the status call returns "connected".
+    let immediate = store
+        .latest_attempt("codex")
+        .unwrap()
+        .expect("snapshot stored during connect");
+    assert_eq!(immediate.outcome, "ok");
+    let values = immediate.values.expect("usage values stored");
+    assert_eq!(values.plan.as_deref(), Some("Plus"));
+    assert_eq!(values.windows.len(), 2);
+
     let file = std::fs::read_to_string(&token_path).unwrap();
     assert!(file.contains("fixture-access-value"));
     assert!(file.contains("fixture-refresh-value"));
@@ -951,5 +1035,167 @@ async fn codex_connect_flow_is_authenticated_and_never_exposes_tokens() {
         .unwrap();
     assert_eq!(again.status(), StatusCode::NOT_FOUND);
 
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn litellm_daily_history_recorded_without_codex_login() {
+    let base = spawn_codex_mock(500).await;
+    let dir = unique_dir("litellm-no-login");
+    let endpoints = CodexEndpoints {
+        issuer: base.clone(),
+        usage_url: format!("{base}/backend-api/wham/usage"),
+        client_id: CODEX_CLIENT_ID.to_string(),
+    };
+    let litellm = LiteLlmCodexConnector::new(Some(base.clone()), Some("litellm-key".into()));
+    let connector = CodexConnector::with_endpoints(
+        CodexAuthStore::new(dir.join("codex-auth.json")),
+        Some(litellm),
+        endpoints,
+    );
+    assert!(!connector.connection().is_ready());
+    let connectors: Vec<Arc<dyn Connector>> = vec![Arc::new(connector)];
+    let store = Arc::new(Store::open_in_memory().unwrap());
+    let at = ts("2026-12-26T12:00:00Z");
+
+    scheduler::run_cycle(&store, &connectors, &reqwest::Client::new(), at).await;
+
+    let latest = store.latest_attempt("codex").unwrap().unwrap();
+    assert_eq!(latest.outcome, "not_connected");
+    assert_eq!(latest.error.as_deref(), Some("Codex is not connected"));
+    let values = latest.values.as_ref().expect("daily history recorded");
+    assert!(values.plan.is_none());
+    assert!(values.windows.is_empty());
+    assert_eq!(values.daily.len(), 4);
+    assert_eq!(
+        values
+            .daily
+            .iter()
+            .find(|d| d.date == "2026-12-25")
+            .unwrap()
+            .requests,
+        5
+    );
+    assert_eq!(
+        store
+            .daily_sum("codex", "2026-12-25", "2026-12-25")
+            .unwrap(),
+        (5, 400)
+    );
+
+    let body = build_latest(&state(store.clone()), at).unwrap();
+    let codex = body["sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["provider"] == "codex")
+        .unwrap();
+    assert_eq!(codex["status"], "not_connected");
+    assert!(codex["values"].is_null(), "no percentages without login");
+    assert_eq!(codex["derived"]["daily"].as_array().unwrap().len(), 4);
+    assert_eq!(codex["derived"]["today"]["requests"], 3);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn litellm_daily_history_survives_rejected_codex_login() {
+    let base = spawn_codex_mock(401).await;
+    let dir = unique_dir("litellm-rejected");
+    let path = dir.join("codex-auth.json");
+    let auth = CodexAuthStore::new(&path);
+    auth.save_tokens(&CodexTokens::new("rejected-access", "spent-refresh"))
+        .await
+        .unwrap();
+    let endpoints = CodexEndpoints {
+        issuer: base.clone(),
+        usage_url: format!("{base}/backend-api/wham/usage"),
+        client_id: CODEX_CLIENT_ID.to_string(),
+    };
+    let litellm = LiteLlmCodexConnector::new(Some(base.clone()), Some("litellm-key".into()));
+    let connector = CodexConnector::with_endpoints(auth, Some(litellm), endpoints);
+    assert!(connector.connection().is_ready());
+    let connectors: Vec<Arc<dyn Connector>> = vec![Arc::new(connector)];
+    let store = Arc::new(Store::open_in_memory().unwrap());
+    let at = ts("2026-12-26T12:00:00Z");
+
+    scheduler::run_cycle(&store, &connectors, &reqwest::Client::new(), at).await;
+
+    assert!(!path.exists(), "rejected login clears stored tokens");
+    let latest = store.latest_attempt("codex").unwrap().unwrap();
+    assert_eq!(latest.outcome, "not_connected");
+    assert!(latest
+        .error
+        .as_deref()
+        .unwrap()
+        .contains("Codex login was rejected"));
+    let values = latest.values.as_ref().expect("daily history recorded");
+    assert!(values.plan.is_none());
+    assert!(values.windows.is_empty());
+    assert_eq!(values.daily.len(), 4);
+
+    let body = build_latest(&state(store), at).unwrap();
+    let codex = body["sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["provider"] == "codex")
+        .unwrap();
+    assert_eq!(codex["status"], "not_connected");
+    assert!(codex["values"].is_null(), "no percentages after rejection");
+    assert_eq!(codex["derived"]["daily"].as_array().unwrap().len(), 4);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn litellm_daily_history_survives_usage_endpoint_failure() {
+    let base = spawn_codex_mock(500).await;
+    let dir = unique_dir("litellm-usage-failure");
+    let auth = CodexAuthStore::new(dir.join("codex-auth.json"));
+    auth.save_tokens(&CodexTokens::new("opaque-access", "refresh"))
+        .await
+        .unwrap();
+    let endpoints = CodexEndpoints {
+        issuer: base.clone(),
+        usage_url: format!("{base}/backend-api/wham/usage"),
+        client_id: CODEX_CLIENT_ID.to_string(),
+    };
+    let litellm = LiteLlmCodexConnector::new(Some(base.clone()), Some("litellm-key".into()));
+    let connector = CodexConnector::with_endpoints(auth, Some(litellm), endpoints);
+    let connectors: Vec<Arc<dyn Connector>> = vec![Arc::new(connector)];
+    let store = Arc::new(Store::open_in_memory().unwrap());
+    // An earlier reading survives when a later usage fetch fails.
+    store
+        .record(
+            "codex",
+            ts("2026-12-26T10:00:00Z"),
+            "ok",
+            None,
+            Some(&codex_values(&[("2026-12-15", 7, 700)])),
+        )
+        .unwrap();
+    let at = ts("2026-12-26T12:00:00Z");
+
+    scheduler::run_cycle(&store, &connectors, &reqwest::Client::new(), at).await;
+
+    let latest = store.latest_attempt("codex").unwrap().unwrap();
+    assert_eq!(latest.outcome, "failed");
+    assert!(latest.error.as_deref().unwrap().contains("HTTP 500"));
+    let values = latest.values.as_ref().expect("daily history recorded");
+    assert!(values.plan.is_none());
+    assert!(values.windows.is_empty());
+    assert_eq!(values.daily.len(), 4);
+
+    let body = build_latest(&state(store), ts("2026-12-26T12:01:00Z")).unwrap();
+    let codex = body["sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["provider"] == "codex")
+        .unwrap();
+    assert_eq!(codex["status"], "failed");
+    let daily = codex["derived"]["daily"].as_array().unwrap();
+    assert_eq!(daily.len(), 5, "old and new daily history both kept");
+    assert!(daily.iter().any(|d| d["date"] == "2026-12-15"));
+    assert_eq!(codex["derived"]["today"]["requests"], 3);
     let _ = std::fs::remove_dir_all(dir);
 }

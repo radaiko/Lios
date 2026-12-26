@@ -236,6 +236,17 @@ pub trait Connector: Send + Sync {
         http: &reqwest::Client,
         now: DateTime<Utc>,
     ) -> Result<ProviderValues, ConnectorError>;
+
+    /// Extra values to persist with a failed or not-connected attempt, for example
+    /// traffic counts that have credentials of their own. The main success path uses
+    /// `fetch`; this is only consulted when the provider's main values are unavailable.
+    async fn fetch_supplementary(
+        &self,
+        _http: &reqwest::Client,
+        _now: DateTime<Utc>,
+    ) -> Option<ProviderValues> {
+        None
+    }
 }
 
 /// GET a JSON document, turning status codes and transport errors into ConnectorErrors.
