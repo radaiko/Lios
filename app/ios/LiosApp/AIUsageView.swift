@@ -185,7 +185,7 @@ struct ValuesView: View {
     let dimmed: Bool
 
     var body: some View {
-        if values.windows.isEmpty && values.balance == nil && values.requestsToday == nil {
+        if values.windows.isEmpty && values.balance == nil && (derived?.daily ?? []).isEmpty {
             Text("No values reported")
                 .foregroundStyle(.secondary)
         }
@@ -254,11 +254,21 @@ struct ValuesView: View {
         if let week = values.spendThisWeek {
             row("Key spend this week", money(week))
         }
-        if values.requestsToday != nil || values.tokensToday != nil {
-            row("Requests today", values.requestsToday.map(String.init) ?? "—")
-            row("Tokens today", values.tokensToday.map(formatNumber) ?? "—")
-            row("Requests 7 days", values.requests7d.map(String.init) ?? "—")
-            row("Tokens 7 days", values.tokens7d.map(formatNumber) ?? "—")
+        if values.provider == "codex" || derived?.today != nil || derived?.last7Days != nil {
+            if let today = derived?.today {
+                row("Requests today", String(today.requests))
+                row("Tokens today", formatNumber(today.tokens))
+            } else {
+                row("Requests today", "—")
+                row("Tokens today", "—")
+            }
+            if let week = derived?.last7Days {
+                row("Requests 7 days", String(week.requests))
+                row("Tokens 7 days", formatNumber(week.tokens))
+            } else {
+                row("Requests 7 days", "—")
+                row("Tokens 7 days", "—")
+            }
         }
         if let details = values.details {
             ForEach(details, id: \.self) { line in

@@ -6,7 +6,10 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
-use chrono::{DateTime, Datelike, TimeZone, Utc};
+use std::collections::BTreeMap;
+
+use chrono::{DateTime, Datelike, NaiveDate, TimeZone, Utc};
+use chrono_tz::Tz;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -19,14 +22,17 @@ pub struct AppState {
     pub store: Arc<Store>,
     pub app_token: Arc<String>,
     pub stale_after: Duration,
+    /// Timezone for server-side day and month boundaries (env LIOS_TZ).
+    pub tz: Tz,
 }
 
 impl AppState {
-    pub fn new(store: Arc<Store>, app_token: String, stale_after: Duration) -> Self {
+    pub fn new(store: Arc<Store>, app_token: String, stale_after: Duration, tz: Tz) -> Self {
         Self {
             store,
             app_token: Arc::new(app_token),
             stale_after,
+            tz,
         }
     }
 }
@@ -124,7 +130,7 @@ fn build_source(
             let age = now.signed_duration_since(latest_row.fetched_at);
             let stale = age.to_std().map(|d| d > state.stale_after).unwrap_or(false);
             let values = latest_row.values.clone();
-            let derived = derived_for(state, provider, &values)?;
+            let derived = derived_for(state, provider, &values, now)?;
             Ok(source_json(
                 provider,
                 if stale { "stale" } else { "ok" },
@@ -149,7 +155,7 @@ fn build_source(
             let good: Option<SnapshotRow> = last_ok;
             let fetched_at = good.as_ref().map(|r| r.fetched_at);
             let values = good.and_then(|r| r.values);
-            let derived = derived_for(state, provider, &values)?;
+            let derived = derived_for(state, provider, &values, now)?;
             Ok(source_json(
                 provider,
                 "failed",
@@ -184,42 +190,137 @@ fn source_json(
     })
 }
 
-/// OpenRouter account spend per UTC day / month = difference of `total_usage` between
-/// snapshots. `None` (JSON null) when there are not two snapshots to compare, so the app
-/// never shows a fabricated zero.
+/// Start of the local day containing `now`, expressed in UTC.
+fn start_of_day(now: DateTime<Utc>, tz: Tz) -> DateTime<Utc> {
+    let local = now.with_timezone(&tz);
+    let naive = local
+        .date_naive()
+        .and_hms_opt(0, 0, 0)
+        .expect("midnight is a valid time");
+    tz.from_local_datetime(&naive)
+        .earliest()
+        .map(|t| t.with_timezone(&Utc))
+        .unwrap_or(now)
+}
+
+/// Start of the local month containing `now`, expressed in UTC.
+fn start_of_month(now: DateTime<Utc>, tz: Tz) -> DateTime<Utc> {
+    let local = now.with_timezone(&tz);
+    let first =
+        NaiveDate::from_ymd_opt(local.year(), local.month(), 1).unwrap_or(local.date_naive());
+    let naive = first
+        .and_hms_opt(0, 0, 0)
+        .expect("midnight is a valid time");
+    tz.from_local_datetime(&naive)
+        .earliest()
+        .map(|t| t.with_timezone(&Utc))
+        .unwrap_or(now)
+}
+
+/// Server-derived fields per provider.
+///
+/// OpenRouter: account spend per local day / month = difference of `total_usage`
+/// between snapshots, using the configured `LIOS_TZ` boundaries (default UTC).
+/// `None` (JSON null) when there are not two snapshots to compare, so the app never
+/// shows a fabricated zero.
+///
+/// Codex: per-day request/token series merged across snapshots (the latest reading of
+/// each date wins; snapshot rows themselves stay append-only), plus today and the last
+/// 7 days using the configured timezone. LiteLLM's own dates are UTC.
 fn derived_for(
     state: &AppState,
     provider: &str,
     values: &Option<lios_connector_sdk::ProviderValues>,
+    now: DateTime<Utc>,
 ) -> Result<Option<Value>, rusqlite::Error> {
-    if provider != "openrouter" {
-        return Ok(None);
+    match provider {
+        "openrouter" => derived_openrouter(state, values, now),
+        "codex" => derived_codex(state, now),
+        _ => Ok(None),
     }
+}
+
+fn derived_openrouter(
+    state: &AppState,
+    values: &Option<lios_connector_sdk::ProviderValues>,
+    now: DateTime<Utc>,
+) -> Result<Option<Value>, rusqlite::Error> {
     let Some(values) = values else {
         return Ok(None);
     };
     let (Some(latest_total), Some(latest_row)) =
-        (values.total_usage, state.store.last_ok(provider)?)
+        (values.total_usage, state.store.last_ok("openrouter")?)
     else {
         return Ok(None);
     };
-    let points = state.store.usage_points(provider)?;
-    let now = latest_row.fetched_at;
-    let day_start = Utc
-        .with_ymd_and_hms(now.year(), now.month(), now.day(), 0, 0, 0)
-        .single()
-        .unwrap_or(now);
-    let month_start = Utc
-        .with_ymd_and_hms(now.year(), now.month(), 1, 0, 0, 0)
-        .single()
-        .unwrap_or(now);
+    let points = state.store.usage_points("openrouter")?;
+    let latest_at = latest_row.fetched_at;
+    let day_start = start_of_day(now, state.tz);
+    let month_start = start_of_month(now, state.tz);
 
-    let today = spend_since(&points, now, latest_total, day_start);
-    let month = spend_since(&points, now, latest_total, month_start);
+    let today = spend_since(&points, latest_at, latest_total, day_start);
+    let month = spend_since(&points, latest_at, latest_total, month_start);
 
     Ok(Some(json!({
         "account_spend_today": today,
         "account_spend_this_month": month,
+    })))
+}
+
+const CODEX_MERGE_SNAPSHOTS: u32 = 5000;
+
+fn derived_codex(state: &AppState, now: DateTime<Utc>) -> Result<Option<Value>, rusqlite::Error> {
+    // Newest snapshot first: the first time a date is seen is its latest reading.
+    let mut merged: BTreeMap<String, (u64, u64)> = BTreeMap::new();
+    for row in state
+        .store
+        .ok_snapshots_desc("codex", CODEX_MERGE_SNAPSHOTS)?
+    {
+        let Some(values) = row.values else {
+            continue;
+        };
+        for day in values.daily {
+            merged.entry(day.date).or_insert((day.requests, day.tokens));
+        }
+    }
+    if merged.is_empty() {
+        return Ok(None);
+    }
+
+    let daily: Vec<Value> = merged
+        .iter()
+        .map(|(date, (requests, tokens))| {
+            json!({ "date": date, "requests": requests, "tokens": tokens })
+        })
+        .collect();
+
+    let today_date = now.with_timezone(&state.tz).date_naive();
+    let today_text = today_date.format("%Y-%m-%d").to_string();
+    let today = merged.get(&today_text).map(
+        |(requests, tokens)| json!({ "date": today_text, "requests": requests, "tokens": tokens }),
+    );
+
+    let from_date = today_date - chrono::Duration::days(6);
+    let from_text = from_date.format("%Y-%m-%d").to_string();
+    let mut week_requests = 0u64;
+    let mut week_tokens = 0u64;
+    for (date, (requests, tokens)) in &merged {
+        if date.as_str() >= from_text.as_str() && date.as_str() <= today_text.as_str() {
+            week_requests += requests;
+            week_tokens += tokens;
+        }
+    }
+    let last_7_days = json!({
+        "from": from_text,
+        "to": today_text,
+        "requests": week_requests,
+        "tokens": week_tokens,
+    });
+
+    Ok(Some(json!({
+        "daily": daily,
+        "today": today.unwrap_or(Value::Null),
+        "last_7_days": last_7_days,
     })))
 }
 

@@ -78,6 +78,15 @@ pub struct Money {
     pub currency: String,
 }
 
+/// One day of traffic counters, used for history/recap (dates are the provider's own).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct DailyUsage {
+    /// `YYYY-MM-DD` in the provider's date calendar.
+    pub date: String,
+    pub requests: u64,
+    pub tokens: u64,
+}
+
 /// Normalized values one connector fetch produces. This is what gets stored in the
 /// append-only history and served to the app.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
@@ -96,11 +105,9 @@ pub struct ProviderValues {
     pub total_usage: Option<f64>,
     pub total_credits: Option<f64>,
     pub currency: Option<String>,
-    /// Request/token counters (providers that report traffic instead of limits).
-    pub requests_today: Option<u64>,
-    pub tokens_today: Option<u64>,
-    pub requests_7d: Option<u64>,
-    pub tokens_7d: Option<u64>,
+    /// Per-day request/token counts (providers that report traffic instead of limits).
+    #[serde(default)]
+    pub daily: Vec<DailyUsage>,
     #[serde(default)]
     pub details: Vec<String>,
 }

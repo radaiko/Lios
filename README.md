@@ -36,6 +36,7 @@ Environment variables:
 | `LIOS_DB_PATH` | no | `/data/lios.db` | SQLite history path (append-only) |
 | `LIOS_SNAPSHOT_INTERVAL_SECS` | no | `900` | snapshot interval (15 minutes) |
 | `LIOS_STALE_AFTER_SECS` | no | `1800` | age at which a source is reported stale |
+| `LIOS_TZ` | no | `UTC` | IANA timezone for server-side day/month boundaries (e.g. `Europe/Vienna`) |
 | `OPENROUTER_API_KEY` | for OpenRouter | — | normal OpenRouter API key |
 | `LITELLM_BASE_URL` | for Codex | — | LiteLLM proxy base URL |
 | `LITELLM_API_KEY` | for Codex | — | dedicated key allowed to read `GET /user/daily/activity` |

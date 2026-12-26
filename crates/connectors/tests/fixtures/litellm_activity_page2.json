@@ -1,0 +1,18 @@
+{
+  "results": [
+    {
+      "date": "2026-11-28",
+      "metrics": { "spend": 0.0, "total_tokens": 120, "api_requests": 1 },
+      "breakdown": {
+        "models": {
+          "chatgpt/gpt-5": {
+            "metrics": { "spend": 0.0, "total_tokens": 120, "api_requests": 1 },
+            "metadata": {},
+            "api_key_breakdown": {}
+          }
+        }
+      }
+    }
+  ],
+  "metadata": { "page": 2, "total_pages": 2, "has_more": false }
+}

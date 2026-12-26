@@ -8,8 +8,8 @@
 //! Fields: five_hour / seven_day (and optionally seven_day_opus / seven_day_sonnet),
 //! each with `utilization` and `resets_at`; optional `extra_usage`.
 //!
-//! Unit of `utilization`: a fraction 0..=1 (values <= 1 are scaled by 100, matching the
-//! reference client). Values above 1 are treated as already being percentages.
+//! Unit of `utilization`: a percentage (live endpoint observed 5.0 and 14.0 for 5% and
+//! 14%). Values are clamped to 0..=100; nothing is scaled.
 //!
 //! Login handling is not part of this slice: the connector reports "not connected".
 //! The parser is implemented and tested against fixtures so a later slice only has to
@@ -91,8 +91,7 @@ fn utilization_percent(value: Option<&Value>) -> Option<f64> {
     if !raw.is_finite() || raw < 0.0 {
         return None;
     }
-    let pct = if raw <= 1.0 { raw * 100.0 } else { raw };
-    Some(pct.clamp(0.0, 100.0))
+    Some(raw.clamp(0.0, 100.0))
 }
 
 /// Parse a `/api/oauth/usage` response into normalized values.

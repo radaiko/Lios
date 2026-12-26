@@ -120,8 +120,8 @@ not zero.
 | Provider | Endpoint | Notes |
 |---|---|---|
 | OpenRouter | `GET https://openrouter.ai/api/v1/credits`, `GET .../api/v1/key` | normal API key. Credits: `total_credits`, `total_usage` → prepaid balance. Key: `limit`, `limit_remaining`, `limit_reset`, `usage_daily/weekly/monthly` (this key only). Account spend per day/month is derived from the difference of `total_usage` between snapshots; shown as approximate with the baseline time when there is no snapshot at the period boundary. |
-| Claude | `GET https://api.anthropic.com/api/oauth/usage` + `anthropic-beta: oauth-2025-04-20` | undocumented endpoint, may change. Windows `five_hour`, `seven_day` (+ optional per-model weeks): `utilization` (fraction 0..1, values > 1 treated as percent), `resets_at`; `extra_usage` if enabled. **No login handling in slice 1**: the connector reports "not connected" until a later slice adds credential storage. The parser is built and tested against fixtures. Never reuses another program's login. |
-| Codex via LiteLLM | `GET {LITELLM_BASE_URL}/user/daily/activity?start_date=..&end_date=..` | own custom key from env; the key must be allowed to read `/user/daily/activity`. Counts requests/tokens for `chatgpt/*` models per day; only traffic routed through LiteLLM. No limit percentages (out of scope). 401/403 are stored as a failed snapshot naming the endpoint. |
+| Claude | `GET https://api.anthropic.com/api/oauth/usage` + `anthropic-beta: oauth-2025-04-20` | undocumented endpoint, may change. Windows `five_hour`, `seven_day` (+ optional per-model weeks): `utilization` is a **percentage** (live endpoint observed 5.0 and 14.0 for 5% and 14%; values are clamped to 0..100, never scaled), `resets_at`; `extra_usage` if enabled. Reset times are shown as the provider reports them. **No login handling in slice 1**: the connector reports "not connected" until a later slice adds credential storage. The parser is built and tested against fixtures. Never reuses another program's login. |
+| Codex via LiteLLM | `GET {LITELLM_BASE_URL}/user/daily/activity?start_date=..&end_date=..&page=N` | own custom key from env; the key must be allowed to read `/user/daily/activity`. Numbers live in `results[].breakdown.models.<name>.metrics` (`api_requests`, `total_tokens`, ...); a `chatgpt/*` entry without readable metrics is a parse failure, never 0. Responses are paginated via `metadata {page, total_pages, has_more}`; all pages are followed. Fetches the last 30 days so days missed while the server was down are filled in, and stores the per-day requests/tokens series (per date) for the recap. LiteLLM's dates are its own (UTC). Only traffic routed through LiteLLM is counted. No limit percentages (out of scope). 401/403 are stored as a failed snapshot naming the endpoint. |
 
 Every source in the API carries a status so the app never renders missing data as zero:
 
@@ -220,7 +220,14 @@ Unknown kinds are not an error: the app falls back to a generic view.
   counts) are kept permanently.
 - The AI usage slice stores every fetch attempt (outcome, error, normalized values,
   timestamp). Derived spend per day/month is computed from `total_usage` at snapshot
-  boundaries, with the baseline timestamp and an `approximate` flag returned.
+  boundaries, with the baseline timestamp and an `approximate` flag returned. Day and
+  month boundaries use the server timezone from `LIOS_TZ` (IANA name, default UTC);
+  provider reset times are left as the provider reports them.
+- Codex per-day request/token counts are stored in each snapshot for the last 30
+  days. At query time the dates are merged across snapshots with the latest reading
+  of each date winning (older dates from earlier snapshots are kept); snapshot rows
+  stay append-only and are never rewritten. LiteLLM's dates are UTC and are kept as
+  the provider reports them; "today" and the "last 7 days" summary use `LIOS_TZ`.
 - The recap (per month and per year) reads this history:
 
 | Area | Shows | Stored for it |
@@ -255,8 +262,9 @@ server's environment (`LIOS_APP_TOKEN`). Every request except `/healthz` needs
 
 - `GET /healthz`
 - `GET /v1/ai-usage/latest` — for every provider: `status`, `fetched_at`,
-  `last_attempt_at`, `error`, `values` (windows, balance, spend, requests/tokens),
-  `derived` (OpenRouter account spend today/month with baseline and approximate flag).
+  `last_attempt_at`, `error`, `values` (windows, balance, spend, per-day series),
+  `derived` (OpenRouter account spend today/month with baseline and approximate flag
+  using `LIOS_TZ`; Codex merged `daily`, `today` and `last_7_days`).
 - `GET /v1/ai-usage/history?provider=…&limit=…` — append-only snapshot history.
 - Later slices: `GET /v1/items?kind=…`, `POST /v1/items/{id}/read`, uploads, actions.
 

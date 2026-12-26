@@ -1,5 +1,6 @@
 use std::time::Duration;
 
+use chrono_tz::Tz;
 use lios_connector_sdk::Connector;
 use lios_connectors::{ClaudeConnector, LiteLlmCodexConnector, OpenRouterConnector};
 
@@ -7,6 +8,7 @@ pub const DEFAULT_BIND: &str = "0.0.0.0:8080";
 pub const DEFAULT_DB_PATH: &str = "/data/lios.db";
 pub const DEFAULT_INTERVAL_SECS: u64 = 900;
 pub const DEFAULT_STALE_AFTER_SECS: u64 = 1800;
+pub const DEFAULT_TZ: &str = "UTC";
 
 #[derive(Clone)]
 pub struct Config {
@@ -15,6 +17,8 @@ pub struct Config {
     pub app_token: String,
     pub snapshot_interval: Duration,
     pub stale_after: Duration,
+    /// Timezone for server-side day/month boundaries (env LIOS_TZ).
+    pub tz: Tz,
     pub openrouter: OpenRouterConnector,
     pub claude: ClaudeConnector,
     pub codex: LiteLlmCodexConnector,
@@ -60,6 +64,11 @@ impl Config {
             return Err("LIOS_STALE_AFTER_SECS must be at least 1".to_string());
         }
 
+        let tz_raw = env_nonempty("LIOS_TZ").unwrap_or_else(|| DEFAULT_TZ.to_string());
+        let tz: Tz = tz_raw.parse().map_err(|_| {
+            format!("LIOS_TZ must be an IANA timezone name like Europe/Vienna, got {tz_raw:?}")
+        })?;
+
         let mut warnings = Vec::new();
         let openrouter = OpenRouterConnector::new(
             env_nonempty("OPENROUTER_API_KEY"),
@@ -89,6 +98,7 @@ impl Config {
                 app_token,
                 snapshot_interval: Duration::from_secs(interval_secs),
                 stale_after: Duration::from_secs(stale_after_secs),
+                tz,
                 openrouter,
                 claude,
                 codex,

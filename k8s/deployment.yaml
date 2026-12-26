@@ -43,6 +43,8 @@ spec:
               value: "900"
             - name: LIOS_STALE_AFTER_SECS
               value: "1800"
+            - name: LIOS_TZ
+              value: "UTC"
             - name: LIOS_APP_TOKEN
               valueFrom:
                 secretKeyRef:

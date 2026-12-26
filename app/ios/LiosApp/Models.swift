@@ -42,10 +42,6 @@ struct ProviderValues: Decodable {
     let spendThisMonth: Money?
     let totalUsage: Double?
     let totalCredits: Double?
-    let requestsToday: Int?
-    let tokensToday: Int?
-    let requests7d: Int?
-    let tokens7d: Int?
     let details: [String]?
 
     enum CodingKeys: String, CodingKey {
@@ -57,10 +53,6 @@ struct ProviderValues: Decodable {
         case spendThisMonth = "spend_this_month"
         case totalUsage = "total_usage"
         case totalCredits = "total_credits"
-        case requestsToday = "requests_today"
-        case tokensToday = "tokens_today"
-        case requests7d = "requests_7d"
-        case tokens7d = "tokens_7d"
         case details
     }
 }
@@ -79,13 +71,34 @@ struct DerivedSpend: Decodable {
     }
 }
 
+struct DailyUsage: Decodable, Identifiable {
+    let date: String
+    let requests: Int
+    let tokens: Int
+
+    var id: String { date }
+}
+
+struct DerivedWeek: Decodable {
+    let from: String
+    let to: String
+    let requests: Int
+    let tokens: Int
+}
+
 struct Derived: Decodable {
     let accountSpendToday: DerivedSpend?
     let accountSpendThisMonth: DerivedSpend?
+    let today: DailyUsage?
+    let last7Days: DerivedWeek?
+    let daily: [DailyUsage]?
 
     enum CodingKeys: String, CodingKey {
         case accountSpendToday = "account_spend_today"
         case accountSpendThisMonth = "account_spend_this_month"
+        case today
+        case last7Days = "last_7_days"
+        case daily
     }
 }
 

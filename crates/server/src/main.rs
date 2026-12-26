@@ -68,7 +68,7 @@ async fn main() {
         config.snapshot_interval,
     ));
 
-    let state = AppState::new(store, config.app_token, config.stale_after);
+    let state = AppState::new(store, config.app_token, config.stale_after, config.tz);
     let app = router(state);
     let listener = match tokio::net::TcpListener::bind(&config.bind).await {
         Ok(l) => l,
@@ -78,10 +78,11 @@ async fn main() {
         }
     };
     info!(
-        "lios-server listening on {} (snapshot every {}s, stale after {}s)",
+        "lios-server listening on {} (snapshot every {}s, stale after {}s, tz {})",
         config.bind,
         config.snapshot_interval.as_secs(),
-        config.stale_after.as_secs()
+        config.stale_after.as_secs(),
+        config.tz
     );
 
     let shutdown = async {

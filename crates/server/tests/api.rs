@@ -4,6 +4,7 @@ use std::time::Duration;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use chrono::{DateTime, Utc};
+use chrono_tz::Tz;
 use http_body_util::BodyExt;
 use lios_connector_sdk::{Money, ProviderValues};
 use lios_server::api::{build_latest, router, AppState};
@@ -31,7 +32,11 @@ fn openrouter_values(total_usage: f64, total_credits: f64) -> ProviderValues {
 }
 
 fn state(store: Arc<Store>) -> AppState {
-    AppState::new(store, TOKEN.to_string(), Duration::from_secs(1800))
+    state_in_tz(store, Tz::UTC)
+}
+
+fn state_in_tz(store: Arc<Store>, tz: Tz) -> AppState {
+    AppState::new(store, TOKEN.to_string(), Duration::from_secs(1800), tz)
 }
 
 #[tokio::test]
@@ -368,4 +373,193 @@ async fn history_endpoint_returns_snapshots() {
     let body: Value =
         serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(body["snapshots"].as_array().unwrap().len(), 1);
+}
+
+fn codex_values(days: &[(&str, u64, u64)]) -> ProviderValues {
+    ProviderValues {
+        provider: "codex".to_string(),
+        daily: days
+            .iter()
+            .map(|(date, requests, tokens)| lios_connector_sdk::DailyUsage {
+                date: (*date).to_string(),
+                requests: *requests,
+                tokens: *tokens,
+            })
+            .collect(),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn openrouter_day_and_month_boundaries_follow_timezone() {
+    // 23:15 UTC on Dec 26 is already Dec 27 00:15 in Europe/Vienna (UTC+1 in December).
+    let store = Arc::new(Store::open_in_memory().unwrap());
+    for (at, total) in [
+        ("2026-12-26T10:00:00Z", 11.0),
+        ("2026-12-26T22:50:00Z", 12.0),
+        ("2026-12-26T23:10:00Z", 13.0),
+    ] {
+        store
+            .record(
+                "openrouter",
+                ts(at),
+                "ok",
+                None,
+                Some(&openrouter_values(total, 100.0)),
+            )
+            .unwrap();
+    }
+    let now = ts("2026-12-26T23:15:00Z");
+
+    let utc = build_latest(&state_in_tz(store.clone(), Tz::UTC), now).unwrap();
+    let utc_src = utc["sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["provider"] == "openrouter")
+        .unwrap();
+    // UTC day started at 00:00Z; earliest snapshot in the day is 10:00Z (11.0) -> 2.0.
+    assert_eq!(utc_src["derived"]["account_spend_today"]["amount"], 2.0);
+    assert_eq!(
+        utc_src["derived"]["account_spend_today"]["baseline_at"],
+        "2026-12-26T10:00:00+00:00"
+    );
+
+    let vienna: Tz = "Europe/Vienna".parse().unwrap();
+    let local = build_latest(&state_in_tz(store.clone(), vienna), now).unwrap();
+    let local_src = local["sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["provider"] == "openrouter")
+        .unwrap();
+    // Vienna day started at 23:00Z; last snapshot before it is 22:50Z (12.0) -> 1.0.
+    assert_eq!(local_src["derived"]["account_spend_today"]["amount"], 1.0);
+    assert_eq!(
+        local_src["derived"]["account_spend_today"]["baseline_at"],
+        "2026-12-26T22:50:00+00:00"
+    );
+    assert_eq!(
+        local_src["derived"]["account_spend_today"]["approximate"],
+        true
+    );
+}
+
+#[test]
+fn openrouter_month_boundary_follows_timezone() {
+    // 23:15 UTC on Dec 31 is already Jan 1 00:15 in Europe/Vienna.
+    let store = Arc::new(Store::open_in_memory().unwrap());
+    for (at, total) in [
+        ("2026-12-15T10:00:00Z", 5.0),
+        ("2026-12-31T22:50:00Z", 6.0),
+        ("2026-12-31T23:10:00Z", 7.0),
+    ] {
+        store
+            .record(
+                "openrouter",
+                ts(at),
+                "ok",
+                None,
+                Some(&openrouter_values(total, 100.0)),
+            )
+            .unwrap();
+    }
+    let now = ts("2026-12-31T23:15:00Z");
+
+    let utc = build_latest(&state_in_tz(store.clone(), Tz::UTC), now).unwrap();
+    let utc_month = &utc["sources"][0]["derived"]["account_spend_this_month"];
+    assert_eq!(utc_month["amount"], 2.0);
+
+    let vienna: Tz = "Europe/Vienna".parse().unwrap();
+    let local = build_latest(&state_in_tz(store, vienna), now).unwrap();
+    let local_month = &local["sources"][0]["derived"]["account_spend_this_month"];
+    assert_eq!(local_month["amount"], 1.0);
+    assert_eq!(local_month["baseline_at"], "2026-12-31T22:50:00+00:00");
+}
+
+#[test]
+fn codex_daily_merges_snapshots_latest_reading_wins() {
+    let store = Arc::new(Store::open_in_memory().unwrap());
+    store
+        .record(
+            "codex",
+            ts("2026-12-26T10:00:00Z"),
+            "ok",
+            None,
+            Some(&codex_values(&[
+                ("2026-12-24", 1, 100),
+                ("2026-12-25", 2, 200),
+                ("2026-12-26", 9, 900),
+            ])),
+        )
+        .unwrap();
+    store
+        .record(
+            "codex",
+            ts("2026-12-26T11:00:00Z"),
+            "ok",
+            None,
+            Some(&codex_values(&[
+                ("2026-12-20", 1, 50),
+                ("2026-12-25", 3, 300),
+                ("2026-12-26", 4, 400),
+            ])),
+        )
+        .unwrap();
+
+    let body = build_latest(&state(store), ts("2026-12-26T12:00:00Z")).unwrap();
+    let codex = body["sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["provider"] == "codex")
+        .unwrap();
+    let derived = &codex["derived"];
+    let daily = derived["daily"].as_array().unwrap();
+    assert_eq!(daily.len(), 4);
+    assert_eq!(
+        daily
+            .iter()
+            .map(|d| d["date"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        vec!["2026-12-20", "2026-12-24", "2026-12-25", "2026-12-26"]
+    );
+    // Latest snapshot wins for 12-25 and 12-26; older dates survive from earlier snapshots.
+    assert_eq!(daily[2]["requests"], 3);
+    assert_eq!(daily[2]["tokens"], 300);
+    assert_eq!(daily[3]["requests"], 4);
+    assert_eq!(daily[3]["tokens"], 400);
+
+    assert_eq!(derived["today"]["date"], "2026-12-26");
+    assert_eq!(derived["today"]["requests"], 4);
+    assert_eq!(derived["today"]["tokens"], 400);
+    assert_eq!(derived["last_7_days"]["from"], "2026-12-20");
+    assert_eq!(derived["last_7_days"]["to"], "2026-12-26");
+    assert_eq!(derived["last_7_days"]["requests"], 9);
+    assert_eq!(derived["last_7_days"]["tokens"], 850);
+}
+
+#[test]
+fn codex_today_uses_configured_timezone_and_is_null_without_data() {
+    let store = Arc::new(Store::open_in_memory().unwrap());
+    store
+        .record(
+            "codex",
+            ts("2026-12-26T22:00:00Z"),
+            "ok",
+            None,
+            Some(&codex_values(&[("2026-12-26", 4, 400)])),
+        )
+        .unwrap();
+    let vienna: Tz = "Europe/Vienna".parse().unwrap();
+    // 23:15 UTC Dec 26 is Dec 27 00:15 in Vienna: no data for Dec 27 -> null, not 0.
+    let body = build_latest(&state_in_tz(store, vienna), ts("2026-12-26T23:15:00Z")).unwrap();
+    let codex = body["sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["provider"] == "codex")
+        .unwrap();
+    assert!(codex["derived"]["today"].is_null());
+    assert!(codex["derived"]["last_7_days"]["requests"] == 4);
 }

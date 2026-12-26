@@ -119,6 +119,22 @@ impl Store {
         rows.collect()
     }
 
+    /// Successful snapshots with payloads, newest first (for daily-series merging).
+    pub fn ok_snapshots_desc(
+        &self,
+        provider: &str,
+        limit: u32,
+    ) -> Result<Vec<SnapshotRow>, rusqlite::Error> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT id, provider, fetched_at, outcome, error, payload
+             FROM snapshots WHERE provider = ?1 AND outcome = 'ok' AND payload IS NOT NULL
+             ORDER BY fetched_at DESC, id DESC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![provider, limit], row_from_sql)?;
+        rows.collect()
+    }
+
     /// Snapshot points for `provider` that carry a `total_usage`, ascending by time.
     pub fn usage_points(
         &self,

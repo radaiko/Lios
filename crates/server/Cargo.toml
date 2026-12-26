@@ -13,6 +13,7 @@ lios-connector-sdk = { path = "../connector-sdk" }
 lios-connectors = { path = "../connectors" }
 axum.workspace = true
 chrono.workspace = true
+chrono-tz.workspace = true
 reqwest.workspace = true
 rusqlite.workspace = true
 serde.workspace = true
