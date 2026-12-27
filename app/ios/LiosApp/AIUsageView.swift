@@ -155,6 +155,7 @@ struct SourceSection: View {
     let status: String
     var onRefresh: () -> Void = {}
     @State private var showCodexConnect = false
+    @State private var showClaudeConnect = false
 
     var body: some View {
         Section {
@@ -194,6 +195,16 @@ struct SourceSection: View {
                 Text(error)
                     .font(.footnote)
                     .foregroundStyle(.secondary)
+            }
+
+            // "failed" too: an expired login shows up as unreadable usage.
+            if source.provider == "claude" && (status == "not_connected" || status == "failed") {
+                Button(status == "failed" ? "Reconnect Claude" : "Connect Claude") {
+                    showClaudeConnect = true
+                }
+                .sheet(isPresented: $showClaudeConnect) {
+                    ClaudeConnectView(onConnected: onRefresh)
+                }
             }
 
             if source.provider == "codex" && status == "not_connected" {
@@ -371,6 +382,110 @@ struct ValuesView: View {
         let formatter = NumberFormatter()
         formatter.numberStyle = .decimal
         return formatter.string(from: NSNumber(value: value)) ?? String(value)
+    }
+}
+
+struct ClaudeConnectView: View {
+    @Environment(\.dismiss) private var dismiss
+    let onConnected: () -> Void
+    @State private var start: ClaudeConnectStart?
+    @State private var code = ""
+    @State private var phase = "starting"
+    @State private var errorText: String?
+
+    private let client = ApiClient()
+
+    private var trimmedCode: String {
+        code.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    var body: some View {
+        NavigationStack {
+            VStack(alignment: .leading, spacing: 16) {
+                if phase == "starting" {
+                    ProgressView("Starting…")
+                } else if phase == "waiting" || phase == "submitting", let start = start {
+                    Text("1. Sign in and approve:")
+                        .font(.headline)
+                    if let url = URL(string: start.verificationUrl) {
+                        Link("Open Claude sign-in", destination: url)
+                    }
+                    Text("2. Paste the code Claude shows:")
+                        .font(.headline)
+                    TextField("Code", text: $code)
+                        .textFieldStyle(.roundedBorder)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                    PasteButton(payloadType: String.self) { strings in
+                        code = strings.first ?? ""
+                    }
+                    if phase == "submitting" {
+                        ProgressView("Signing in…")
+                    } else {
+                        Button("Connect") {
+                            Task { await submit(flowId: start.flowId) }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(trimmedCode.isEmpty)
+                    }
+                } else if phase == "connected" {
+                    Label("Connected", systemImage: "checkmark.circle.fill")
+                        .foregroundStyle(.green)
+                } else {
+                    if let errorText = errorText {
+                        Text(errorText)
+                            .foregroundStyle(.red)
+                    }
+                    Button("Try again") {
+                        Task { await begin() }
+                    }
+                }
+                Spacer()
+            }
+            .padding()
+            .navigationTitle("Connect Claude")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Close") { dismiss() }
+                }
+            }
+        }
+        .task {
+            if start == nil && errorText == nil {
+                await begin()
+            }
+        }
+    }
+
+    private func begin() async {
+        phase = "starting"
+        errorText = nil
+        start = nil
+        code = ""
+        do {
+            start = try await client.startClaudeConnect()
+            phase = "waiting"
+        } catch {
+            errorText = error.localizedDescription
+            phase = "failed"
+        }
+    }
+
+    private func submit(flowId: String) async {
+        phase = "submitting"
+        do {
+            let status = try await client.submitClaudeCode(trimmedCode, flowId: flowId)
+            if status.status == "connected" {
+                phase = "connected"
+                onConnected()
+            } else {
+                errorText = status.error ?? "Claude login failed."
+                phase = "failed"
+            }
+        } catch {
+            errorText = error.localizedDescription
+            phase = "failed"
+        }
     }
 }
 

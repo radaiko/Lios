@@ -3,13 +3,14 @@ use std::time::Duration;
 use chrono_tz::Tz;
 use lios_connector_sdk::Connector;
 use lios_connectors::{
-    ClaudeConnector, CodexAuthStore, CodexConnector, CodexEndpoints, LiteLlmCodexConnector,
-    OpenRouterConnector,
+    ClaudeCli, ClaudeConnector, CodexAuthStore, CodexConnector, CodexEndpoints,
+    LiteLlmCodexConnector, OpenRouterConnector,
 };
 
 pub const DEFAULT_BIND: &str = "0.0.0.0:8080";
 pub const DEFAULT_DB_PATH: &str = "/data/lios.db";
 pub const DEFAULT_CODEX_AUTH_PATH: &str = "/data/codex-auth.json";
+pub const DEFAULT_CLAUDE_CONFIG_DIR: &str = "/data/claude";
 pub const DEFAULT_INTERVAL_SECS: u64 = 900;
 pub const DEFAULT_STALE_AFTER_SECS: u64 = 1800;
 pub const DEFAULT_TZ: &str = "UTC";
@@ -80,7 +81,11 @@ impl Config {
             env_nonempty("OPENROUTER_MANAGEMENT_KEY"),
             env_nonempty("OPENROUTER_BASE_URL"),
         );
-        let claude = ClaudeConnector::new();
+        let claude_bin = env_nonempty("LIOS_CLAUDE_BIN")
+            .unwrap_or_else(|| lios_connectors::claude::DEFAULT_BIN.to_string());
+        let claude_config_dir = env_nonempty("LIOS_CLAUDE_CONFIG_DIR")
+            .unwrap_or_else(|| DEFAULT_CLAUDE_CONFIG_DIR.to_string());
+        let claude = ClaudeConnector::new(ClaudeCli::new(claude_bin, claude_config_dir));
         let codex_auth_path = env_nonempty("LIOS_CODEX_AUTH_PATH")
             .unwrap_or_else(|| DEFAULT_CODEX_AUTH_PATH.to_string());
         let codex_store = CodexAuthStore::new(codex_auth_path);
@@ -108,6 +113,12 @@ impl Config {
         } else if env_nonempty("OPENROUTER_MANAGEMENT_KEY").is_none() {
             warnings.push(
                 "OpenRouter request counts need OPENROUTER_MANAGEMENT_KEY (activity endpoint)"
+                    .to_string(),
+            );
+        }
+        if !claude.connection().is_ready() {
+            warnings.push(
+                "Claude connector not connected: Claude Code is not installed (LIOS_CLAUDE_BIN)"
                     .to_string(),
             );
         }

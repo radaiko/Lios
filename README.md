@@ -20,7 +20,7 @@ Requirements and design live in [docs/requirements.md](docs/requirements.md) and
 ## Server
 
 Workspace: `crates/connector-sdk` (connector trait), `crates/connectors` (OpenRouter,
-Claude, Codex with its own OAuth login and optional LiteLLM traffic counts),
+Claude through Claude Code, Codex with its own OAuth login and optional LiteLLM traffic counts),
 `crates/server` (append-only SQLite history, 15-minute scheduler, bearer-token JSON
 API, phone uploads and health endpoints).
 
@@ -42,6 +42,8 @@ Environment variables:
 | `LIOS_TZ` | no | `UTC` | IANA timezone for server-side day/month boundaries (e.g. `Europe/Vienna`) |
 | `OPENROUTER_API_KEY` | for OpenRouter | — | normal OpenRouter API key |
 | `OPENROUTER_MANAGEMENT_KEY` | no | — | OpenRouter management key, used only for `GET /api/v1/activity` (weekly/monthly request counts; without it the app shows "needs management key") |
+| `LIOS_CLAUDE_BIN` | no | `claude` | Claude Code binary (included in the container image) |
+| `LIOS_CLAUDE_CONFIG_DIR` | no | `/data/claude` | Claude Code's own config and login; keep it on the data volume |
 | `LIOS_CODEX_AUTH_PATH` | no | `/data/codex-auth.json` | Codex OAuth token file (written with mode 0600, never stored in the history DB or returned by the API) |
 | `LIOS_CODEX_ISSUER` | no | `https://auth.openai.com` | Codex OAuth issuer override (fixture/E2E runs) |
 | `LIOS_CODEX_USAGE_URL` | no | `https://chatgpt.com/backend-api/wham/usage` | Codex usage endpoint override (fixture/E2E runs) |
@@ -58,6 +60,10 @@ Endpoints (all except `/healthz` require `Authorization: Bearer <LIOS_...>`):
 - `GET /v1/codex/connect/{flow_id}` — poll the login: `pending`, `connected`,
   `expired`, or `failed` (the app shows the verification URL and user code and polls
   until the browser approval completes)
+- `POST /v1/claude/connect` — start `claude auth login`; returns `flow_id`,
+  `verification_url` and `expires_in_seconds`
+- `POST /v1/claude/connect/{flow_id}/code` — body `{"code": "..."}`, the code the browser
+  shows after approval; returns `connected` or `failed`
 - `POST /v1/uploads/health` — upload weight measurements and sample deletions from the
   phone (`measurements: [{id, metric, value, unit, measured_at}]` and optional
   `deleted_ids: [id]`, max 5000 of each per request; metric `weight`, unit `kg`,
@@ -87,6 +93,15 @@ The SQLite database file (`LIOS_DB_PATH`) is what backup and restore cover. A wh
 backup includes these tables along with the AI usage history; a table-selective backup
 must include `health_measurements` and `uploads` too. To verify a backup, check that both
 tables are present and restore by replacing the database file while the server is stopped.
+
+### Claude login
+
+The server runs the unmodified Claude Code CLI. "Connect Claude" in the app starts
+`claude auth login`, you approve on claude.ai in the phone's browser and paste the shown
+code back, and Claude Code stores its login under `LIOS_CLAUDE_CONFIG_DIR`. Lios never
+reads or stores Claude tokens. Usage comes from `claude -p /usage`, which makes no model
+request; it is text output, so a Claude Code update can break the parsing (the source
+then shows "failed"). Extra-usage spend is not reported.
 
 ### Codex login
 
@@ -138,6 +153,9 @@ balance and spend, and supports pull to refresh. For OpenRouter it shows the acc
 balance, account spend today and the number of requests for the last 7 completed UTC
 days and the current UTC month (today excluded; activity days are UTC). Per-API-key
 values (key limit/remaining and key spend) are not shown.
+
+For Claude it shows the used share of the session and week windows with reset times, and
+a "Connect Claude" button ("Reconnect Claude" after a failure).
 
 For Codex it shows the share still **available** (`100 - used_percent`) for the 5-hour
 and weekly windows, with reset times and the plan. Request and token counts are still

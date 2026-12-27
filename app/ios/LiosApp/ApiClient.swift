@@ -64,6 +64,26 @@ struct ApiClient {
         return try LiosJSON.decoder().decode(LatestResponse.self, from: data)
     }
 
+    func startClaudeConnect() async throws -> ClaudeConnectStart {
+        var request = try request(path: "/v1/claude/connect", method: "POST")
+        request.httpBody = Data()
+        // The server waits for Claude Code to start.
+        request.timeoutInterval = 30
+        let data = try await data(for: request)
+        return try LiosJSON.decoder().decode(ClaudeConnectStart.self, from: data)
+    }
+
+    func submitClaudeCode(_ code: String, flowId: String) async throws -> CodexConnectStatus {
+        let encoded = flowId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? flowId
+        var request = try request(path: "/v1/claude/connect/\(encoded)/code", method: "POST")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONEncoder().encode(["code": code])
+        // Covers the sign-in and the first usage fetch.
+        request.timeoutInterval = 90
+        let data = try await data(for: request)
+        return try LiosJSON.decoder().decode(CodexConnectStatus.self, from: data)
+    }
+
     func startCodexConnect() async throws -> CodexConnectStart {
         var request = try request(path: "/v1/codex/connect", method: "POST")
         request.httpBody = Data()

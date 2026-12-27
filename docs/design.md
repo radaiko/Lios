@@ -12,7 +12,7 @@ category, and AI usage. Sections arrive in slices, starting with AI usage.
 
 | Section       | Data                                                                 | Source |
 |---------------|----------------------------------------------------------------------|--------|
-| AI usage      | used and remaining per limit with reset time; spend today/month; prepaid balance | provider APIs (OpenRouter, Claude), LiteLLM |
+| AI usage      | used and remaining per limit with reset time; spend today/month; prepaid balance | provider APIs (OpenRouter), Claude Code, LiteLLM |
 | Car           | battery/range, charging, unlocked/open, location                     | Home Assistant (first); direct car connector later |
 | Solar         | production                                                           | Home Assistant |
 | Finance       | investment change and net worth change, separately, today/month     | banks and brokers (automatic fetch, unofficial APIs/scraping OK) |
@@ -75,7 +75,7 @@ enforces a host allowlist, and keeps no store access. Connectors may also declar
 
 | Source | Fetch path | Why |
 |---|---|---|
-| AI usage: OpenRouter, Claude | **native Rust HTTP connector** | no MCP exists; numbers must be fetched deterministically |
+| AI usage: OpenRouter, Claude | **native Rust connector** (Claude via Claude Code) | no MCP exists; numbers must be fetched deterministically |
 | AI usage: Codex | **native Rust HTTP connector** (OAuth login + `GET /backend-api/wham/usage`; optional LiteLLM `/user/daily/activity` for history traffic counts) | own ChatGPT login, never another tool's auth file; limits come from the usage endpoint, traffic counts from LiteLLM |
 | Home Assistant (car, solar) — later slice | **native Rust HTTP connector** | car and solar arrive together; car must not be tied to HA |
 | Mail, documents, calendar | **MCP client** of existing MCP servers | reuses maintained integrations; `mark_read` is a tool call |
@@ -120,7 +120,7 @@ not zero.
 | Provider | Endpoint | Notes |
 |---|---|---|
 | OpenRouter | `GET https://openrouter.ai/api/v1/credits`, `GET .../api/v1/key`, `GET .../api/v1/activity` | normal API key for credits/key; management key (`OPENROUTER_MANAGEMENT_KEY`) only for `/activity`. Credits: `total_credits`, `total_usage` → prepaid balance. Key: `limit`, `limit_remaining`, `limit_reset`, `usage_daily` (today). Account spend today is derived from the difference of `total_usage` between snapshots; shown as approximate with the baseline time when there is no snapshot at the period boundary. `/activity` rows (date, model, endpoint_id, requests, prompt_tokens, completion_tokens, usage) cover the last 30 completed UTC days (today excluded); requests are summed per day and upserted into the per-day history so month/year recap keeps days that drop out of the window. Week = last 7 completed UTC days, month = current UTC calendar month (marked incomplete if the month's first days are missing). Without the management key or on 401/403 the request counts show "needs management key", never 0; the other values keep working. |
-| Claude | `GET https://api.anthropic.com/api/oauth/usage` + `anthropic-beta: oauth-2025-04-20` | undocumented endpoint, may change. Windows `five_hour`, `seven_day` (+ optional per-model weeks): `utilization` is a **percentage** (live endpoint observed 5.0 and 14.0 for 5% and 14%; values are clamped to 0..100, never scaled), `resets_at`; `extra_usage` if enabled. Reset times are shown as the provider reports them. **No login handling in slice 1**: the connector reports "not connected" until a later slice adds credential storage. The parser is built and tested against fixtures. Never reuses another program's login. |
+| Claude | `claude auth status`, `claude -p /usage` (unmodified Claude Code on the server) | Login is Claude Code's own (`claude auth login`, started from the app; the browser code is pasted back). Lios never reads, stores or refreshes Claude tokens: Anthropic's terms do not allow other apps to offer Claude.ai login or hold its session tokens, so the direct `/api/oauth/usage` call is not used. `/usage` is text: `Current session` / `Current week` lines with used percentage and reset time (run with `TZ=UTC`); no readable line is a parse failure, never 0%. No extra-usage spend. |
 | Codex | `GET https://chatgpt.com/backend-api/wham/usage` | Lios' own ChatGPT login via the device-code flow (`auth.openai.com`: usercode → browser approval → code → tokens); refresh at `/oauth/token`, rotating refresh tokens written atomically. Tokens live in `/data/codex-auth.json` (0600), never in the history DB, logs or API. `rate_limit.primary_window` / `secondary_window`: `used_percent`, `reset_at`, `limit_window_seconds` (labels by duration: 5-hour / weekly); `plan_type`; windows missing from the payload are omitted, a payload without readable windows is a parse error, never 0% or 100%. The app shows `100 - used_percent` available, reset times and plan; request/token counts are not shown. Rejected login/refresh clears the tokens and reports `not_connected`; last good values stay visible under the stale rules. Completing the device-code connect stores a fresh snapshot before the poll endpoint answers `connected`. |
 | Codex traffic counts (history only) | `GET {LITELLM_BASE_URL}/user/daily/activity?start_date=..&end_date=..&page=N` | optional, with `LITELLM_API_KEY`; numbers live in `results[].breakdown.models.<name>.metrics` (`api_requests`, `total_tokens`, ...); a `chatgpt/*` entry without readable metrics is a parse failure, never 0. Paginated via `metadata {page, total_pages, has_more}`; fetches the last 30 days and stores per-day requests/tokens per snapshot for the recap. LiteLLM's dates are UTC. Only traffic routed through LiteLLM is counted. 401/403 are stored as a failed snapshot naming the endpoint. The daily series is recorded as supplementary history on Codex `not_connected` and `failed` attempts too, including missing/rejected login and usage-endpoint failures; those snapshots carry no plan or windows. |
 
@@ -341,5 +341,4 @@ From requirements.md, still open:
 5. Whether stale mail/calendar data is acceptable while an MCP server or Hermes is down.
 6. Whether the mail MCP server exposes stable ids, full body and a mark-read tool.
 7. Hermes transport: HTTP API from the container or CLI/host bridge.
-8. Claude connector login handling and credential storage (later slice); the endpoint
-   is undocumented and may change.
+8. Claude usage is read from `/usage` text, which a Claude Code update may change.
