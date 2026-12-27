@@ -42,6 +42,13 @@ struct AIUsageView: View {
                 }
 
                 if let response = model.response {
+                    if response.sources.isEmpty {
+                        Section {
+                            Text("All connectors are turned off in Settings.")
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
                     Section {
                         HStack {
                             Text("Updated")
@@ -72,9 +79,7 @@ struct AIUsageView: View {
                 await model.load()
             }
             .task {
-                if model.response == nil {
-                    await model.load()
-                }
+                await model.load()
             }
             .onReceive(Timer.publish(every: 15, on: .main, in: .common).autoconnect()) { _ in
                 clock = Date()
@@ -115,38 +120,6 @@ struct AIUsageView: View {
         formatter.dateStyle = .none
         formatter.timeStyle = .medium
         return formatter.string(from: date)
-    }
-}
-
-struct SettingsView: View {
-    @State private var url = LiosConfig.serverUrl
-    @State private var token = LiosConfig.token
-
-    var body: some View {
-        NavigationStack {
-            Form {
-                Section {
-                    TextField("Base URL (LAN/VPN, e.g. http://…:8080)", text: $url)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .keyboardType(.URL)
-                        .onChange(of: url) { _, newValue in
-                            LiosConfig.serverUrl = newValue
-                        }
-                    SecureField("Bearer token", text: $token)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .onChange(of: token) { _, newValue in
-                            LiosConfig.token = newValue
-                        }
-                } header: {
-                    Text("Server")
-                } footer: {
-                    Text("Saved automatically on this device. Use the LAN or VPN address of your Lios server.")
-                }
-            }
-            .navigationTitle("Settings")
-        }
     }
 }
 
@@ -616,6 +589,7 @@ struct StatusBadge: View {
         case "failed": return "FAILED"
         case "not_connected": return "NOT CONNECTED"
         case "pending": return "PENDING"
+        case "disabled": return "OFF"
         default: return status.uppercased()
         }
     }

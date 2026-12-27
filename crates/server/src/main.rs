@@ -1,10 +1,10 @@
 use std::sync::Arc;
 
-use lios_connector_sdk::Connector;
 use lios_server::api::{router, AppState};
 use lios_server::claude_connect::ClaudeConnectManager;
 use lios_server::codex_connect::CodexConnectManager;
 use lios_server::config::Config;
+use lios_server::connectors::{Registry, CONNECTORS};
 use lios_server::scheduler;
 use lios_server::store::Store;
 use tracing::{error, info, warn};
@@ -25,9 +25,6 @@ async fn main() {
             std::process::exit(2);
         }
     };
-    for warning in &parsed.warnings {
-        warn!("{warning}");
-    }
     let config = parsed.config;
 
     if let Some(parent) = std::path::Path::new(&config.db_path).parent() {
@@ -46,13 +43,25 @@ async fn main() {
         }
     };
 
-    let codex_connector = Arc::new(config.codex.clone());
-    let claude_connector = Arc::new(config.claude.clone());
-    let connectors: Vec<Arc<dyn Connector>> = vec![
-        Arc::new(config.openrouter.clone()),
-        claude_connector.clone(),
-        codex_connector.clone(),
-    ];
+    let defaults = config.connectors.clone();
+    let registry = match Registry::load(&config.settings_path, config.connectors) {
+        Ok(r) => Arc::new(r),
+        Err(e) => {
+            eprintln!("lios-server: {e}");
+            std::process::exit(2);
+        }
+    };
+    for connector in &CONNECTORS {
+        match registry.build(connector.id).map(|c| c.connection()) {
+            None => info!("{} connector is turned off in the app", connector.name),
+            Some(status) if !status.is_ready() => warn!(
+                "{} connector not connected: {}",
+                connector.name,
+                status.detail.unwrap_or_default()
+            ),
+            Some(_) => {}
+        }
+    }
     let http = match reqwest::Client::builder()
         .user_agent("lios-server/0.1")
         .timeout(scheduler::FETCH_TIMEOUT)
@@ -66,23 +75,23 @@ async fn main() {
     };
 
     let codex_connect = Arc::new(CodexConnectManager::new(
-        config.codex.store(),
-        config.codex_endpoints.clone(),
+        defaults.codex_store.clone(),
+        defaults.codex_endpoints.clone(),
     ));
 
-    let claude_connect = Arc::new(ClaudeConnectManager::new(config.claude.cli()));
+    let claude_connect = Arc::new(ClaudeConnectManager::new(defaults.claude.cli()));
 
     tokio::spawn(scheduler::run_loop(
         store.clone(),
-        connectors,
+        registry.clone(),
         http.clone(),
         config.snapshot_interval,
     ));
 
     let state = AppState::new(store, config.app_token, config.stale_after, config.tz)
         .with_codex_connect(codex_connect, http)
-        .with_codex_connector(codex_connector)
-        .with_claude(claude_connect, claude_connector);
+        .with_claude(claude_connect, Arc::new(defaults.claude.clone()))
+        .with_registry(registry);
     let app = router(state);
     let listener = match tokio::net::TcpListener::bind(&config.bind).await {
         Ok(l) => l,
