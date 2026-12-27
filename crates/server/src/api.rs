@@ -116,6 +116,7 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/mail", get(mail_api::get_mail))
         .route("/v1/mail/opened", post(mail_api::opened))
         .route("/v1/mail/read", post(mail_api::mark_read))
+        .route("/v1/mail/action", post(mail_api::act))
         .route("/v1/mail/bucket", post(mail_api::correct_bucket))
         .route("/v1/connectors", get(connectors_list))
         .route("/v1/connectors/{id}", put(connector_update))

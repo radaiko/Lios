@@ -15,7 +15,7 @@ use tracing::{info, warn};
 
 use crate::connectors::Registry;
 use crate::mail_classify::{Classifier, MailText};
-use crate::mail_store::{MailItem, NewMail};
+use crate::mail_store::{MailAction, MailItem, NewMail};
 use crate::store::Store;
 
 /// How far a first sync looks back.
@@ -166,6 +166,8 @@ impl MailService {
                 continue;
             }
             self.send_reads(&mut session, account).await;
+            // After the marks: a moved mail can no longer be marked.
+            self.send_actions(&mut session, account).await;
             match self.sync_account(&mut session, account).await {
                 Ok(new) => {
                     self.record(account, None);
@@ -218,6 +220,40 @@ impl MailService {
                 let ok = result == MarkResult::Succeeded;
                 if let Err(e) = self.store.finish_mail_read(account, &id, ok) {
                     warn!(error = %e, "failed to store a mail mark result");
+                }
+            }
+        }
+    }
+
+    /// Carry out queued archive and delete requests. Like marks, they are not repeated
+    /// by themselves.
+    async fn send_actions(&self, session: &mut MailSession, account: &str) {
+        for action in [MailAction::Archive, MailAction::Delete] {
+            let pending = match self.store.pending_mail_actions(account, action) {
+                Ok(pending) => pending,
+                Err(e) => return warn!(error = %e, "failed to read queued mail actions"),
+            };
+            for batch in pending.chunks(MARK_BATCH) {
+                let sent = match action {
+                    MailAction::Archive => session.archive(account, batch).await,
+                    MailAction::Delete => session.trash(account, batch).await,
+                };
+                let results = sent.unwrap_or_else(|e| {
+                    warn!(
+                        provider = provider(account),
+                        "mail {} failed: {e}",
+                        action.as_str()
+                    );
+                    batch
+                        .iter()
+                        .map(|id| (id.clone(), MarkResult::Unknown))
+                        .collect()
+                });
+                for (id, result) in results {
+                    let ok = result == MarkResult::Succeeded;
+                    if let Err(e) = self.store.finish_mail_action(account, &id, ok) {
+                        warn!(error = %e, "failed to store a mail action result");
+                    }
                 }
             }
         }

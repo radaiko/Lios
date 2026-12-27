@@ -31,12 +31,24 @@ extension ApiClient {
         return try LiosJSON.decoder().decode(MailReadResponse.self, from: data).items.first?.readState
     }
 
+    func actOnMail(_ item: MailItem, action: MailAction) async throws {
+        _ = try await postMail(
+            "/v1/mail/action",
+            ["action": action.rawValue, "items": [["account": item.account, "email_id": item.emailId]]]
+        )
+    }
+
     func correctMailBucket(_ item: MailItem, to bucket: MailBucket) async throws {
         _ = try await postMail(
             "/v1/mail/bucket",
             ["account": item.account, "email_id": item.emailId, "bucket": bucket.rawValue]
         )
     }
+}
+
+enum MailAction: String {
+    case archive
+    case delete
 }
 
 @MainActor
@@ -80,6 +92,19 @@ final class MailModel: ObservableObject {
             actionErrorText = nil
         } catch {
             actionErrorText = "Could not mark as read: \(error.localizedDescription)"
+        }
+    }
+
+    /// The mail leaves the list at once. If the mail server then refuses, it comes back
+    /// with a note at the next refresh.
+    func act(_ item: MailItem, _ action: MailAction) async {
+        do {
+            try await client.actOnMail(item, action: action)
+            response?.items.removeAll { $0.id == item.id }
+            actionErrorText = nil
+            await load()
+        } catch {
+            actionErrorText = "Could not \(action.rawValue) the mail: \(error.localizedDescription)"
         }
     }
 
@@ -191,6 +216,10 @@ struct MailView: View {
             }
         }
 
+        if let error = model.actionErrorText {
+            Section { warning(error) }
+        }
+
         Section {
             if response.items.isEmpty {
                 // "No mail" only when every account was actually read.
@@ -200,6 +229,16 @@ struct MailView: View {
             ForEach(response.items) { item in
                 NavigationLink(value: item.id) {
                     MailRow(item: item)
+                }
+                // No full swipe: a mail should not go by accident.
+                .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                    Button("Delete", systemImage: "trash", role: .destructive) {
+                        Task { await model.act(item, .delete) }
+                    }
+                    Button("Archive", systemImage: "archivebox") {
+                        Task { await model.act(item, .archive) }
+                    }
+                    .tint(.indigo)
                 }
             }
         }
@@ -258,6 +297,9 @@ struct MailRow: View {
                 if item.readState == "failed" {
                     Text("· not marked read").foregroundStyle(.orange)
                 }
+                if let action = item.failedAction {
+                    Text("· \(action) failed").foregroundStyle(.orange)
+                }
             }
             .font(.caption)
             .foregroundStyle(.secondary)
@@ -267,6 +309,7 @@ struct MailRow: View {
 
 struct MailDetailView: View {
     @ObservedObject var model: MailModel
+    @Environment(\.dismiss) private var dismiss
     let id: String
 
     private var item: MailItem? {
@@ -298,6 +341,13 @@ struct MailDetailView: View {
                     }
                     readState(item)
                 }
+                Section {
+                    Button("Archive", systemImage: "archivebox") { act(item, .archive) }
+                    Button("Delete", systemImage: "trash", role: .destructive) { act(item, .delete) }
+                        .foregroundStyle(.red)
+                } footer: {
+                    Text("Deleting moves the mail to the Trash of its account.")
+                }
                 if let error = model.actionErrorText {
                     Section {
                         Label(error, systemImage: "exclamationmark.triangle.fill")
@@ -312,6 +362,11 @@ struct MailDetailView: View {
         .task {
             if let item { await model.markRead(item) }
         }
+    }
+
+    private func act(_ item: MailItem, _ action: MailAction) {
+        dismiss()
+        Task { await model.act(item, action) }
     }
 
     private func category(_ item: MailItem) -> Binding<MailBucket> {

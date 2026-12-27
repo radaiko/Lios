@@ -41,6 +41,7 @@ struct Mock {
     sessions_closed: usize,
     http_status: Option<u16>,
     mark_answer: Option<String>,
+    archive_answer: Option<String>,
     model_down: bool,
     model_requests: Vec<Value>,
     model_keys: Vec<String>,
@@ -130,6 +131,22 @@ impl Mock {
                     .clone()
                     .unwrap_or_else(|| format!("Successfully marked {count} email(s) as read"));
                 json!({ "result": answer })
+            }
+            "archive_emails" => {
+                let count = args["email_ids"].as_array().unwrap().len();
+                let answer = self.archive_answer.clone().unwrap_or_else(|| {
+                    format!("Successfully archived {count} email(s) to Archive")
+                });
+                json!({ "result": answer })
+            }
+            "list_mailboxes" => json!({ "result": [
+                { "name": "INBOX", "delimiter": "/", "flags": [] },
+                { "name": "Papierkorb", "delimiter": "/", "flags": ["\\HasNoChildren", "\\Trash"] },
+            ]}),
+            "move_emails" => {
+                let count = args["email_ids"].as_array().unwrap().len();
+                let to = args["destination_mailbox"].as_str().unwrap();
+                json!({ "result": format!("Successfully moved {count} email(s) to {to}") })
             }
             other => panic!("tool that must never be called: {other}"),
         }
@@ -383,6 +400,59 @@ async fn failed_classification_stays_visible_and_is_retried() {
     assert_eq!(view["counts"]["unclassified"], 0);
     assert_eq!(item(&view, "101")["bucket"], "action_needed");
     assert_eq!(view["classifier"]["status"], "ok");
+}
+
+#[tokio::test]
+async fn archived_and_deleted_mails_leave_the_list_and_deleting_moves_to_trash() {
+    let setup = setup(Mock::with_fixture_inbox(), &["alpha"]).await;
+    setup.mail.poll().await;
+
+    let act = |action: &str, id: &str| json!({ "action": action, "items": [{ "account": "alpha", "email_id": id }] });
+    for (body, expected) in [
+        (act("shred", "101"), StatusCode::BAD_REQUEST),
+        (act("delete", "999"), StatusCode::NOT_FOUND),
+        (act("archive", "101"), StatusCode::OK),
+        (act("delete", "102"), StatusCode::OK),
+    ] {
+        let (status, _) = call(&setup.app, "POST", "/v1/mail/action", Some(body)).await;
+        assert_eq!(status, expected);
+    }
+    // Gone at once, before the mail server has answered.
+    let view = mail_view(&setup).await;
+    assert_eq!(view["items"].as_array().unwrap().len(), 0);
+    assert_eq!(view["counts"]["action_needed"], 0);
+
+    setup.mail.poll().await;
+    setup.mail.poll().await;
+
+    let mock = setup.mock.lock().unwrap();
+    let archived = mock.calls("archive_emails");
+    assert_eq!(archived.len(), 1, "sent once");
+    assert_eq!(archived[0]["email_ids"], json!(["101"]));
+    let moved = mock.calls("move_emails");
+    assert_eq!(moved.len(), 1);
+    assert_eq!(moved[0]["email_ids"], json!(["102"]));
+    assert_eq!(moved[0]["source_mailbox"], "INBOX");
+    assert_eq!(moved[0]["destination_mailbox"], "Papierkorb");
+    assert!(mock.calls("delete_emails").is_empty());
+}
+
+#[tokio::test]
+async fn a_mail_that_could_not_be_archived_comes_back_and_says_so() {
+    let mut mock = Mock::with_fixture_inbox();
+    mock.archive_answer = Some("Archive result [failed: 101; mailbox: Archive]".to_string());
+    let setup = setup(mock, &["alpha"]).await;
+    setup.mail.poll().await;
+
+    let body = json!({ "action": "archive", "items": [{ "account": "alpha", "email_id": "101" }] });
+    call(&setup.app, "POST", "/v1/mail/action", Some(body)).await;
+    setup.mail.poll().await;
+    setup.mail.poll().await;
+
+    let view = mail_view(&setup).await;
+    assert_eq!(item(&view, "101")["failed_action"], "archive");
+    let calls = setup.mock.lock().unwrap().calls("archive_emails");
+    assert_eq!(calls.len(), 1, "a failed action is not retried by itself");
 }
 
 #[tokio::test]

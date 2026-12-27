@@ -41,6 +41,15 @@ CREATE TABLE IF NOT EXISTS mail_corrections (
     bucket TEXT NOT NULL,
     corrected_at INTEGER NOT NULL
 );
+-- Archive and delete requests. A mail with one that is not failed is off the list; its
+-- row stays, so that a later sync does not bring it back.
+CREATE TABLE IF NOT EXISTS mail_actions (
+    account TEXT NOT NULL,
+    email_id TEXT NOT NULL,
+    action TEXT NOT NULL CHECK (action IN ('archive', 'delete')),
+    state TEXT NOT NULL CHECK (state IN ('pending', 'done', 'failed')),
+    PRIMARY KEY (account, email_id)
+);
 CREATE TABLE IF NOT EXISTS mail_screen (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     last_opened_at INTEGER NOT NULL
@@ -70,6 +79,27 @@ pub struct MailItem {
     pub bucket: Option<Bucket>,
     pub corrected: bool,
     pub read_state: String,
+    /// "archive" or "delete" when that was asked for and failed.
+    pub failed_action: Option<String>,
+}
+
+/// Mails that were archived or deleted, or are about to be.
+const GONE: &str = "EXISTS (SELECT 1 FROM mail_actions a WHERE a.account = mail_items.account \
+     AND a.email_id = mail_items.email_id AND a.state != 'failed')";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MailAction {
+    Archive,
+    Delete,
+}
+
+impl MailAction {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MailAction::Archive => "archive",
+            MailAction::Delete => "delete",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -82,7 +112,9 @@ pub struct MailSync {
 }
 
 const ITEM_COLUMNS: &str = "account, email_id, subject, sender_name, sender_address, \
-     received_at, fetched_at, snippet, bucket, corrected, read_state";
+     received_at, fetched_at, snippet, bucket, corrected, read_state, \
+     (SELECT a.action FROM mail_actions a WHERE a.account = mail_items.account \
+      AND a.email_id = mail_items.email_id AND a.state = 'failed')";
 
 fn time(millis: i64) -> DateTime<Utc> {
     DateTime::from_timestamp_millis(millis).unwrap_or(DateTime::<Utc>::UNIX_EPOCH)
@@ -102,6 +134,7 @@ fn item_from_row(row: &Row<'_>) -> Result<MailItem, rusqlite::Error> {
         bucket: bucket.as_deref().and_then(Bucket::parse),
         corrected: row.get(9)?,
         read_state: row.get(10)?,
+        failed_action: row.get(11)?,
     })
 }
 
@@ -223,7 +256,7 @@ impl Store {
     pub fn mail_items(&self, account: &str, limit: u32) -> Result<Vec<MailItem>, rusqlite::Error> {
         let conn = self.conn.lock().expect("store mutex poisoned");
         let mut stmt = conn.prepare(&format!(
-            "SELECT {ITEM_COLUMNS} FROM mail_items WHERE account = ?1
+            "SELECT {ITEM_COLUMNS} FROM mail_items WHERE account = ?1 AND NOT {GONE}
              ORDER BY received_at DESC, fetched_at DESC LIMIT ?2"
         ))?;
         let rows = stmt.query_map(params![account, limit], item_from_row)?;
@@ -237,10 +270,10 @@ impl Store {
         since: Option<DateTime<Utc>>,
     ) -> Result<Vec<(Option<Bucket>, u64)>, rusqlite::Error> {
         let conn = self.conn.lock().expect("store mutex poisoned");
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare(&format!(
             "SELECT bucket, COUNT(*) FROM mail_items
-             WHERE account = ?1 AND fetched_at > ?2 GROUP BY bucket",
-        )?;
+             WHERE account = ?1 AND fetched_at > ?2 AND NOT {GONE} GROUP BY bucket"
+        ))?;
         let since = since.map_or(i64::MIN, |t| t.timestamp_millis());
         let rows = stmt.query_map(params![account, since], |row| {
             let bucket: Option<String> = row.get(0)?;
@@ -264,6 +297,7 @@ impl Store {
         let mut stmt = conn.prepare(&format!(
             "SELECT {ITEM_COLUMNS} FROM mail_items
              WHERE account = ?1 AND (snippet IS NULL OR (?2 AND bucket IS NULL))
+                 AND NOT {GONE}
              ORDER BY classify_attempts, received_at DESC LIMIT ?3"
         ))?;
         let rows = stmt.query_map(params![account, need_bucket, limit], item_from_row)?;
@@ -396,6 +430,60 @@ impl Store {
             "UPDATE mail_items SET read_state = ?3
              WHERE account = ?1 AND email_id = ?2 AND read_state = 'pending'",
             params![account, email_id, if succeeded { "read" } else { "failed" }],
+        )?;
+        Ok(())
+    }
+
+    /// Ask for a mail to be archived or deleted at the next sync. `false` for an
+    /// unknown mail. One that is already done is left as it is.
+    pub fn request_mail_action(
+        &self,
+        account: &str,
+        email_id: &str,
+        action: MailAction,
+    ) -> Result<bool, rusqlite::Error> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let known = conn
+            .prepare("SELECT 1 FROM mail_items WHERE account = ?1 AND email_id = ?2")?
+            .exists(params![account, email_id])?;
+        if known {
+            conn.execute(
+                "INSERT INTO mail_actions (account, email_id, action, state)
+                 VALUES (?1, ?2, ?3, 'pending')
+                 ON CONFLICT(account, email_id) DO UPDATE SET
+                     action = excluded.action, state = 'pending'
+                 WHERE mail_actions.state != 'done'",
+                params![account, email_id, action.as_str()],
+            )?;
+        }
+        Ok(known)
+    }
+
+    pub fn pending_mail_actions(
+        &self,
+        account: &str,
+        action: MailAction,
+    ) -> Result<Vec<String>, rusqlite::Error> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT email_id FROM mail_actions
+             WHERE account = ?1 AND action = ?2 AND state = 'pending'",
+        )?;
+        let rows = stmt.query_map(params![account, action.as_str()], |row| row.get(0))?;
+        rows.collect()
+    }
+
+    pub fn finish_mail_action(
+        &self,
+        account: &str,
+        email_id: &str,
+        succeeded: bool,
+    ) -> Result<(), rusqlite::Error> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute(
+            "UPDATE mail_actions SET state = ?3
+             WHERE account = ?1 AND email_id = ?2 AND state = 'pending'",
+            params![account, email_id, if succeeded { "done" } else { "failed" }],
         )?;
         Ok(())
     }
