@@ -303,29 +303,37 @@ impl Store {
     ) -> Result<(), rusqlite::Error> {
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction()?;
+        upsert_health_tx(&tx, kind, items)?;
+        tx.commit()
+    }
+
+    /// Atomically store uploaded measurements, remove deleted sample ids and record the
+    /// upload time. Returns the number of removed rows (missing ids count as 0).
+    pub fn apply_health_upload(
+        &self,
+        kind: &str,
+        items: &[NewHealthMeasurement],
+        deleted_ids: &[String],
+        at: DateTime<Utc>,
+    ) -> Result<usize, rusqlite::Error> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction()?;
+        upsert_health_tx(&tx, kind, items)?;
+        let mut deleted = 0;
         {
-            let mut stmt = tx.prepare(
-                "INSERT INTO health_measurements
-                     (kind, client_id, metric, value, unit, measured_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                 ON CONFLICT(kind, client_id) DO UPDATE SET
-                     metric = excluded.metric,
-                     value = excluded.value,
-                     unit = excluded.unit,
-                     measured_at = excluded.measured_at",
-            )?;
-            for item in items {
-                stmt.execute(params![
-                    kind,
-                    item.client_id,
-                    item.metric,
-                    item.value,
-                    item.unit,
-                    item.measured_at.to_rfc3339(),
-                ])?;
+            let mut stmt =
+                tx.prepare("DELETE FROM health_measurements WHERE kind = ?1 AND client_id = ?2")?;
+            for id in deleted_ids {
+                deleted += stmt.execute(params![kind, id])?;
             }
         }
-        tx.commit()
+        tx.execute(
+            "INSERT INTO uploads (kind, last_uploaded_at) VALUES (?1, ?2)
+             ON CONFLICT(kind) DO UPDATE SET last_uploaded_at = excluded.last_uploaded_at",
+            params![kind, at.to_rfc3339()],
+        )?;
+        tx.commit()?;
+        Ok(deleted)
     }
 
     /// Record the time of the last accepted upload batch for `kind`.
@@ -388,6 +396,34 @@ impl Store {
         }
         Ok(out)
     }
+}
+
+fn upsert_health_tx(
+    tx: &rusqlite::Transaction<'_>,
+    kind: &str,
+    items: &[NewHealthMeasurement],
+) -> Result<(), rusqlite::Error> {
+    let mut stmt = tx.prepare(
+        "INSERT INTO health_measurements
+             (kind, client_id, metric, value, unit, measured_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT(kind, client_id) DO UPDATE SET
+             metric = excluded.metric,
+             value = excluded.value,
+             unit = excluded.unit,
+             measured_at = excluded.measured_at",
+    )?;
+    for item in items {
+        stmt.execute(params![
+            kind,
+            item.client_id,
+            item.metric,
+            item.value,
+            item.unit,
+            item.measured_at.to_rfc3339(),
+        ])?;
+    }
+    Ok(())
 }
 
 fn row_from_sql(row: &rusqlite::Row<'_>) -> Result<SnapshotRow, rusqlite::Error> {

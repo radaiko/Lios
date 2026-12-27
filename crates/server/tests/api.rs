@@ -1384,6 +1384,138 @@ async fn health_upload_validates_kind_payload_and_limits() {
         .as_str()
         .unwrap()
         .contains("too many measurements"));
+
+    let mut bad_delete = valid.clone();
+    bad_delete["deleted_ids"] = json!(["  "]);
+    let (status, _) = send_json(
+        &app,
+        "POST",
+        "/v1/uploads/health",
+        Some(TOKEN),
+        Some(bad_delete),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let many_deleted: Vec<String> = (0..5001).map(|i| format!("deleted-{i}")).collect();
+    let (status, error) = send_json(
+        &app,
+        "POST",
+        "/v1/uploads/health",
+        Some(TOKEN),
+        Some(json!({ "measurements": [], "deleted_ids": many_deleted })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(error["error"]
+        .as_str()
+        .unwrap()
+        .contains("too many deleted ids"));
+}
+
+#[tokio::test]
+async fn health_upload_removes_deleted_samples_idempotently() {
+    let store = Arc::new(Store::open_in_memory().unwrap());
+    let app = router(state(store.clone()));
+    let payload = json!({
+        "measurements": [
+            {
+                "id": "kept-sample",
+                "metric": "weight",
+                "value": 70.0,
+                "unit": "kg",
+                "measured_at": "2026-12-26T08:00:00Z"
+            },
+            {
+                "id": "removed-sample",
+                "metric": "weight",
+                "value": 71.0,
+                "unit": "kg",
+                "measured_at": "2026-12-27T08:00:00Z"
+            }
+        ]
+    });
+    let (status, _) = send_json(
+        &app,
+        "POST",
+        "/v1/uploads/health",
+        Some(TOKEN),
+        Some(payload),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let first_upload = store
+        .last_upload(health::HEALTH_KIND)
+        .unwrap()
+        .expect("upload recorded");
+    let delete_only = json!({
+        "measurements": [],
+        "deleted_ids": ["removed-sample"]
+    });
+    let (status, body) = send_json(
+        &app,
+        "POST",
+        "/v1/uploads/health",
+        Some(TOKEN),
+        Some(delete_only.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["accepted"], 0);
+    assert_eq!(body["deleted"], 1);
+    assert!(store.last_upload(health::HEALTH_KIND).unwrap().unwrap() >= first_upload);
+
+    let remaining = store
+        .health_measurements(health::HEALTH_KIND, health::WEIGHT_METRIC)
+        .unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].client_id, "kept-sample");
+
+    // Re-sending the deletion is a no-op.
+    let (status, body) = send_json(
+        &app,
+        "POST",
+        "/v1/uploads/health",
+        Some(TOKEN),
+        Some(delete_only),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["deleted"], 0);
+    assert_eq!(
+        store
+            .health_measurements(health::HEALTH_KIND, health::WEIGHT_METRIC)
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // Mixed batch: archive one sample and remove the other in one accepted request.
+    let mixed = json!({
+        "measurements": [{
+            "id": "kept-sample",
+            "metric": "weight",
+            "value": 69.5,
+            "unit": "kg",
+            "measured_at": "2026-12-26T08:00:00Z"
+        }],
+        "deleted_ids": ["kept-sample"]
+    });
+    let (status, body) =
+        send_json(&app, "POST", "/v1/uploads/health", Some(TOKEN), Some(mixed)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["accepted"], 1);
+    assert_eq!(body["deleted"], 1);
+    assert!(store
+        .health_measurements(health::HEALTH_KIND, health::WEIGHT_METRIC)
+        .unwrap()
+        .is_empty());
+
+    let (status, body) = send_json(&app, "GET", "/v1/health/latest", Some(TOKEN), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["status"], "pending");
+    assert!(body["latest"].is_null());
 }
 
 #[test]

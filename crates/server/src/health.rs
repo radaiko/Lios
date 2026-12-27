@@ -15,7 +15,16 @@ pub const MAX_BATCH: usize = 5000;
 
 #[derive(Debug, Deserialize)]
 struct HealthUploadRequest {
+    #[serde(default)]
     measurements: Vec<HealthUploadItem>,
+    #[serde(default)]
+    deleted_ids: Vec<String>,
+}
+
+/// Validated body of `POST /v1/uploads/health`.
+pub struct ValidatedHealthUpload {
+    pub measurements: Vec<NewHealthMeasurement>,
+    pub deleted_ids: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -28,7 +37,7 @@ struct HealthUploadItem {
 }
 
 /// Parse and validate an upload payload for `kind`.
-pub fn validate_upload(kind: &str, body: &Value) -> Result<Vec<NewHealthMeasurement>, String> {
+pub fn validate_upload(kind: &str, body: &Value) -> Result<ValidatedHealthUpload, String> {
     if kind != HEALTH_KIND {
         return Err(format!("unknown upload kind: {kind}"));
     }
@@ -37,6 +46,11 @@ pub fn validate_upload(kind: &str, body: &Value) -> Result<Vec<NewHealthMeasurem
     if request.measurements.len() > MAX_BATCH {
         return Err(format!(
             "too many measurements in one batch (max {MAX_BATCH})"
+        ));
+    }
+    if request.deleted_ids.len() > MAX_BATCH {
+        return Err(format!(
+            "too many deleted ids in one batch (max {MAX_BATCH})"
         ));
     }
     let mut out = Vec::with_capacity(request.measurements.len());
@@ -65,7 +79,20 @@ pub fn validate_upload(kind: &str, body: &Value) -> Result<Vec<NewHealthMeasurem
             measured_at: item.measured_at,
         });
     }
-    Ok(out)
+    let mut deleted_ids = Vec::with_capacity(request.deleted_ids.len());
+    for id in request.deleted_ids {
+        let id = id.trim();
+        if id.is_empty() || id.len() > 200 {
+            return Err("deleted id must be 1..=200 characters".to_string());
+        }
+        if !deleted_ids.iter().any(|existing| existing == id) {
+            deleted_ids.push(id.to_string());
+        }
+    }
+    Ok(ValidatedHealthUpload {
+        measurements: out,
+        deleted_ids,
+    })
 }
 
 fn round2(value: f64) -> f64 {

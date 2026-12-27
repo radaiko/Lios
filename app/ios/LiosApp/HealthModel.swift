@@ -13,6 +13,7 @@ enum HealthAccessState: Equatable {
 enum HealthSyncError: LocalizedError {
     case unavailable
     case denied
+    case anchorStorageFailed
 
     var errorDescription: String? {
         switch self {
@@ -20,6 +21,8 @@ enum HealthSyncError: LocalizedError {
             return "Apple Health is not available on this device."
         case .denied:
             return "Apple Health access was not allowed."
+        case .anchorStorageFailed:
+            return "The Apple Health sync anchor could not be saved."
         }
     }
 }
@@ -38,15 +41,22 @@ final class HealthModel: ObservableObject {
 
     private let client = ApiClient()
     private let store = HKHealthStore()
-    private let markKey = "lios.health.lastUploadedAt"
+    private let anchorKey = "lios.health.anchor"
+    private let anchorServerKey = "lios.health.anchorServerUrl"
     // Matches the server's MAX_BATCH for POST /v1/uploads/health.
     private let batchSize = 5000
+
+    private struct AnchorQueryResult {
+        let samples: [HKQuantitySample]
+        let deletedIds: [String]
+        let anchor: HKQueryAnchor?
+    }
 
     private var weightType: HKQuantityType? {
         HKObjectType.quantityType(forIdentifier: .bodyMass)
     }
 
-    /// Upload new Apple Health weight samples, then load the server's Health payload.
+    /// Upload new Apple Health weight samples and deletions, then load the server payload.
     func syncAndLoad() async {
         await syncHealth()
         await loadLatest()
@@ -76,8 +86,12 @@ final class HealthModel: ObservableObject {
         return response.status
     }
 
+    private func normalizedServerUrl() -> String {
+        LiosConfig.serverUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     private func serverConfigured() -> Bool {
-        !LiosConfig.serverUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        !normalizedServerUrl().isEmpty
             && !LiosConfig.token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
@@ -98,33 +112,33 @@ final class HealthModel: ObservableObject {
 
         do {
             try await ensureAuthorization(type)
-            if let mark = loadMark() {
-                let newSamples = try await querySamples(after: mark)
-                if newSamples.isEmpty {
-                    // No new samples: re-upload the latest one (idempotent) so the server
-                    // knows the app checked in and does not mark the data stale.
-                    guard let latest = try await queryLatestSample() else {
-                        access = .noData
-                        lastSyncAt = Date()
-                        return
-                    }
-                    access = .available
-                    _ = try await client.uploadHealth([makeItem(latest)])
-                    lastSyncAt = Date()
-                    return
-                }
-                access = .available
-                try await uploadInBatches(newSamples.map(makeItem))
-            } else {
-                // First sync: backfill the whole Health history in batches.
-                let allSamples = try await querySamples(after: nil)
-                guard !allSamples.isEmpty else {
+            let serverUrl = normalizedServerUrl()
+            let anchor = loadAnchor(for: serverUrl)
+            let result = try await anchoredQuery(type: type, anchor: anchor)
+            let items = result.samples.map(makeItem)
+            let deletedIds = result.deletedIds
+
+            if items.isEmpty && deletedIds.isEmpty {
+                // No changes since the anchor: re-upload the latest sample (idempotent) so
+                // the server knows the app checked in and the data does not turn stale.
+                guard let latest = try await queryLatestSample() else {
                     access = .noData
                     lastSyncAt = Date()
                     return
                 }
                 access = .available
-                try await uploadInBatches(allSamples.map(makeItem))
+                _ = try await client.uploadHealth([makeItem(latest)], deletedIds: [])
+                lastSyncAt = Date()
+                return
+            }
+
+            access = .available
+            try await uploadInBatches(items: items, deletedIds: deletedIds)
+            // Persist the anchor only once every batch of this query was accepted by
+            // the server. A failed upload re-queries from the old anchor and re-sends
+            // batches idempotently.
+            if let newAnchor = result.anchor {
+                try saveAnchor(newAnchor, serverUrl: serverUrl)
             }
             lastSyncAt = Date()
         } catch let error as HealthSyncError {
@@ -161,26 +175,29 @@ final class HealthModel: ObservableObject {
         }
     }
 
-    private func querySamples(after: Date?) async throws -> [HKQuantitySample] {
-        guard let type = weightType else { return [] }
-        let predicate = after.map {
-            HKQuery.predicateForSamples(withStart: $0, end: nil, options: [])
-        }
-        return try await withCheckedThrowingContinuation {
-            (continuation: CheckedContinuation<[HKQuantitySample], Error>) in
-            let query = HKSampleQuery(
-                sampleType: type,
-                predicate: predicate,
-                limit: HKObjectQueryNoLimit,
-                sortDescriptors: [
-                    NSSortDescriptor(key: HKSampleSortIdentifierStartDate, ascending: true)
-                ]
-            ) { _, samples, error in
+    private func anchoredQuery(
+        type: HKQuantityType,
+        anchor: HKQueryAnchor?
+    ) async throws -> AnchorQueryResult {
+        try await withCheckedThrowingContinuation {
+            (continuation: CheckedContinuation<AnchorQueryResult, Error>) in
+            let query = HKAnchoredObjectQuery(
+                type: type,
+                predicate: nil,
+                anchor: anchor,
+                limit: HKObjectQueryNoLimit
+            ) { _, samples, deletedObjects, newAnchor, error in
                 if let error {
                     continuation.resume(throwing: error)
-                } else {
-                    continuation.resume(returning: (samples as? [HKQuantitySample]) ?? [])
+                    return
                 }
+                let quantitySamples = (samples as? [HKQuantitySample]) ?? []
+                let deletedIds = (deletedObjects ?? []).map { $0.uuid.uuidString }
+                continuation.resume(returning: AnchorQueryResult(
+                    samples: quantitySamples,
+                    deletedIds: deletedIds,
+                    anchor: newAnchor
+                ))
             }
             store.execute(query)
         }
@@ -219,34 +236,60 @@ final class HealthModel: ObservableObject {
         )
     }
 
-    private func uploadInBatches(_ items: [HealthUploadItem]) async throws {
-        var start = 0
-        while start < items.count {
-            let end = min(start + batchSize, items.count)
-            let batch = Array(items[start..<end])
-            _ = try await client.uploadHealth(batch)
-            // Advance the high-water mark only after the batch was accepted, so a
-            // failed upload resumes from the last accepted sample (re-uploads are
-            // idempotent on the server).
-            if let last = batch.map(\.measuredAt).max() {
-                if let existing = loadMark(), existing >= last {
-                    // keep the existing mark
-                } else {
-                    saveMark(last)
-                }
-            }
-            start = end
+    private func uploadInBatches(
+        items: [HealthUploadItem],
+        deletedIds: [String]
+    ) async throws {
+        var sampleStart = 0
+        var deleteStart = 0
+        while sampleStart < items.count || deleteStart < deletedIds.count {
+            let sampleEnd = min(sampleStart + batchSize, items.count)
+            let deleteEnd = min(deleteStart + batchSize, deletedIds.count)
+            let sampleBatch = sampleStart < sampleEnd
+                ? Array(items[sampleStart..<sampleEnd]) : []
+            let deleteBatch = deleteStart < deleteEnd
+                ? Array(deletedIds[deleteStart..<deleteEnd]) : []
+            _ = try await client.uploadHealth(sampleBatch, deletedIds: deleteBatch)
+            sampleStart = sampleEnd
+            deleteStart = deleteEnd
         }
     }
 
-    private func loadMark() -> Date? {
-        guard let seconds = UserDefaults.standard.object(forKey: markKey) as? Double else {
+    private func loadAnchor(for serverUrl: String) -> HKQueryAnchor? {
+        let defaults = UserDefaults.standard
+        guard defaults.string(forKey: anchorServerKey) == serverUrl,
+              let data = defaults.data(forKey: anchorKey) else {
+            clearAnchor()
             return nil
         }
-        return Date(timeIntervalSince1970: seconds)
+        do {
+            return try NSKeyedUnarchiver.unarchivedObject(
+                ofClass: HKQueryAnchor.self,
+                from: data
+            )
+        } catch {
+            clearAnchor()
+            return nil
+        }
     }
 
-    private func saveMark(_ date: Date) {
-        UserDefaults.standard.set(date.timeIntervalSince1970, forKey: markKey)
+    private func saveAnchor(_ anchor: HKQueryAnchor, serverUrl: String) throws {
+        do {
+            let data = try NSKeyedArchiver.archivedData(
+                withRootObject: anchor,
+                requiringSecureCoding: true
+            )
+            let defaults = UserDefaults.standard
+            defaults.set(data, forKey: anchorKey)
+            defaults.set(serverUrl, forKey: anchorServerKey)
+        } catch {
+            throw HealthSyncError.anchorStorageFailed
+        }
+    }
+
+    private func clearAnchor() {
+        let defaults = UserDefaults.standard
+        defaults.removeObject(forKey: anchorKey)
+        defaults.removeObject(forKey: anchorServerKey)
     }
 }

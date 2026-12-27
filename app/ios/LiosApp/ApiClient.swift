@@ -84,11 +84,14 @@ struct ApiClient {
         return try LiosJSON.decoder().decode(HealthResponse.self, from: data)
     }
 
-    func uploadHealth(_ measurements: [HealthUploadItem]) async throws -> HealthUploadResponse {
+    func uploadHealth(
+        _ measurements: [HealthUploadItem],
+        deletedIds: [String]
+    ) async throws -> HealthUploadResponse {
         var request = try request(path: "/v1/uploads/health", method: "POST")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try LiosJSON.encoder().encode(
-            HealthUploadRequest(measurements: measurements)
+            HealthUploadRequest(measurements: measurements, deletedIds: deletedIds)
         )
         let data = try await data(for: request)
         return try LiosJSON.decoder().decode(HealthUploadResponse.self, from: data)

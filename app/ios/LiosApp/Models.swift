@@ -278,14 +278,22 @@ struct HealthUploadItem: Encodable {
 
 struct HealthUploadRequest: Encodable {
     let measurements: [HealthUploadItem]
+    let deletedIds: [String]
+
+    enum CodingKeys: String, CodingKey {
+        case measurements
+        case deletedIds = "deleted_ids"
+    }
 }
 
 struct HealthUploadResponse: Decodable {
     let accepted: Int
+    let deleted: Int
     let lastUploadedAt: Date
 
     enum CodingKeys: String, CodingKey {
         case accepted
+        case deleted
         case lastUploadedAt = "last_uploaded_at"
     }
 }

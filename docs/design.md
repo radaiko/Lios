@@ -254,10 +254,15 @@ Apple Health and weight exist only on the phone, so the app uploads them:
 
 - `POST /v1/uploads/{kind}` with a bearer token and a batch of measurements keyed by
   a stable client id (e.g. HealthKit sample UUID), so re-uploads are idempotent
-  (upsert keyed by `(kind, client_id)`) and duplicates are ignored. Currently `kind`
-  is `health`, metric `weight` in `kg`, at most 5000 items per request.
-- The app keeps a local high-water mark of what it has uploaded and catches up after
-  being offline or off the VPN. Opening the app always triggers a catch-up.
+  (upsert keyed by `(kind, client_id)`) and duplicates are ignored. Health uploads also
+  carry `deleted_ids`, removing samples deleted in Apple Health; measurements, deletions
+  and the upload timestamp are applied in one transaction. Currently `kind` is `health`,
+  metric `weight` in `kg`, at most 5000 measurements and 5000 deleted ids per request.
+- The app uses `HKAnchoredObjectQuery` and persists its HealthKit anchor locally, so
+  newly added, back-dated and deleted samples are all picked up. The anchor is saved
+  only after the server accepted every batch of the query (an upload failure re-queries
+  from the old anchor and re-sends idempotently) and is reset when the server URL
+  changes, which triggers a full backfill. Opening the app always triggers a catch-up.
 - A one-time backfill of past history uses the same endpoint.
 - Uploads cannot be relied on to run in the background; the server therefore treats
   health data as fresh when the app recently uploaded and stale otherwise.

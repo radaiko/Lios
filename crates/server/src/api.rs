@@ -168,29 +168,29 @@ async fn upload(
         )
             .into_response();
     }
-    let items = match crate::health::validate_upload(&kind, &body) {
+    let upload = match crate::health::validate_upload(&kind, &body) {
         Ok(items) => items,
         Err(message) => {
             return (StatusCode::BAD_REQUEST, Json(json!({ "error": message }))).into_response()
         }
     };
     let now = Utc::now();
-    if let Err(e) = state
+    match state
         .store
-        .upsert_health_measurements(&kind, &items)
-        .and_then(|_| state.store.touch_upload(&kind, now))
+        .apply_health_upload(&kind, &upload.measurements, &upload.deleted_ids, now)
     {
-        return (
+        Ok(deleted) => Json(json!({
+            "accepted": upload.measurements.len(),
+            "deleted": deleted,
+            "last_uploaded_at": now.to_rfc3339(),
+        }))
+        .into_response(),
+        Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": format!("store error: {e}") })),
         )
-            .into_response();
+            .into_response(),
     }
-    Json(json!({
-        "accepted": items.len(),
-        "last_uploaded_at": now.to_rfc3339(),
-    }))
-    .into_response()
 }
 
 async fn health_latest(State(state): State<AppState>, headers: HeaderMap) -> Response {

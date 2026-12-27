@@ -58,11 +58,14 @@ Endpoints (all except `/healthz` require `Authorization: Bearer <LIOS_...>`):
 - `GET /v1/codex/connect/{flow_id}` — poll the login: `pending`, `connected`,
   `expired`, or `failed` (the app shows the verification URL and user code and polls
   until the browser approval completes)
-- `POST /v1/uploads/health` — upload weight measurements from the phone
-  (`measurements: [{id, metric, value, unit, measured_at}]`, max 5000 per request;
-  metric `weight`, unit `kg`, value `0 < value < 1000`). Rows are upserted by
-  `(kind, client_id)`, so re-sending the same HealthKit sample UUIDs is idempotent.
-  The response carries `accepted` and `last_uploaded_at`.
+- `POST /v1/uploads/health` — upload weight measurements and sample deletions from the
+  phone (`measurements: [{id, metric, value, unit, measured_at}]` and optional
+  `deleted_ids: [id]`, max 5000 of each per request; metric `weight`, unit `kg`,
+  value `0 < value < 1000`). Measurements are upserted by `(kind, client_id)`, so
+  re-sending the same HealthKit sample UUIDs is idempotent; ids in `deleted_ids` are
+  removed for that kind, and re-sending a deletion is a no-op. Measurements, deletions
+  and the upload timestamp are committed together. The response carries `accepted`,
+  `deleted` and `last_uploaded_at`.
 - `GET /v1/health/latest` — latest weight with its measurement time, changes for
   `today` / `7_days` / `30_days` / `longer` (each `delta`, `from`, `to` or `null` when
   there is no baseline), the latest weight per day for the last 30 days (`trend`), and a
