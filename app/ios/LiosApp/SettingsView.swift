@@ -60,7 +60,6 @@ struct SettingsView: View {
                     }
                 }
             }
-            .navigationTitle("Settings")
         }
     }
 }
@@ -96,6 +95,7 @@ struct ConnectorsView: View {
             }
         }
         .navigationTitle("Connectors")
+        .navigationBarTitleDisplayMode(.inline)
         // Runs again when returning from a connector.
         .task {
             await model.load()
@@ -212,6 +212,7 @@ struct ConnectorDetailView: View {
             }
         }
         .navigationTitle(connector.name)
+        .navigationBarTitleDisplayMode(.inline)
         .confirmationDialog(
             "Disconnect \(connector.name)? The server removes its login.",
             isPresented: $confirmDisconnect,

@@ -31,7 +31,6 @@ struct HealthView: View {
                 if model.response?.status != "disabled" {
                     accessSection
 
-                    uploadSection
                 }
 
                 if let response = model.response {
@@ -57,8 +56,12 @@ struct HealthView: View {
                             .foregroundStyle(.secondary)
                     }
                 }
+
+                if model.response != nil && model.response?.status != "disabled" {
+                    uploadSection
+                }
             }
-            .navigationTitle("Health")
+            .toolbar(.hidden, for: .navigationBar)
             .refreshable {
                 await model.syncAndLoad()
             }
@@ -139,61 +142,39 @@ struct HealthView: View {
                 Label("Weight upload failed: \(uploadErrorText)", systemImage: "arrow.up.circle.badge.exclamationmark")
                     .foregroundStyle(.orange)
             }
-        } else if let syncedAt = model.lastSyncAt, model.access == .available {
-            Section {
-                HStack {
-                    Text("Apple Health checked")
-                    Spacer()
-                    Text(syncedAt.formatted(date: .abbreviated, time: .shortened))
-                        .foregroundStyle(.secondary)
-                }
-            }
         }
     }
 
     @ViewBuilder
     private func serverSections(_ response: HealthResponse) -> some View {
         let status = model.effectiveStatus(response, at: clock)
-        Section {
-            HStack {
-                Text("Status")
-                Spacer()
-                StatusBadge(status: status)
-            }
-            if let uploaded = response.lastUploadedAt {
-                HStack {
-                    Text(status == "stale" ? "Last upload" : "Uploaded")
-                    Spacer()
-                    Text(uploaded.formatted(date: .abbreviated, time: .shortened))
-                        .foregroundStyle(.secondary)
-                }
-            }
-        } footer: {
-            if status == "stale" {
-                Text("The last upload from the phone is older than the stale limit. Open Lios or pull down to upload weight again.")
-            } else {
-                Text("Stale after \(staleLimitText(response.staleAfterSeconds)). Weight is uploaded when the app opens and on pull to refresh.")
-            }
-        }
-
         if response.latest == nil {
             Section {
+                HStack {
+                    Text("Status")
+                    Spacer()
+                    StatusBadge(status: status)
+                }
                 Text("Pending: no weight measurement has been uploaded yet. Keep Lios open with the server reachable so it can upload weight from Apple Health.")
+                    .font(.footnote)
                     .foregroundStyle(.secondary)
             }
         } else if let latest = response.latest {
             Section {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("Latest weight")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Text("\(healthFormatWeight(latest.value)) \(latest.unit)")
-                        .font(.system(size: 40, weight: .bold, design: .rounded))
-                        .monospacedDigit()
-                    Text("Measured \(latest.measuredAt.formatted(date: .abbreviated, time: .shortened))")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
+                HStack(alignment: .firstTextBaseline) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("\(healthFormatWeight(latest.value)) \(latest.unit)")
+                            .font(.system(size: 34, weight: .bold, design: .rounded))
+                            .monospacedDigit()
+                        Text("\(latest.measuredAt.formatted(date: .abbreviated, time: .shortened))\(checkedText())")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    StatusBadge(status: status)
                 }
+            } footer: {
+                statusFooter(response, status: status)
             }
 
             if let changes = response.changes {
@@ -225,27 +206,32 @@ struct HealthView: View {
         }
     }
 
+    /// Short note next to the latest measurement: when the phone last checked Apple Health.
+    private func checkedText() -> String {
+        guard let syncedAt = model.lastSyncAt, model.access == .available else { return "" }
+        return " · checked \(syncedAt.formatted(date: .omitted, time: .shortened))"
+    }
+
+    @ViewBuilder
+    private func statusFooter(_ response: HealthResponse, status: String) -> some View {
+        if status == "stale" {
+            Text("The last upload from the phone is older than the stale limit. Open Lios or pull down to upload weight again.")
+        } else if let uploaded = response.lastUploadedAt {
+            Text("Uploaded \(uploaded.formatted(date: .abbreviated, time: .shortened)). Stale after \(staleLimitText(response.staleAfterSeconds)). Weight is uploaded when the app opens and on pull to refresh.")
+        } else {
+            Text("Stale after \(staleLimitText(response.staleAfterSeconds)). Weight is uploaded when the app opens and on pull to refresh.")
+        }
+    }
+
     private func changeRow(_ label: String, _ change: HealthChange?) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            HStack {
-                Text(label)
-                Spacer()
-                if let change = change {
-                    Text(signedWeight(change.delta, unit: change.to.unit))
-                        .monospacedDigit()
-                        .foregroundStyle(.primary)
-                } else {
-                    Text("—")
-                        .foregroundStyle(.secondary)
-                }
-            }
+        HStack {
+            Text(label)
+            Spacer()
             if let change = change {
-                Text("from \(healthFormatWeight(change.from.value)) \(change.from.unit) on \(change.from.measuredAt.formatted(date: .abbreviated, time: .omitted))")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                Text(signedWeight(change.delta, unit: change.to.unit))
+                    .monospacedDigit()
             } else {
                 Text("No earlier measurement")
-                    .font(.caption)
                     .foregroundStyle(.secondary)
             }
         }
