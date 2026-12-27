@@ -175,8 +175,6 @@ struct MailView: View {
                 Text("No account has been fetched yet, so there is nothing to count.")
             } else if !response.complete {
                 Text("Not every account is up to date; the counts may be missing mail.")
-            } else {
-                Text("New since you last opened Mail.")
             }
         }
 
@@ -245,12 +243,14 @@ struct MailView: View {
     }
 
     private func countRow(_ response: MailResponse) -> some View {
-        let unclassified = response.counts?[MailBucket.unclassified.rawValue] ?? 0
+        // Counts the list below. The server's counts are of new mail only.
+        let listed = Dictionary(grouping: response.items, by: \.bucket).mapValues(\.count)
+        let unclassified = listed[MailBucket.unclassified.rawValue] ?? 0
         let buckets = MailBucket.choices + (unclassified > 0 ? [.unclassified] : [])
         return HStack(alignment: .top) {
             ForEach(buckets) { bucket in
                 VStack(spacing: 2) {
-                    Text(response.counts.map { "\($0[bucket.rawValue] ?? 0)" } ?? "—")
+                    Text(response.counts == nil ? "—" : "\(listed[bucket.rawValue] ?? 0)")
                         .font(.title2.bold())
                         .monospacedDigit()
                     Text(bucket.title)
