@@ -313,10 +313,13 @@ async fn upload(
         }
     };
     let now = Utc::now();
-    match state
-        .store
-        .apply_health_upload(&kind, &upload.measurements, &upload.deleted_ids, now)
-    {
+    match state.store.apply_health_upload(
+        &kind,
+        &upload.measurements,
+        &upload.deleted_ids,
+        upload.replace.as_ref(),
+        now,
+    ) {
         Ok(deleted) => Json(json!({
             "accepted": upload.measurements.len(),
             "deleted": deleted,
@@ -331,11 +334,22 @@ async fn upload(
     }
 }
 
-async fn health_latest(State(state): State<AppState>, headers: HeaderMap) -> Response {
+#[derive(Deserialize)]
+struct HealthQuery {
+    /// The phone's timezone: days, nights and hours are the person's, not the server's.
+    tz: Option<String>,
+}
+
+async fn health_latest(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HealthQuery>,
+) -> Response {
     if let Err(resp) = authorize(&state, &headers) {
         return resp;
     }
-    match crate::health::build_latest(&state.store, Utc::now(), state.stale_after, state.tz) {
+    let tz = query.tz.and_then(|t| t.parse().ok()).unwrap_or(state.tz);
+    match crate::health::build_latest(&state.store, Utc::now(), state.stale_after, tz) {
         Ok(mut body) => {
             if !state.is_enabled(APPLE_HEALTH) {
                 // The stored measurements stay; they are just not shown.
@@ -343,6 +357,9 @@ async fn health_latest(State(state): State<AppState>, headers: HeaderMap) -> Res
                 body["latest"] = Value::Null;
                 body["changes"] = Value::Null;
                 body["trend"] = json!([]);
+                for key in ["weight_trend", "sleep", "steps", "headline"] {
+                    body[key] = Value::Null;
+                }
             }
             Json(body).into_response()
         }

@@ -1339,7 +1339,7 @@ async fn health_upload_validates_kind_payload_and_limits() {
     assert!(error["error"].as_str().unwrap().contains("expected kg"));
 
     let mut bad = valid.clone();
-    bad["measurements"][0]["metric"] = json!("steps");
+    bad["measurements"][0]["metric"] = json!("heart_rate");
     let (status, error) =
         send_json(&app, "POST", "/v1/uploads/health", Some(TOKEN), Some(bad)).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
@@ -1733,4 +1733,66 @@ async fn latest_compares_claude_and_codex() {
     let providers = body["overview"]["providers"].as_array().unwrap();
     assert_eq!(providers.len(), 1);
     assert_eq!(body["overview"]["recommendation"]["advice"], "running_out");
+}
+
+#[tokio::test]
+async fn health_takes_steps_and_sleep_and_replaces_a_window() {
+    let store = Arc::new(Store::open_in_memory().unwrap());
+    let app = router(state(store.clone()));
+    let start = Utc::now() - chrono::Duration::hours(10);
+    let item = |id: &str, metric: &str, value: f64, unit: &str| {
+        json!({ "id": id, "metric": metric, "value": value, "unit": unit,
+                "measured_at": start.to_rfc3339() })
+    };
+    let upload = |body: Value| {
+        let app = app.clone();
+        async move { send_json(&app, "POST", "/v1/uploads/health", Some(TOKEN), Some(body)).await }
+    };
+    let (status, _) = upload(json!({ "measurements": [
+        item("a", "steps", 500.0, "count"),
+        item("b", "sleep_deep", 60.0, "min"),
+        item("w", "weight", 80.0, "kg"),
+    ]}))
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Apple Health rewrote the sleep sample: the old one must go, weight must stay.
+    let from = (start - chrono::Duration::days(1)).to_rfc3339();
+    let (status, _) = upload(json!({
+        "measurements": [item("c", "sleep_rem", 30.0, "min")],
+        "replace": { "metrics": ["sleep_deep", "sleep_rem"], "from": from },
+    }))
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let count = |metric| {
+        store
+            .health_measurements(health::HEALTH_KIND, metric)
+            .unwrap()
+            .len()
+    };
+    assert_eq!(
+        (
+            count("sleep_deep"),
+            count("sleep_rem"),
+            count("steps"),
+            count("weight")
+        ),
+        (0, 1, 1, 1)
+    );
+
+    let (status, _) = upload(json!({ "replace": { "metrics": ["weight"], "from": from } })).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = upload(json!({ "measurements": [item("d", "steps", 5.0, "kg")] })).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let (_, body) = send_json(
+        &app,
+        "GET",
+        "/v1/health/latest?tz=Europe/Vienna",
+        Some(TOKEN),
+        None,
+    )
+    .await;
+    assert!(body["steps"].is_object());
+    assert!(body["headline"].is_string());
 }

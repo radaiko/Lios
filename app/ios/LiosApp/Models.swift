@@ -287,9 +287,80 @@ struct HealthChanges: Decodable {
     }
 }
 
+struct SleepNight: Decodable, Identifiable {
+    /// The date of waking up.
+    let date: String
+    /// Minutes after noon of the day before.
+    let bedOffset: Int
+    let wakeOffset: Int
+    let asleepMinutes: Int
+    let deepMinutes: Int?
+    let remMinutes: Int?
+
+    var id: String { date }
+
+    enum CodingKeys: String, CodingKey {
+        case date
+        case bedOffset = "bed_offset"
+        case wakeOffset = "wake_offset"
+        case asleepMinutes = "asleep_minutes"
+        case deepMinutes = "deep_minutes"
+        case remMinutes = "rem_minutes"
+    }
+}
+
+struct UsualNight: Decodable {
+    let bedOffset: Int
+    let wakeOffset: Int
+    let asleepMinutes: Int
+
+    enum CodingKeys: String, CodingKey {
+        case bedOffset = "bed_offset"
+        case wakeOffset = "wake_offset"
+        case asleepMinutes = "asleep_minutes"
+    }
+}
+
+struct SleepSummary: Decodable {
+    let nights: [SleepNight]
+    let lastNight: SleepNight?
+    let usual: UsualNight?
+
+    enum CodingKeys: String, CodingKey {
+        case nights
+        case lastNight = "last_night"
+        case usual
+    }
+}
+
+struct StepsSummary: Decodable {
+    let today: Int?
+    let asOf: Date?
+    let usualByNow: Int?
+    let usualTotal: Int?
+    /// [hour of the day, steps so far]
+    let todayCurve: [[Double]]
+    let usualCurve: [[Double]]
+
+    enum CodingKeys: String, CodingKey {
+        case today
+        case asOf = "as_of"
+        case usualByNow = "usual_by_now"
+        case usualTotal = "usual_total"
+        case todayCurve = "today_curve"
+        case usualCurve = "usual_curve"
+    }
+}
+
+struct WeightTrend: Decodable {
+    let delta: Double
+    let days: Int
+}
+
 struct HealthTrendPoint: Decodable, Identifiable {
     let date: String
     let value: Double
+    let smoothed: Double?
     let measuredAt: Date
 
     var id: String { date }
@@ -297,6 +368,7 @@ struct HealthTrendPoint: Decodable, Identifiable {
     enum CodingKeys: String, CodingKey {
         case date
         case value
+        case smoothed
         case measuredAt = "measured_at"
     }
 }
@@ -311,6 +383,13 @@ struct HealthResponse: Decodable {
     let latest: HealthMeasurement?
     let changes: HealthChanges?
     let trend: [HealthTrendPoint]
+    // Missing from a server that predates steps and sleep.
+    let weightTrend: WeightTrend?
+    let sleep: SleepSummary?
+    let steps: StepsSummary?
+    /// "short_night", "quiet_day", "weight_down", "weight_up", "active_day",
+    /// "long_night", "normal" or "learning".
+    let headline: String?
 
     enum CodingKeys: String, CodingKey {
         case generatedAt = "generated_at"
@@ -322,6 +401,10 @@ struct HealthResponse: Decodable {
         case latest
         case changes
         case trend
+        case weightTrend = "weight_trend"
+        case sleep
+        case steps
+        case headline
     }
 }
 
@@ -341,13 +424,21 @@ struct HealthUploadItem: Encodable {
     }
 }
 
+/// Stored samples of these metrics from `from` on are replaced by the upload.
+struct HealthReplace: Encodable {
+    let metrics: [String]
+    let from: Date
+}
+
 struct HealthUploadRequest: Encodable {
     let measurements: [HealthUploadItem]
     let deletedIds: [String]
+    var replace: HealthReplace?
 
     enum CodingKeys: String, CodingKey {
         case measurements
         case deletedIds = "deleted_ids"
+        case replace
     }
 }
 
