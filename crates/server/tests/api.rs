@@ -15,8 +15,9 @@ use lios_connectors::codex::{CodexTokens, CODEX_CLIENT_ID};
 use lios_connectors::{CodexAuthStore, CodexConnector, CodexEndpoints, LiteLlmCodexConnector};
 use lios_server::api::{build_latest, router, AppState};
 use lios_server::codex_connect::CodexConnectManager;
+use lios_server::health;
 use lios_server::scheduler;
-use lios_server::store::Store;
+use lios_server::store::{NewHealthMeasurement, Store};
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
@@ -1198,4 +1199,382 @@ async fn litellm_daily_history_survives_usage_endpoint_failure() {
     assert!(daily.iter().any(|d| d["date"] == "2026-12-15"));
     assert_eq!(codex["derived"]["today"]["requests"], 3);
     let _ = std::fs::remove_dir_all(dir);
+}
+
+async fn send_json(
+    app: &Router,
+    method: &str,
+    uri: &str,
+    token: Option<&str>,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let mut builder = Request::builder().method(method).uri(uri);
+    if let Some(token) = token {
+        builder = builder.header("Authorization", format!("Bearer {token}"));
+    }
+    let body = match body {
+        Some(v) => {
+            builder = builder.header("Content-Type", "application/json");
+            Body::from(v.to_string())
+        }
+        None => Body::empty(),
+    };
+    let resp = app
+        .clone()
+        .oneshot(builder.body(body).unwrap())
+        .await
+        .unwrap();
+    let status = resp.status();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    (status, value)
+}
+
+#[tokio::test]
+async fn health_upload_requires_auth_and_is_idempotent() {
+    let store = Arc::new(Store::open_in_memory().unwrap());
+    let app = router(state(store.clone()));
+    let payload = json!({
+        "measurements": [
+            {
+                "id": "sample-1",
+                "metric": "weight",
+                "value": 70.0,
+                "unit": "kg",
+                "measured_at": "2026-12-27T08:00:00Z"
+            },
+            {
+                "id": "sample-2",
+                "metric": "weight",
+                "value": 70.5,
+                "unit": "kg",
+                "measured_at": "2026-12-26T08:00:00Z"
+            }
+        ]
+    });
+
+    let (status, _) = send_json(
+        &app,
+        "POST",
+        "/v1/uploads/health",
+        None,
+        Some(payload.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let (status, body) = send_json(
+        &app,
+        "POST",
+        "/v1/uploads/health",
+        Some(TOKEN),
+        Some(payload.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["accepted"], 2);
+    assert!(body["last_uploaded_at"].is_string());
+
+    // Re-uploading the same HealthKit sample ids does not duplicate rows.
+    let (status, body) = send_json(
+        &app,
+        "POST",
+        "/v1/uploads/health",
+        Some(TOKEN),
+        Some(payload),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["accepted"], 2);
+    assert_eq!(
+        store
+            .health_measurements(health::HEALTH_KIND, health::WEIGHT_METRIC)
+            .unwrap()
+            .len(),
+        2
+    );
+
+    let (status, body) = send_json(&app, "GET", "/v1/health/latest", Some(TOKEN), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["status"], "ok");
+    assert_eq!(body["metric"], "weight");
+    assert_eq!(body["unit"], "kg");
+    assert_eq!(body["latest"]["value"], 70.0);
+    assert_eq!(body["latest"]["measured_at"], "2026-12-27T08:00:00+00:00");
+}
+
+#[tokio::test]
+async fn health_upload_validates_kind_payload_and_limits() {
+    let store = Arc::new(Store::open_in_memory().unwrap());
+    let app = router(state(store));
+    let valid = json!({
+        "measurements": [{
+            "id": "s1",
+            "metric": "weight",
+            "value": 80.0,
+            "unit": "kg",
+            "measured_at": "2026-12-27T08:00:00Z"
+        }]
+    });
+
+    let (status, _) = send_json(
+        &app,
+        "POST",
+        "/v1/uploads/steps",
+        Some(TOKEN),
+        Some(valid.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let mut bad = valid.clone();
+    bad["measurements"][0]["unit"] = json!("lb");
+    let (status, error) =
+        send_json(&app, "POST", "/v1/uploads/health", Some(TOKEN), Some(bad)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(error["error"].as_str().unwrap().contains("expected kg"));
+
+    let mut bad = valid.clone();
+    bad["measurements"][0]["metric"] = json!("steps");
+    let (status, error) =
+        send_json(&app, "POST", "/v1/uploads/health", Some(TOKEN), Some(bad)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(error["error"]
+        .as_str()
+        .unwrap()
+        .contains("unsupported metric"));
+
+    let mut bad = valid.clone();
+    bad["measurements"][0]["value"] = json!(-5);
+    let (status, _) = send_json(&app, "POST", "/v1/uploads/health", Some(TOKEN), Some(bad)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let mut empty_id = valid.clone();
+    empty_id["measurements"][0]["id"] = json!("  ");
+    let (status, _) = send_json(
+        &app,
+        "POST",
+        "/v1/uploads/health",
+        Some(TOKEN),
+        Some(empty_id),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let mut many = Vec::with_capacity(5001);
+    for i in 0..5001 {
+        many.push(json!({
+            "id": format!("batch-{i}"),
+            "metric": "weight",
+            "value": 70.0,
+            "unit": "kg",
+            "measured_at": "2026-12-27T08:00:00Z"
+        }));
+    }
+    let (status, error) = send_json(
+        &app,
+        "POST",
+        "/v1/uploads/health",
+        Some(TOKEN),
+        Some(json!({ "measurements": many })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(error["error"]
+        .as_str()
+        .unwrap()
+        .contains("too many measurements"));
+
+    let mut bad_delete = valid.clone();
+    bad_delete["deleted_ids"] = json!(["  "]);
+    let (status, _) = send_json(
+        &app,
+        "POST",
+        "/v1/uploads/health",
+        Some(TOKEN),
+        Some(bad_delete),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let many_deleted: Vec<String> = (0..5001).map(|i| format!("deleted-{i}")).collect();
+    let (status, error) = send_json(
+        &app,
+        "POST",
+        "/v1/uploads/health",
+        Some(TOKEN),
+        Some(json!({ "measurements": [], "deleted_ids": many_deleted })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(error["error"]
+        .as_str()
+        .unwrap()
+        .contains("too many deleted ids"));
+}
+
+#[tokio::test]
+async fn health_upload_removes_deleted_samples_idempotently() {
+    let store = Arc::new(Store::open_in_memory().unwrap());
+    let app = router(state(store.clone()));
+    let payload = json!({
+        "measurements": [
+            {
+                "id": "kept-sample",
+                "metric": "weight",
+                "value": 70.0,
+                "unit": "kg",
+                "measured_at": "2026-12-26T08:00:00Z"
+            },
+            {
+                "id": "removed-sample",
+                "metric": "weight",
+                "value": 71.0,
+                "unit": "kg",
+                "measured_at": "2026-12-27T08:00:00Z"
+            }
+        ]
+    });
+    let (status, _) = send_json(
+        &app,
+        "POST",
+        "/v1/uploads/health",
+        Some(TOKEN),
+        Some(payload),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let first_upload = store
+        .last_upload(health::HEALTH_KIND)
+        .unwrap()
+        .expect("upload recorded");
+    let delete_only = json!({
+        "measurements": [],
+        "deleted_ids": ["removed-sample"]
+    });
+    let (status, body) = send_json(
+        &app,
+        "POST",
+        "/v1/uploads/health",
+        Some(TOKEN),
+        Some(delete_only.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["accepted"], 0);
+    assert_eq!(body["deleted"], 1);
+    assert!(store.last_upload(health::HEALTH_KIND).unwrap().unwrap() >= first_upload);
+
+    let remaining = store
+        .health_measurements(health::HEALTH_KIND, health::WEIGHT_METRIC)
+        .unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].client_id, "kept-sample");
+
+    // Re-sending the deletion is a no-op.
+    let (status, body) = send_json(
+        &app,
+        "POST",
+        "/v1/uploads/health",
+        Some(TOKEN),
+        Some(delete_only),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["deleted"], 0);
+    assert_eq!(
+        store
+            .health_measurements(health::HEALTH_KIND, health::WEIGHT_METRIC)
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // Mixed batch: archive one sample and remove the other in one accepted request.
+    let mixed = json!({
+        "measurements": [{
+            "id": "kept-sample",
+            "metric": "weight",
+            "value": 69.5,
+            "unit": "kg",
+            "measured_at": "2026-12-26T08:00:00Z"
+        }],
+        "deleted_ids": ["kept-sample"]
+    });
+    let (status, body) =
+        send_json(&app, "POST", "/v1/uploads/health", Some(TOKEN), Some(mixed)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["accepted"], 1);
+    assert_eq!(body["deleted"], 1);
+    assert!(store
+        .health_measurements(health::HEALTH_KIND, health::WEIGHT_METRIC)
+        .unwrap()
+        .is_empty());
+
+    let (status, body) = send_json(&app, "GET", "/v1/health/latest", Some(TOKEN), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["status"], "pending");
+    assert!(body["latest"].is_null());
+}
+
+#[test]
+fn health_latest_computes_changes_trend_and_staleness() {
+    let store = Store::open_in_memory().unwrap();
+    let now = ts("2026-12-27T12:00:00Z");
+    let values = [
+        ("a", "2026-10-01T08:00:00Z", 76.0),
+        ("b", "2026-11-20T08:00:00Z", 74.0),
+        ("c", "2026-12-18T08:00:00Z", 73.0),
+        ("d", "2026-12-26T08:00:00Z", 72.5),
+        ("e", "2026-12-27T08:00:00Z", 72.0),
+    ];
+    let items: Vec<NewHealthMeasurement> = values
+        .iter()
+        .map(|(id, at, value)| NewHealthMeasurement {
+            client_id: id.to_string(),
+            metric: "weight".to_string(),
+            value: *value,
+            unit: "kg".to_string(),
+            measured_at: ts(at),
+        })
+        .collect();
+    store
+        .upsert_health_measurements(health::HEALTH_KIND, &items)
+        .unwrap();
+    store.touch_upload(health::HEALTH_KIND, now).unwrap();
+
+    let body = health::build_latest(&store, now, Duration::from_secs(1800), Tz::UTC).unwrap();
+    assert_eq!(body["status"], "ok");
+    assert_eq!(body["latest"]["value"], 72.0);
+    assert_eq!(body["changes"]["today"]["delta"], -0.5);
+    assert_eq!(body["changes"]["today"]["from"]["value"], 72.5);
+    assert_eq!(body["changes"]["7_days"]["delta"], -1.0);
+    assert_eq!(body["changes"]["7_days"]["from"]["value"], 73.0);
+    assert_eq!(body["changes"]["30_days"]["delta"], -2.0);
+    assert_eq!(body["changes"]["30_days"]["from"]["value"], 74.0);
+    assert_eq!(body["changes"]["longer"]["delta"], -4.0);
+    assert_eq!(body["changes"]["longer"]["from"]["value"], 76.0);
+    let trend = body["trend"].as_array().unwrap();
+    assert_eq!(trend.len(), 3);
+    assert_eq!(trend[0]["date"], "2026-12-18");
+    assert_eq!(trend[2]["date"], "2026-12-27");
+    assert_eq!(trend[2]["value"], 72.0);
+
+    let stale = health::build_latest(
+        &store,
+        now + chrono::Duration::seconds(1801),
+        Duration::from_secs(1800),
+        Tz::UTC,
+    )
+    .unwrap();
+    assert_eq!(stale["status"], "stale");
+    assert_eq!(stale["latest"]["value"], 72.0);
+
+    let empty = Store::open_in_memory().unwrap();
+    let pending = health::build_latest(&empty, now, Duration::from_secs(1800), Tz::UTC).unwrap();
+    assert_eq!(pending["status"], "pending");
+    assert!(pending["latest"].is_null());
+    assert!(pending["changes"].is_null());
+    assert_eq!(pending["trend"].as_array().unwrap().len(), 0);
 }

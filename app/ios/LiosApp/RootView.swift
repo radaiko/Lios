@@ -9,6 +9,7 @@ enum AppTab: Hashable {
 
 struct RootTabView: View {
     @State private var selectedTab: AppTab = .aiUsage
+    @StateObject private var healthModel = HealthModel()
 
     var body: some View {
         TabView(selection: $selectedTab) {
@@ -18,7 +19,7 @@ struct RootTabView: View {
                 }
                 .tag(AppTab.daily)
 
-            HealthView()
+            HealthView(model: healthModel)
                 .tabItem {
                     Label("Health", systemImage: "heart")
                 }
@@ -36,6 +37,10 @@ struct RootTabView: View {
                 }
                 .tag(AppTab.settings)
         }
+        .task {
+            // Opening the app catches up Apple Health uploads even when another tab is selected.
+            await healthModel.syncAndLoad()
+        }
     }
 }
 
@@ -52,19 +57,6 @@ struct DailyView: View {
                     .foregroundStyle(.secondary)
             }
             .navigationTitle("Daily")
-        }
-    }
-}
-
-struct HealthView: View {
-    var body: some View {
-        NavigationStack {
-            ContentUnavailableView {
-                Label("Health", systemImage: "heart.text.square")
-            } description: {
-                Text("Your weight trend from Apple Health will appear here once the Health section is added.")
-            }
-            .navigationTitle("Health")
         }
     }
 }
