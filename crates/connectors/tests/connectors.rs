@@ -1017,3 +1017,23 @@ async fn codex_device_flow_helpers_poll_then_exchange() {
     );
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn claude_usage_reads_reset_times_in_the_local_zone() {
+    let now = "2026-12-27T18:00:00Z".parse().unwrap();
+    let values = lios_connectors::claude::parse_claude_usage(
+        "Current session: 28% used \u{b7} 1h 58m of 5h \u{b7} resets Dec 27, 9:20pm (Europe/Vienna)\n\
+         Current week (all models): 6% used \u{b7} day 1 of 7 \u{b7} resets Jan 2, 2027, 11pm (Europe/Vienna)",
+        now,
+    )
+    .unwrap();
+    let resets: Vec<String> = values
+        .windows
+        .iter()
+        .map(|w| w.resets_at.expect("reset time").to_rfc3339())
+        .collect();
+    assert_eq!(
+        resets,
+        ["2026-12-27T20:20:00+00:00", "2027-01-02T22:00:00+00:00"]
+    );
+}
