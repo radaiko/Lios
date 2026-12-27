@@ -10,8 +10,10 @@ use chrono::{DateTime, Utc};
 use lios_connector_sdk::{ConnectorError, ErrorKind};
 use lios_connectors::mail::{MailAccount, MARK_BATCH, PAGE_SIZE};
 use lios_connectors::{MailEndpoint, MailHeader, MailSession, MarkResult};
+use tokio::sync::oneshot;
 use tracing::{info, warn};
 
+use crate::connectors::Registry;
 use crate::mail_classify::{Classifier, MailText};
 use crate::mail_store::{MailItem, NewMail};
 use crate::store::Store;
@@ -32,6 +34,8 @@ const CLASSIFY_BUDGET: Duration = Duration::from_secs(600);
 /// Stop asking a model that keeps failing until the next sync.
 const MAX_MODEL_FAILURES: u32 = 3;
 const MAX_FIELD_CHARS: usize = 500;
+/// How long a settings change waits for the connection check before answering.
+const RECHECK_WAIT: Duration = Duration::from_secs(20);
 
 pub fn provider(account: &str) -> String {
     format!("mail:{account}")
@@ -39,35 +43,46 @@ pub fn provider(account: &str) -> String {
 
 #[derive(Clone)]
 pub struct MailSettings {
-    /// `LIOS_MAIL_ACCOUNTS`, in order.
+    /// The accounts that are switched on, in order.
     pub accounts: Vec<String>,
     pub endpoint: Option<MailEndpoint>,
     pub classifier: Option<Classifier>,
 }
 
 pub struct MailService {
-    pub settings: MailSettings,
+    registry: Arc<Registry>,
     store: Arc<Store>,
     http: reqwest::Client,
     classifier_error: Mutex<Option<String>>,
+    /// Fetching and classifying are locked apart, so a connection check after a
+    /// settings change does not wait for the model.
+    syncing: tokio::sync::Mutex<()>,
+    classifying: tokio::sync::Mutex<()>,
 }
 
 impl MailService {
-    pub fn new(settings: MailSettings, store: Arc<Store>, http: reqwest::Client) -> Self {
+    pub fn new(registry: Arc<Registry>, store: Arc<Store>, http: reqwest::Client) -> Self {
         Self {
-            settings,
+            registry,
             store,
             http,
             classifier_error: Mutex::new(None),
+            syncing: Default::default(),
+            classifying: Default::default(),
         }
+    }
+
+    /// Read on every use, so changes made in the app apply without a restart.
+    pub fn settings(&self) -> MailSettings {
+        self.registry.mail()
     }
 
     /// `(status, reason)` of the classifier.
     pub fn classifier_status(&self) -> (&'static str, Option<String>) {
-        if self.settings.classifier.is_none() {
+        if self.settings().classifier.is_none() {
             return (
                 "not_configured",
-                Some("LITELLM_BASE_URL / LIOS_AI_KEY is not set".to_string()),
+                Some("LITELLM_BASE_URL or the model key is not set".to_string()),
             );
         }
         match self
@@ -82,9 +97,6 @@ impl MailService {
     }
 
     pub async fn run_loop(self: Arc<Self>, interval: Duration) {
-        if self.settings.accounts.is_empty() {
-            return;
-        }
         let mut ticker = tokio::time::interval(interval);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
@@ -93,34 +105,61 @@ impl MailService {
         }
     }
 
-    /// One sync of every configured account.
+    /// One sync of every account that is switched on, then classification.
     pub async fn poll(&self) {
-        let accounts = &self.settings.accounts;
-        let Some(endpoint) = &self.settings.endpoint else {
+        let reachable = self.sync().await;
+        self.classify(&reachable).await;
+    }
+
+    /// Sync now, after a settings change. Returns once the accounts have a fresh status
+    /// (or after a while on a slow server); classification carries on in the background.
+    pub async fn recheck(self: Arc<Self>) {
+        let (synced, wait) = oneshot::channel();
+        tokio::spawn(async move {
+            let reachable = self.sync().await;
+            let _ = synced.send(());
+            self.classify(&reachable).await;
+        });
+        let _ = tokio::time::timeout(RECHECK_WAIT, wait).await;
+    }
+
+    /// Send queued marks and store new mail. Returns the accounts that could be read.
+    async fn sync(&self) -> Vec<String> {
+        let _running = self.syncing.lock().await;
+        let settings = self.settings();
+        let accounts = &settings.accounts;
+        let mut reachable = Vec::new();
+        if accounts.is_empty() {
+            return reachable;
+        }
+        let Some(endpoint) = &settings.endpoint else {
             for account in accounts {
                 self.attempt_failed(
                     account,
                     "not_connected",
-                    "MAIL_MCP_URL / MAIL_MCP_TOKEN is not set",
+                    "the mail server URL or token is not set",
                 );
             }
-            return;
+            return reachable;
         };
         // Queued mark-read requests stay queued while the server cannot be reached:
         // nothing has been sent yet.
         let mut session = match MailSession::open(&self.http, endpoint).await {
             Ok(session) => session,
-            Err(e) => return self.all_failed(&e),
+            Err(e) => {
+                self.all_failed(accounts, &e);
+                return reachable;
+            }
         };
         let offered = match session.accounts().await {
             Ok(offered) => offered,
             Err(e) => {
-                self.all_failed(&e);
-                return session.close().await;
+                self.all_failed(accounts, &e);
+                session.close().await;
+                return reachable;
             }
         };
 
-        let mut reachable = Vec::new();
         for account in accounts {
             if let Some(reason) = unavailable_reason(account, &offered) {
                 self.attempt_failed(account, "not_connected", reason);
@@ -131,14 +170,13 @@ impl MailService {
                 Ok(new) => {
                     self.record(account, None);
                     info!(provider = provider(account), new, "mail synced");
-                    reachable.push(account);
+                    reachable.push(account.clone());
                 }
                 Err(e) => self.attempt_failed(account, error_kind(&e), &e.to_string()),
             }
         }
-
-        self.classify(&mut session, &reachable).await;
         session.close().await;
+        reachable
     }
 
     fn record(&self, account: &str, error: Option<(&str, &str)>) {
@@ -155,8 +193,8 @@ impl MailService {
         self.record(account, Some((kind, reason)));
     }
 
-    fn all_failed(&self, error: &ConnectorError) {
-        for account in &self.settings.accounts {
+    fn all_failed(&self, accounts: &[String], error: &ConnectorError) {
+        for account in accounts {
             self.attempt_failed(account, error_kind(error), &error.to_string());
         }
     }
@@ -250,8 +288,25 @@ impl MailService {
 
     /// Fetch text for mails lacking a snippet or category and ask the model about the
     /// latter. Failures leave the mail unclassified for the next sync.
-    async fn classify(&self, session: &mut MailSession, accounts: &[&String]) {
-        let classifier = self.settings.classifier.as_ref();
+    async fn classify(&self, accounts: &[String]) {
+        let _running = self.classifying.lock().await;
+        let Some(endpoint) = self.settings().endpoint else {
+            return;
+        };
+        // No session when there is nothing to fetch.
+        let need_bucket = self.settings().classifier.is_some();
+        let waiting = accounts.iter().any(|account| {
+            self.store
+                .mails_to_classify(account, need_bucket, 1)
+                .is_ok_and(|items| !items.is_empty())
+        });
+        if !waiting {
+            return;
+        }
+        let mut session = match MailSession::open(&self.http, &endpoint).await {
+            Ok(session) => session,
+            Err(e) => return warn!("mail content unavailable: {e}"),
+        };
         let started = Instant::now();
         let mut model_failures = 0;
         let mut model_error = None;
@@ -259,7 +314,7 @@ impl MailService {
         for account in accounts {
             let items = match self.store.mails_to_classify(
                 account,
-                classifier.is_some(),
+                self.settings().classifier.is_some(),
                 CLASSIFY_PER_ACCOUNT,
             ) {
                 Ok(items) => items,
@@ -269,9 +324,12 @@ impl MailService {
                 }
             };
             for batch in items.chunks(BODY_BATCH) {
-                if started.elapsed() > CLASSIFY_BUDGET {
+                // An account or key removed meanwhile is no longer used.
+                let settings = self.settings();
+                if started.elapsed() > CLASSIFY_BUDGET || !settings.accounts.contains(account) {
                     break;
                 }
+                let classifier = settings.classifier.as_ref();
                 let ids: Vec<String> = batch.iter().map(|m| m.email_id.clone()).collect();
                 let bodies = match session.bodies(account, &ids, BODY_CHARS).await {
                     Ok(bodies) => bodies,
@@ -337,6 +395,7 @@ impl MailService {
         if asked {
             *self.classifier_error.lock().expect("mutex poisoned") = model_error;
         }
+        session.close().await;
     }
 
     fn count_attempt(&self, item: &MailItem) {

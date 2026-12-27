@@ -50,10 +50,10 @@ Environment variables:
 | `LIOS_CODEX_USAGE_URL` | no | `https://chatgpt.com/backend-api/wham/usage` | Codex usage endpoint override (fixture/E2E runs) |
 | `LITELLM_BASE_URL` | no | — | LiteLLM proxy base URL; with `LITELLM_API_KEY`, per-day request/token counts are kept in history only (not shown in the Codex UI) |
 | `LITELLM_API_KEY` | no | — | dedicated key allowed to read `GET /user/daily/activity` |
-| `LIOS_MAIL_ACCOUNTS` | for Mail | — | comma list of account names on the mail MCP server; one activation (`mail:<account>`) each |
-| `MAIL_MCP_URL` | for Mail | — | mail MCP server (Streamable HTTP); `/mcp` is added to a URL without a path |
-| `MAIL_MCP_TOKEN` | for Mail | — | bearer token for it |
-| `LIOS_AI_KEY` | for Mail categories | — | LiteLLM key for mail classification (uses `LITELLM_BASE_URL`); limit it to the local model |
+| `LIOS_MAIL_ACCOUNTS` | no | — | comma list of account names on the mail MCP server; one activation (`mail:<account>`) each. Accounts can be added, switched off and removed in the app |
+| `MAIL_MCP_URL` | no | — | mail MCP server (Streamable HTTP); `/mcp` is added to a URL without a path |
+| `MAIL_MCP_TOKEN` | no | — | bearer token for it |
+| `LIOS_AI_KEY` | no | — | LiteLLM key for mail classification (uses the server's `LITELLM_BASE_URL`); limit it to the local model |
 | `LIOS_AI_MODEL` | no | `jarvis` | local model that classifies mail |
 
 Endpoints (all except `/healthz` require `Authorization: Bearer <LIOS_...>`):
@@ -102,6 +102,12 @@ Endpoints (all except `/healthz` require `Authorization: Bearer <LIOS_...>`):
   remembers it for the sender
 
 ### Mail
+
+Set up in the app under Settings → Connectors → Mail: server URL and token, local model and
+its key, and the accounts. The variables above are the defaults; a value from the app wins,
+secrets are never returned, and changes apply at once. A URL entered in the app needs a token
+entered in the app. The LiteLLM address is `LITELLM_BASE_URL` from the server only, not the
+one entered for Codex traffic.
 
 Every snapshot interval the server reads new INBOX mail of each configured account from an
 [mcp-email-server](https://pypi.org/project/mcp-email-server/) endpoint (tested with 1.17.0),

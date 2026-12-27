@@ -114,6 +114,7 @@ struct ConnectorDetailView: View {
     @State private var errorText: String?
     @State private var showConnect = false
     @State private var confirmDisconnect = false
+    @State private var newAccount = ""
 
     private let client = ApiClient()
 
@@ -128,7 +129,7 @@ struct ConnectorDetailView: View {
                 if draft != field.value {
                     changes[field.key] = draft
                 }
-            } else if field.kind == "url" && field.source == "app" {
+            } else if field.kind != "secret" && field.source == "app" {
                 changes.updateValue(nil, forKey: field.key)
             }
         }
@@ -176,7 +177,9 @@ struct ConnectorDetailView: View {
                 } header: {
                     Text(field.label)
                 } footer: {
-                    Text(sourceText(field.source))
+                    Text(field.key == "ai_model"
+                        ? "\(sourceText(field.source)) Use a local model only; without a value it is jarvis."
+                        : sourceText(field.source))
                 }
             }
 
@@ -187,6 +190,10 @@ struct ConnectorDetailView: View {
                     }
                     .disabled(changedValues.isEmpty)
                 }
+            }
+
+            if let accounts = connector.accounts {
+                accountSections(accounts)
             }
 
             if connector.login {
@@ -242,10 +249,63 @@ struct ConnectorDetailView: View {
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
         } else {
-            TextField("http://…", text: text)
+            TextField(field.kind == "url" ? "http://…" : "Enter value", text: text)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
-                .keyboardType(.URL)
+                .keyboardType(field.kind == "url" ? .URL : .default)
+        }
+    }
+
+    @ViewBuilder
+    private func accountSections(_ accounts: [ConnectorAccount]) -> some View {
+        Section {
+            ForEach(accounts) { account in
+                VStack(alignment: .leading, spacing: 4) {
+                    Toggle(account.name, isOn: Binding(
+                        get: { account.enabled },
+                        set: { enabled in
+                            Task { await apply(ConnectorChange(accounts: [account.name: enabled])) }
+                        }
+                    ))
+                    if account.enabled {
+                        StatusBadge(status: account.status)
+                    }
+                    if let error = account.error {
+                        Text(error)
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .swipeActions {
+                    Button("Remove", role: .destructive) {
+                        Task { await apply(ConnectorChange(accounts: [account.name: nil])) }
+                    }
+                }
+            }
+            TextField("Account name on the mail server", text: $newAccount)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .submitLabel(.done)
+                .onSubmit { addAccount() }
+            Button("Add account") {
+                addAccount()
+            }
+            .disabled(newAccount.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        } header: {
+            Text("Accounts")
+        } footer: {
+            Text("Swipe to remove an account. Mail already fetched is kept.")
+        }
+    }
+
+    private func addAccount() {
+        let name = newAccount.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else { return }
+        Task {
+            await apply(ConnectorChange(accounts: [name: true]))
+            if errorText == nil {
+                newAccount = ""
+            }
         }
     }
 

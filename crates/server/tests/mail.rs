@@ -13,10 +13,10 @@ use axum::{Json, Router};
 use chrono::{DateTime, Utc};
 use chrono_tz::Tz;
 use http_body_util::BodyExt;
-use lios_connectors::MailEndpoint;
+use lios_connectors::{ClaudeCli, ClaudeConnector, CodexAuthStore, CodexEndpoints};
 use lios_server::api::{router, AppState};
-use lios_server::mail::{MailService, MailSettings};
-use lios_server::mail_classify::Classifier;
+use lios_server::connectors::{ConnectorDefaults, Registry};
+use lios_server::mail::MailService;
 use lios_server::store::Store;
 use serde_json::{json, Value};
 use tower::ServiceExt;
@@ -43,6 +43,7 @@ struct Mock {
     mark_answer: Option<String>,
     model_down: bool,
     model_requests: Vec<Value>,
+    model_keys: Vec<String>,
 }
 
 type Shared = Arc<Mutex<Mock>>;
@@ -174,8 +175,14 @@ async fn end_session(State(mock): State<Shared>) -> StatusCode {
     StatusCode::OK
 }
 
-async fn model(State(mock): State<Shared>, Json(body): Json<Value>) -> Response {
+async fn model(
+    State(mock): State<Shared>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
     let mut mock = mock.lock().unwrap();
+    let key = headers["authorization"].to_str().unwrap().to_string();
+    mock.model_keys.push(key);
     mock.model_requests.push(body.clone());
     if mock.model_down {
         return StatusCode::BAD_GATEWAY.into_response();
@@ -209,14 +216,41 @@ struct Setup {
     mock: Shared,
 }
 
-fn setup_at(url: &str, mock: Shared, accounts: &[&str]) -> Setup {
+/// What the server environment would hold.
+fn environment(url: &str, accounts: &[&str]) -> ConnectorDefaults {
+    let value = |v: &str| (!url.is_empty()).then(|| v.to_string());
+    ConnectorDefaults {
+        openrouter_api_key: None,
+        openrouter_management_key: None,
+        openrouter_base_url: None,
+        litellm_base_url: None,
+        litellm_api_key: None,
+        claude: ClaudeConnector::new(ClaudeCli::new("/nonexistent", "/nonexistent")),
+        codex_store: CodexAuthStore::new("/nonexistent/codex.json"),
+        codex_endpoints: CodexEndpoints::default(),
+        mail_url: value(url),
+        mail_token: value(MCP_TOKEN),
+        mail_accounts: accounts.iter().map(|a| a.to_string()).collect(),
+        mail_ai_base_url: value(url),
+        mail_ai_key: value("ai-key"),
+        mail_ai_model: None,
+    }
+}
+
+fn settings_file() -> std::path::PathBuf {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let name = format!("lios-mail-{}-{n}.json", std::process::id());
+    let path = std::env::temp_dir().join(name);
+    let _ = std::fs::remove_file(&path);
+    path
+}
+
+fn setup_with(environment: ConnectorDefaults, mock: Shared) -> Setup {
     let store = Arc::new(Store::open_in_memory().unwrap());
+    let registry = Arc::new(Registry::load(settings_file(), environment).unwrap());
     let mail = Arc::new(MailService::new(
-        MailSettings {
-            accounts: accounts.iter().map(|a| a.to_string()).collect(),
-            endpoint: MailEndpoint::new(Some(url.to_string()), Some(MCP_TOKEN.to_string())),
-            classifier: Classifier::new(Some(url.to_string()), Some("ai-key".into()), None),
-        },
+        registry.clone(),
         store.clone(),
         reqwest::Client::new(),
     ));
@@ -226,6 +260,7 @@ fn setup_at(url: &str, mock: Shared, accounts: &[&str]) -> Setup {
         Duration::from_secs(1800),
         Tz::UTC,
     )
+    .with_registry(registry)
     .with_mail(mail.clone());
     Setup {
         store,
@@ -233,6 +268,10 @@ fn setup_at(url: &str, mock: Shared, accounts: &[&str]) -> Setup {
         app: router(state),
         mock,
     }
+}
+
+fn setup_at(url: &str, mock: Shared, accounts: &[&str]) -> Setup {
+    setup_with(environment(url, accounts), mock)
 }
 
 async fn setup(mock: Mock, accounts: &[&str]) -> Setup {
@@ -313,8 +352,9 @@ async fn syncs_classifies_and_reports_each_account() {
     assert_eq!(mock.model_requests.len(), 2, "one model call per new mail");
     assert_eq!(mock.model_requests[0]["model"], "jarvis");
     assert_eq!(mock.model_requests[0]["disable_fallbacks"], true);
-    assert_eq!(mock.sessions_opened, 2);
-    assert_eq!(mock.sessions_closed, 2);
+    // Two syncs, and one session to classify what the first one found.
+    assert_eq!(mock.sessions_opened, 3);
+    assert_eq!(mock.sessions_closed, 3);
     for args in mock.calls("get_emails_content") {
         assert!(args.get("mark_as_read").is_none());
     }
@@ -520,4 +560,158 @@ async fn mail_endpoints_need_the_app_token() {
         let response = setup.app.clone().oneshot(request).await.unwrap();
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{path}");
     }
+}
+
+async fn change(setup: &Setup, body: Value) -> (StatusCode, Value) {
+    call(&setup.app, "PUT", "/v1/connectors/mail", Some(body)).await
+}
+
+fn entry<'a>(list: &'a Value, key: &str, name: &str) -> &'a Value {
+    list.as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e[key] == name)
+        .unwrap()
+}
+
+#[tokio::test]
+async fn environment_is_the_default_and_secrets_stay_on_the_server() {
+    let setup = setup(Mock::with_fixture_inbox(), &["alpha"]).await;
+    let (status, list) = call(&setup.app, "GET", "/v1/connectors", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let connector = entry(&list["connectors"], "id", "mail");
+    assert_eq!(connector["group"], "Mail");
+    assert_eq!(
+        entry(&connector["fields"], "key", "url")["source"],
+        "server"
+    );
+    assert_eq!(
+        entry(&connector["fields"], "key", "token")["source"],
+        "server"
+    );
+    assert_eq!(
+        entry(&connector["fields"], "key", "ai_model")["source"],
+        "unset"
+    );
+    assert_eq!(connector["accounts"][0]["name"], "alpha");
+    assert_eq!(connector["accounts"][0]["source"], "server");
+    for secret in [MCP_TOKEN, "ai-key"] {
+        assert!(!list.to_string().contains(secret));
+    }
+    // The server's token must not follow a URL entered in the app.
+    let (status, _) = change(&setup, json!({ "values": { "url": "http://elsewhere" } })).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn values_from_the_app_win_and_are_checked_at_once() {
+    let mock = Arc::new(Mutex::new(Mock::with_fixture_inbox()));
+    let url = serve(mock.clone()).await;
+    let mut environment = environment(&url, &["alpha"]);
+    environment.mail_token = Some("outdated-token".into());
+    environment.mail_url = None;
+    let setup = setup_with(environment, mock);
+    setup.mail.poll().await;
+    assert_eq!(
+        mail_view(&setup).await["accounts"][0]["status"],
+        "not_connected"
+    );
+
+    let values = json!({ "values": {
+        "url": url, "token": MCP_TOKEN, "ai_model": "other-local", "ai_key": "app-key",
+    }});
+    let (status, connector) = change(&setup, values).await;
+    assert_eq!(status, StatusCode::OK);
+    // No poll in between: the change itself checked the connection.
+    assert_eq!(connector["status"], "ok", "{connector}");
+    assert_eq!(connector["accounts"][0]["status"], "ok");
+    assert_eq!(entry(&connector["fields"], "key", "token")["source"], "app");
+    assert_eq!(
+        entry(&connector["fields"], "key", "ai_model")["value"],
+        "other-local"
+    );
+    for secret in [MCP_TOKEN, "app-key"] {
+        assert!(!connector.to_string().contains(secret));
+    }
+
+    setup.mail.poll().await;
+    let mock = setup.mock.lock().unwrap();
+    assert_eq!(mock.model_keys[0], "Bearer app-key");
+    assert_eq!(mock.model_requests[0]["model"], "other-local");
+    assert_eq!(mock.model_requests[0]["disable_fallbacks"], true);
+}
+
+#[tokio::test]
+async fn accounts_are_added_switched_off_and_removed_at_runtime() {
+    let setup = setup(Mock::with_fixture_inbox(), &["alpha"]).await;
+    setup.mail.poll().await;
+
+    let (_, connector) = change(
+        &setup,
+        json!({ "accounts": { "beta": true, "nobody": true } }),
+    )
+    .await;
+    let accounts = &connector["accounts"];
+    assert_eq!(entry(accounts, "name", "beta")["status"], "ok");
+    assert_eq!(entry(accounts, "name", "beta")["source"], "app");
+    let nobody = entry(accounts, "name", "nobody");
+    assert_eq!(nobody["status"], "not_connected");
+    assert!(nobody["error"].as_str().unwrap().contains("does not offer"));
+    assert_eq!(connector["status"], "not_connected");
+
+    let listed = setup
+        .mock
+        .lock()
+        .unwrap()
+        .calls("list_emails_metadata")
+        .len();
+    let (_, connector) = change(
+        &setup,
+        json!({ "accounts": { "alpha": false, "nobody": null } }),
+    )
+    .await;
+    assert_eq!(
+        entry(&connector["accounts"], "name", "alpha")["status"],
+        "disabled"
+    );
+    assert_eq!(connector["accounts"].as_array().unwrap().len(), 2);
+    let view = mail_view(&setup).await;
+    assert_eq!(view["accounts"].as_array().unwrap().len(), 1);
+    assert!(view["items"].as_array().unwrap().is_empty());
+    for args in &setup.mock.lock().unwrap().calls("list_emails_metadata")[listed..] {
+        assert_eq!(args["account_name"], "beta");
+    }
+    let read = json!({ "items": [{ "account": "alpha", "email_id": "101" }] });
+    let (_, result) = call(&setup.app, "POST", "/v1/mail/read", Some(read)).await;
+    assert_eq!(result["items"][0]["read_state"], "not_found");
+
+    // Switching it on again brings its mail back; a server account can also be removed.
+    change(&setup, json!({ "accounts": { "alpha": true } })).await;
+    assert_eq!(
+        mail_view(&setup).await["items"].as_array().unwrap().len(),
+        2
+    );
+    let (_, connector) = change(&setup, json!({ "accounts": { "alpha": null } })).await;
+    assert_eq!(connector["accounts"].as_array().unwrap().len(), 1);
+
+    let (status, _) = change(&setup, json!({ "accounts": { "a,b": true } })).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let other = Some(json!({ "accounts": { "beta": true } }));
+    let (status, _) = call(&setup.app, "PUT", "/v1/connectors/openrouter", other).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn mail_switched_off_is_not_fetched() {
+    let setup = setup(Mock::with_fixture_inbox(), &["alpha"]).await;
+    let (_, connector) = change(&setup, json!({ "enabled": false })).await;
+    assert_eq!(connector["status"], "disabled");
+    setup.mail.poll().await;
+    let view = mail_view(&setup).await;
+    assert_eq!(view["enabled"], false);
+    assert_eq!(view["counts"], Value::Null);
+    assert_eq!(setup.mock.lock().unwrap().sessions_opened, 0);
+
+    let (_, connector) = change(&setup, json!({ "enabled": true })).await;
+    assert_eq!(connector["status"], "ok");
 }

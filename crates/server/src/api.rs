@@ -17,7 +17,7 @@ use crate::claude_connect::{ClaudeConnectManager, FLOW_TIMEOUT_SECONDS};
 use crate::codex_connect::{CodexConnectManager, ConnectStatus};
 use crate::connectors::{
     descriptor, Change, Descriptor, FieldKind, Registry, UpdateError, APPLE_HEALTH, CONNECTORS,
-    LITELLM,
+    LITELLM, MAIL,
 };
 use crate::mail::MailService;
 use crate::mail_api;
@@ -88,7 +88,7 @@ impl AppState {
         self
     }
 
-    fn is_enabled(&self, id: &str) -> bool {
+    pub(crate) fn is_enabled(&self, id: &str) -> bool {
         self.registry.as_ref().is_none_or(|r| r.is_enabled(id))
     }
 
@@ -398,6 +398,8 @@ async fn connector_json(
         (health["status"].clone(), Value::Null)
     } else if connector.id == LITELLM {
         litellm_status(state, registry)?
+    } else if connector.id == MAIL {
+        mail_status(state, registry)?
     } else {
         let source = build_source(state, connector.id, Utc::now())?;
         (source["status"].clone(), source["error"].clone())
@@ -421,7 +423,11 @@ async fn connector_json(
             })
         })
         .collect();
+    let accounts = (connector.id == MAIL)
+        .then(|| mail_accounts_json(state, registry))
+        .transpose()?;
     Ok(json!({
+        "accounts": accounts,
         "id": connector.id,
         "name": connector.name,
         "group": connector.group,
@@ -432,6 +438,63 @@ async fn connector_json(
         "logged_in": logged_in,
         "fields": fields,
     }))
+}
+
+/// Each configured mail account; `status` is what the last sync found.
+fn mail_accounts_json(
+    state: &AppState,
+    registry: &Registry,
+) -> Result<Vec<Value>, rusqlite::Error> {
+    let settings = registry.mail();
+    registry
+        .mail_accounts()
+        .into_iter()
+        .map(|account| {
+            let (status, error) = if !account.enabled {
+                ("disabled", None)
+            } else if settings.endpoint.is_none() {
+                (
+                    "not_connected",
+                    Some("the mail server URL or token is not set".to_string()),
+                )
+            } else {
+                let sync = state.store.mail_sync(&account.name)?;
+                let (status, _, reason) =
+                    mail_api::account_status(&sync, state.stale_after, Utc::now());
+                (status, reason)
+            };
+            Ok(json!({
+                "name": account.name,
+                "enabled": account.enabled,
+                "source": account.source.as_str(),
+                "status": status,
+                "error": error,
+            }))
+        })
+        .collect()
+}
+
+/// Mail is as good as its worst account that is switched on.
+fn mail_status(state: &AppState, registry: &Registry) -> Result<(Value, Value), rusqlite::Error> {
+    if registry.mail().endpoint.is_none() {
+        return Ok((json!("not_connected"), json!("URL and token are needed")));
+    }
+    let accounts = mail_accounts_json(state, registry)?;
+    let mut active = accounts.iter().filter(|a| a["enabled"] == true).peekable();
+    if active.peek().is_none() {
+        return Ok((json!("not_connected"), json!("no account is switched on")));
+    }
+    Ok(match active.find(|a| a["status"] != "ok") {
+        Some(account) => (
+            account["status"].clone(),
+            json!(format!(
+                "{}: {}",
+                account["name"].as_str().unwrap_or_default(),
+                account["error"].as_str().unwrap_or_default()
+            )),
+        ),
+        None => (json!("ok"), Value::Null),
+    })
 }
 
 /// LiteLLM has no snapshots of its own: a problem shows up in the latest Codex one.
@@ -529,7 +592,13 @@ async fn connector_update(
     } else {
         connector.id
     };
-    refresh(&state, fetched_with).await;
+    if connector.id == MAIL {
+        if let Some(mail) = &state.mail {
+            mail.clone().recheck().await;
+        }
+    } else {
+        refresh(&state, fetched_with).await;
+    }
     connector_response(&state, &registry, connector).await
 }
 

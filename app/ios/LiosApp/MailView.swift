@@ -157,12 +157,14 @@ struct MailView: View {
 
         if response.accounts.isEmpty {
             Section {
-                Text("No mail accounts are configured on the server.")
+                Text(response.enabled
+                    ? "No mail account is switched on. See Settings → Connectors → Mail."
+                    : "Mail is switched off in Settings → Connectors.")
                     .foregroundStyle(.secondary)
             }
         }
         let problems = response.accounts.filter { $0.status != "ok" }
-        if !problems.isEmpty || response.classifier.status != "ok" {
+        if !problems.isEmpty || (response.enabled && response.classifier.status != "ok") {
             Section {
                 ForEach(problems) { account in
                     VStack(alignment: .leading, spacing: 4) {
@@ -183,7 +185,7 @@ struct MailView: View {
                         }
                     }
                 }
-                if response.classifier.status != "ok" {
+                if response.enabled, response.classifier.status != "ok" {
                     warning("Sorting is not working: \(response.classifier.reason ?? response.classifier.status)")
                 }
             }

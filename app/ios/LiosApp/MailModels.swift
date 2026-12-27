@@ -78,6 +78,7 @@ struct MailItem: Decodable, Identifiable, Hashable {
 struct MailResponse: Decodable {
     /// Kept as sent, to hand back unchanged.
     let generatedAt: String
+    let enabled: Bool
     let since: String?
     let accounts: [MailAccountStatus]
     let counts: [String: Int]?
@@ -87,6 +88,7 @@ struct MailResponse: Decodable {
 
     enum CodingKeys: String, CodingKey {
         case generatedAt = "generated_at"
+        case enabled
         case since
         case accounts
         case counts

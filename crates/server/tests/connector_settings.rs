@@ -43,6 +43,12 @@ fn defaults(dir: &Path, openrouter_url: &str) -> ConnectorDefaults {
         )),
         codex_store: CodexAuthStore::new(dir.join("codex-auth.json")),
         codex_endpoints: CodexEndpoints::default(),
+        mail_url: None,
+        mail_token: None,
+        mail_accounts: Vec::new(),
+        mail_ai_base_url: None,
+        mail_ai_key: None,
+        mail_ai_model: None,
     }
 }
 

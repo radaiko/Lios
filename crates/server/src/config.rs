@@ -1,12 +1,9 @@
 use std::time::Duration;
 
 use chrono_tz::Tz;
-use lios_connectors::{ClaudeCli, ClaudeConnector, CodexAuthStore, CodexEndpoints, MailEndpoint};
+use lios_connectors::{ClaudeCli, ClaudeConnector, CodexAuthStore, CodexEndpoints};
 
 use crate::connectors::ConnectorDefaults;
-
-use crate::mail::MailSettings;
-use crate::mail_classify::Classifier;
 
 pub const DEFAULT_BIND: &str = "0.0.0.0:8080";
 pub const DEFAULT_DB_PATH: &str = "/data/lios.db";
@@ -28,7 +25,6 @@ pub struct Config {
     /// Connector settings changed in the app (env LIOS_SETTINGS_PATH).
     pub settings_path: String,
     pub connectors: ConnectorDefaults,
-    pub mail: MailSettings,
 }
 
 pub struct ParsedEnv {
@@ -115,20 +111,14 @@ impl Config {
             claude: ClaudeConnector::new(ClaudeCli::new(claude_bin, claude_config_dir)),
             codex_store: CodexAuthStore::new(codex_auth_path),
             codex_endpoints,
+            mail_url: env_nonempty("MAIL_MCP_URL"),
+            mail_token: env_nonempty("MAIL_MCP_TOKEN"),
+            mail_accounts: parse_mail_accounts(env_nonempty("LIOS_MAIL_ACCOUNTS")),
+            mail_ai_base_url: env_nonempty("LITELLM_BASE_URL"),
+            mail_ai_key: env_nonempty("LIOS_AI_KEY"),
+            mail_ai_model: env_nonempty("LIOS_AI_MODEL"),
         };
 
-        let mail = MailSettings {
-            accounts: parse_mail_accounts(env_nonempty("LIOS_MAIL_ACCOUNTS")),
-            endpoint: MailEndpoint::new(
-                env_nonempty("MAIL_MCP_URL"),
-                env_nonempty("MAIL_MCP_TOKEN"),
-            ),
-            classifier: Classifier::new(
-                env_nonempty("LITELLM_BASE_URL"),
-                env_nonempty("LIOS_AI_KEY"),
-                env_nonempty("LIOS_AI_MODEL"),
-            ),
-        };
         Ok(ParsedEnv {
             config: Config {
                 bind,
@@ -139,7 +129,6 @@ impl Config {
                 tz,
                 settings_path,
                 connectors,
-                mail,
             },
         })
     }

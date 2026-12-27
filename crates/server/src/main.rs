@@ -92,16 +92,17 @@ async fn main() {
         config.snapshot_interval,
     ));
 
-    if !config.mail.accounts.is_empty() {
-        if config.mail.endpoint.is_none() {
-            warn!("Mail not connected: MAIL_MCP_URL / MAIL_MCP_TOKEN is not set");
+    let mail_settings = registry.mail();
+    if !mail_settings.accounts.is_empty() {
+        if mail_settings.endpoint.is_none() {
+            warn!("Mail not connected: the mail server URL or token is not set");
         }
-        if config.mail.classifier.is_none() {
-            warn!("Mail stays unclassified: LITELLM_BASE_URL / LIOS_AI_KEY is not set");
+        if mail_settings.classifier.is_none() {
+            warn!("Mail stays unclassified: LITELLM_BASE_URL or the model key is not set");
         }
     }
     let mail = Arc::new(MailService::new(
-        config.mail.clone(),
+        registry.clone(),
         store.clone(),
         http.clone(),
     ));

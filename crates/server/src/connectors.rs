@@ -12,17 +12,23 @@ use std::sync::{Arc, Mutex};
 use lios_connector_sdk::Connector;
 use lios_connectors::{
     ClaudeConnector, CodexAuthStore, CodexConnector, CodexEndpoints, LiteLlmCodexConnector,
-    OpenRouterConnector,
+    MailEndpoint, OpenRouterConnector,
 };
 use serde::{Deserialize, Serialize};
 
+use crate::mail::MailSettings;
+use crate::mail_classify::{Classifier, DEFAULT_MODEL};
+
 const MAX_VALUE_LEN: usize = 4096;
+const MAX_ACCOUNT_LEN: usize = 128;
+const MAX_ACCOUNTS: usize = 50;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FieldKind {
     /// Write-only: the API reports whether it is set, never the value.
     Secret,
     Url,
+    Text,
 }
 
 impl FieldKind {
@@ -30,6 +36,7 @@ impl FieldKind {
         match self {
             FieldKind::Secret => "secret",
             FieldKind::Url => "url",
+            FieldKind::Text => "text",
         }
     }
 }
@@ -54,10 +61,12 @@ pub struct Descriptor {
 pub const APPLE_HEALTH: &str = "apple_health";
 /// LiteLLM adds traffic counts to the Codex history; it has no snapshots of its own.
 pub const LITELLM: &str = "litellm";
+/// Mail is synced per account by its own service, not as a usage source.
+pub const MAIL: &str = "mail";
 
 /// Every connector the app can configure, whatever it feeds. For the fetched ones the id
 /// is also the history provider key.
-pub const CONNECTORS: [Descriptor; 5] = [
+pub const CONNECTORS: [Descriptor; 6] = [
     Descriptor {
         id: "openrouter",
         name: "OpenRouter",
@@ -115,6 +124,34 @@ pub const CONNECTORS: [Descriptor; 5] = [
         login: false,
         fields: &[],
     },
+    Descriptor {
+        id: MAIL,
+        name: "Mail",
+        group: "Mail",
+        login: false,
+        fields: &[
+            Field {
+                key: "url",
+                label: "Mail server URL",
+                kind: FieldKind::Url,
+            },
+            Field {
+                key: "token",
+                label: "Mail server token",
+                kind: FieldKind::Secret,
+            },
+            Field {
+                key: "ai_model",
+                label: "Local classification model",
+                kind: FieldKind::Text,
+            },
+            Field {
+                key: "ai_key",
+                label: "Model key",
+                kind: FieldKind::Secret,
+            },
+        ],
+    },
 ];
 
 pub fn descriptor(id: &str) -> Option<&'static Descriptor> {
@@ -132,6 +169,15 @@ pub struct ConnectorDefaults {
     pub claude: ClaudeConnector,
     pub codex_store: CodexAuthStore,
     pub codex_endpoints: CodexEndpoints,
+    pub mail_url: Option<String>,
+    pub mail_token: Option<String>,
+    /// `LIOS_MAIL_ACCOUNTS`, in order.
+    pub mail_accounts: Vec<String>,
+    /// Where classification goes. Server environment only, on purpose: mail text and
+    /// the model key must not follow an address entered in the app.
+    pub mail_ai_base_url: Option<String>,
+    pub mail_ai_key: Option<String>,
+    pub mail_ai_model: Option<String>,
 }
 
 impl ConnectorDefaults {
@@ -141,6 +187,10 @@ impl ConnectorDefaults {
             ("openrouter", "management_key") => self.openrouter_management_key.as_deref(),
             ("litellm", "base_url") => self.litellm_base_url.as_deref(),
             ("litellm", "api_key") => self.litellm_api_key.as_deref(),
+            ("mail", "url") => self.mail_url.as_deref(),
+            ("mail", "token") => self.mail_token.as_deref(),
+            ("mail", "ai_model") => self.mail_ai_model.as_deref(),
+            ("mail", "ai_key") => self.mail_ai_key.as_deref(),
             _ => None,
         }
     }
@@ -152,6 +202,24 @@ impl ConnectorDefaults {
 struct Settings {
     enabled: bool,
     values: BTreeMap<String, String>,
+    /// Mail accounts changed in the app, on top of the server's list.
+    accounts: BTreeMap<String, AccountSetting>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum AccountSetting {
+    On,
+    Off,
+    /// Hides an account the server configuration names.
+    Removed,
+}
+
+/// One configured mail account.
+pub struct AccountEntry {
+    pub name: String,
+    pub enabled: bool,
+    pub source: Source,
 }
 
 impl Default for Settings {
@@ -159,6 +227,7 @@ impl Default for Settings {
         Self {
             enabled: true,
             values: BTreeMap::new(),
+            accounts: BTreeMap::new(),
         }
     }
 }
@@ -170,6 +239,9 @@ pub struct Change {
     pub enabled: Option<bool>,
     #[serde(default)]
     pub values: BTreeMap<String, Option<String>>,
+    /// Mail only: `true` adds or switches on, `false` switches off, `null` removes.
+    #[serde(default)]
+    pub accounts: BTreeMap<String, Option<bool>>,
 }
 
 #[derive(Debug)]
@@ -279,6 +351,53 @@ impl Registry {
         (settings.enabled && litellm.connection().is_ready()).then_some(litellm)
     }
 
+    /// The server's accounts in their order, then those added in the app.
+    pub fn mail_accounts(&self) -> Vec<AccountEntry> {
+        let changed = self.settings(MAIL).accounts;
+        let server = &self.defaults.mail_accounts;
+        let added = changed.keys().filter(|name| !server.contains(name));
+        server
+            .iter()
+            .chain(added)
+            .filter_map(|name| {
+                let setting = changed.get(name);
+                (setting != Some(&AccountSetting::Removed)).then(|| AccountEntry {
+                    name: name.clone(),
+                    enabled: setting != Some(&AccountSetting::Off),
+                    source: if server.contains(name) {
+                        Source::Server
+                    } else {
+                        Source::App
+                    },
+                })
+            })
+            .collect()
+    }
+
+    /// Mail as currently configured. No accounts when mail is switched off.
+    pub fn mail(&self) -> MailSettings {
+        let settings = self.settings(MAIL);
+        let value = |key| effective(&self.defaults, &settings, MAIL, key).0;
+        let accounts = if settings.enabled {
+            self.mail_accounts()
+                .into_iter()
+                .filter(|a| a.enabled)
+                .map(|a| a.name)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        MailSettings {
+            accounts,
+            endpoint: MailEndpoint::new(value("url"), value("token")),
+            classifier: Classifier::new(
+                self.defaults.mail_ai_base_url.clone(),
+                value("ai_key"),
+                Some(value("ai_model").unwrap_or_else(|| DEFAULT_MODEL.to_string())),
+            ),
+        }
+    }
+
     /// All enabled connectors.
     pub fn active(&self) -> Vec<Arc<dyn Connector>> {
         CONNECTORS.iter().filter_map(|c| self.build(c.id)).collect()
@@ -308,13 +427,42 @@ impl Registry {
                 }
             }
         }
-        // The server's key must not be sent to an address chosen in the app.
-        if connector.id == LITELLM {
+        if !change.accounts.is_empty() && connector.id != MAIL {
+            return Err(UpdateError::Invalid(
+                "this connector has no accounts".to_string(),
+            ));
+        }
+        for (name, enabled) in change.accounts {
+            let name = validate_account(&name).map_err(UpdateError::Invalid)?;
+            let configured = self.defaults.mail_accounts.contains(&name);
+            match enabled {
+                Some(true) => entry.accounts.insert(name, AccountSetting::On),
+                Some(false) => entry.accounts.insert(name, AccountSetting::Off),
+                None if configured => entry.accounts.insert(name, AccountSetting::Removed),
+                None => entry.accounts.remove(&name),
+            };
+        }
+        if entry.accounts.len() > MAX_ACCOUNTS {
+            return Err(UpdateError::Invalid("too many mail accounts".to_string()));
+        }
+        // A server secret must not be sent to an address chosen in the app.
+        let paired = match connector.id {
+            LITELLM => Some((
+                "base_url",
+                "api_key",
+                "enter the LiteLLM API key together with a new LiteLLM URL",
+            )),
+            MAIL => Some((
+                "url",
+                "token",
+                "enter the mail server token together with a new mail server URL",
+            )),
+            _ => None,
+        };
+        if let Some((url, secret, message)) = paired {
             let source = |key| effective(&self.defaults, entry, connector.id, key).1;
-            if source("base_url") == Source::App && source("api_key") == Source::Server {
-                return Err(UpdateError::Invalid(
-                    "enter the LiteLLM API key together with a new LiteLLM URL".to_string(),
-                ));
+            if source(url) == Source::App && source(secret) == Source::Server {
+                return Err(UpdateError::Invalid(message.to_string()));
             }
         }
         self.save(&next).map_err(UpdateError::Save)?;
@@ -357,6 +505,17 @@ fn effective(
         Some(value) => (Some(value.to_string()), Source::Server),
         None => (None, Source::Unset),
     }
+}
+
+fn validate_account(name: &str) -> Result<String, String> {
+    let name = name.trim();
+    if name.is_empty()
+        || name.len() > MAX_ACCOUNT_LEN
+        || name.chars().any(|c| c.is_control() || c == ',')
+    {
+        return Err("an account name must be a single short line without commas".to_string());
+    }
+    Ok(name.to_string())
 }
 
 /// Error messages name the field, never the value.

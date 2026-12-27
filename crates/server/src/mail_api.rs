@@ -2,6 +2,7 @@
 //! are `null` for an account that has never synced.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -12,9 +13,10 @@ use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
 use crate::api::{authorize, AppState};
+use crate::connectors::MAIL;
 use crate::mail::{provider, MailService};
 use crate::mail_classify::Bucket;
-use crate::mail_store::MailItem;
+use crate::mail_store::{MailItem, MailSync};
 
 const LIST_LIMIT: u32 = 200;
 const MAX_READ_REQUEST: usize = 500;
@@ -36,6 +38,41 @@ fn service(state: &AppState, headers: &HeaderMap) -> Result<Arc<MailService>, Re
         .mail
         .clone()
         .ok_or_else(|| error(StatusCode::SERVICE_UNAVAILABLE, "Mail is not available"))
+}
+
+/// `(status, error_kind, reason)` of an account, from its last sync.
+pub(crate) fn account_status(
+    sync: &MailSync,
+    stale_after: Duration,
+    now: DateTime<Utc>,
+) -> (&'static str, Option<String>, Option<String>) {
+    let old = |at: DateTime<Utc>| {
+        now.signed_duration_since(at)
+            .to_std()
+            .is_ok_and(|age| age > stale_after)
+    };
+    match (&sync.error_kind, sync.last_success_at) {
+        (Some(kind), _) => (
+            if kind == "not_connected" {
+                "not_connected"
+            } else {
+                "stale"
+            },
+            Some(kind.clone()),
+            sync.error.clone(),
+        ),
+        (None, None) => (
+            "stale",
+            Some("not_fetched".to_string()),
+            Some("not fetched yet".to_string()),
+        ),
+        (None, Some(at)) if old(at) => (
+            "stale",
+            Some("old".to_string()),
+            Some("the last sync is older than the stale limit".to_string()),
+        ),
+        (None, Some(_)) => ("ok", None, None),
+    }
 }
 
 #[derive(Deserialize)]
@@ -86,38 +123,12 @@ fn build(
     let mut accounts = Vec::new();
     let mut items: Vec<MailItem> = Vec::new();
     let mut total: Option<Map<String, Value>> = None;
-    let mut complete = !mail.settings.accounts.is_empty();
+    let settings = mail.settings();
+    let mut complete = !settings.accounts.is_empty();
 
-    for account in &mail.settings.accounts {
+    for account in &settings.accounts {
         let sync = state.store.mail_sync(account)?;
-        let age_limit = state.stale_after;
-        let old = |at: DateTime<Utc>| {
-            now.signed_duration_since(at)
-                .to_std()
-                .is_ok_and(|age| age > age_limit)
-        };
-        let (status, error_kind, reason) = match (&sync.error_kind, sync.last_success_at) {
-            (Some(kind), _) => (
-                if kind == "not_connected" {
-                    "not_connected"
-                } else {
-                    "stale"
-                },
-                Some(kind.clone()),
-                sync.error.clone(),
-            ),
-            (None, None) => (
-                "stale",
-                Some("not_fetched".to_string()),
-                Some("not fetched yet".to_string()),
-            ),
-            (None, Some(at)) if old(at) => (
-                "stale",
-                Some("old".to_string()),
-                Some("the last sync is older than the stale limit".to_string()),
-            ),
-            (None, Some(_)) => ("ok", None, None),
-        };
+        let (status, error_kind, reason) = account_status(&sync, state.stale_after, now);
         complete &= status == "ok";
 
         let counts = if sync.last_success_at.is_some() {
@@ -171,6 +182,7 @@ fn build(
     let (classifier, classifier_reason) = mail.classifier_status();
     Ok(json!({
         "generated_at": now.to_rfc3339(),
+        "enabled": state.is_enabled(MAIL),
         "last_opened_at": last_opened.map(|t| t.to_rfc3339()),
         "since": since.map(|t| t.to_rfc3339()),
         "accounts": accounts,
@@ -234,9 +246,10 @@ pub(crate) async fn mark_read(
     if body.items.is_empty() || body.items.len() > MAX_READ_REQUEST {
         return error(StatusCode::BAD_REQUEST, "items must hold 1 to 500 mails");
     }
+    let accounts = mail.settings().accounts;
     let mut results = Vec::new();
     for item in body.items {
-        let state_text = if mail.settings.accounts.contains(&item.account) {
+        let state_text = if accounts.contains(&item.account) {
             match state.store.request_mail_read(&item.account, &item.email_id) {
                 Ok(found) => found,
                 Err(e) => return store_error(e),
@@ -273,7 +286,7 @@ pub(crate) async fn correct_bucket(
     let Some(bucket) = Bucket::parse(&body.bucket) else {
         return error(StatusCode::BAD_REQUEST, "unknown bucket");
     };
-    if !mail.settings.accounts.contains(&body.account) {
+    if !mail.settings().accounts.contains(&body.account) {
         return error(StatusCode::NOT_FOUND, "unknown mail");
     }
     match state
