@@ -196,6 +196,10 @@ struct ConnectorDetailView: View {
                 accountSections(accounts)
             }
 
+            if let instances = connector.instances {
+                InstanceSections(connector: $connector, instances: instances)
+            }
+
             if connector.login {
                 Section {
                     if connector.loggedIn == true {

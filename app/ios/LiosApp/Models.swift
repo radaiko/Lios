@@ -525,9 +525,11 @@ struct ConnectorInfo: Decodable, Identifiable {
     let fields: [ConnectorField]
     /// Mail only.
     let accounts: [ConnectorAccount]?
+    /// Home Assistant only.
+    let instances: [ConnectorInstance]?
 
     enum CodingKeys: String, CodingKey {
-        case id, name, group, login, enabled, status, error, fields, accounts
+        case id, name, group, login, enabled, status, error, fields, accounts, instances
         case loggedIn = "logged_in"
     }
 }
@@ -543,6 +545,39 @@ struct ConnectorAccount: Decodable, Identifiable {
     var id: String { name }
 }
 
+struct ConnectorInstance: Decodable, Identifiable {
+    let name: String
+    let enabled: Bool
+    /// "server" or "app".
+    let source: String
+    let status: String
+    let error: String?
+    let fields: [ConnectorField]
+    let roles: [ConnectorRole]
+
+    var id: String { name }
+}
+
+/// What an entity can be mapped to, and what is mapped.
+struct ConnectorRole: Decodable, Identifiable {
+    let key: String
+    let label: String
+    /// "car" or "solar".
+    let section: String
+    let multiple: Bool
+    let entities: [String]
+
+    var id: String { key }
+}
+
+/// A change to one instance. A nil value removes what was entered in the app; an empty
+/// list unsets a role.
+struct InstanceChange: Encodable {
+    var enabled: Bool?
+    var values: [String: String?] = [:]
+    var roles: [String: [String]] = [:]
+}
+
 struct ConnectorList: Decodable {
     let connectors: [ConnectorInfo]
 }
@@ -553,4 +588,6 @@ struct ConnectorChange: Encodable {
     var values: [String: String?] = [:]
     /// Mail only: true adds or switches on, false switches off, nil removes.
     var accounts: [String: Bool?] = [:]
+    /// Home Assistant only: nil removes the instance.
+    var instances: [String: InstanceChange?] = [:]
 }

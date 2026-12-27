@@ -6,6 +6,8 @@ struct DailyView: View {
     @ObservedObject var health: HealthModel
     @Binding var tab: AppTab
     @StateObject private var usage = UsageModel()
+    @StateObject private var home = HomeModel()
+    @State private var section = Self.initialSection()
     // Looking here does not count as having seen the mail; only the Mail tab does.
     @StateObject private var mail = MailModel(marksOpened: false)
     @Environment(\.scenePhase) private var scenePhase
@@ -16,16 +18,23 @@ struct DailyView: View {
     var body: some View {
         NavigationStack(path: $path) {
             List {
-                let errors = [health.errorText, usage.errorText, mail.errorText].compactMap { $0 }
+                let errors = [health.errorText, usage.errorText, mail.errorText, home.errorText].compactMap { $0 }
                 if let error = errors.first {
                     Section { warning("Could not refresh: \(error)") }
                 }
                 Section {
-                    LazyVGrid(columns: [GridItem(spacing: 12), GridItem()], spacing: 12) {
-                        ForEach(tiles) { tile in
-                            Button { tab = tile.tab } label: { TileView(tile: tile) }
-                                // Each tile takes its own taps, not the whole row.
-                                .buttonStyle(.borderless)
+                    // Not lazy: a lazy grid in a list does not draw tiles that arrive on top.
+                    Grid(horizontalSpacing: 12, verticalSpacing: 12) {
+                        let all = tiles
+                        ForEach(Array(stride(from: 0, to: all.count, by: 2)), id: \.self) { start in
+                            GridRow {
+                                tileButton(all[start])
+                                if start + 1 < all.count {
+                                    tileButton(all[start + 1])
+                                } else {
+                                    Color.clear.gridCellUnsizedAxes([.horizontal, .vertical])
+                                }
+                            }
                         }
                     }
                     .listRowInsets(EdgeInsets())
@@ -37,6 +46,12 @@ struct DailyView: View {
             .refreshable {
                 await health.syncAndLoad()
                 await load()
+            }
+            .navigationDestination(item: $section) { section in
+                switch section {
+                case .car: CarView(model: home)
+                case .solar: SolarView(model: home)
+                }
             }
             .navigationDestination(for: String.self) { id in
                 MailDetailView(model: mail, id: id)
@@ -61,13 +76,113 @@ struct DailyView: View {
         async let healthLoad: Void = health.loadLatest()
         async let usageLoad: Void = usage.load()
         async let mailLoad: Void = mail.load()
-        _ = await (healthLoad, usageLoad, mailLoad)
+        async let homeLoad: Void = home.load()
+        _ = await (healthLoad, usageLoad, mailLoad, homeLoad)
+    }
+
+    private func tileButton(_ tile: Tile) -> some View {
+        Button { open(tile.target) } label: { TileView(tile: tile) }
+            // Each tile takes its own taps, not the whole row.
+            .buttonStyle(.borderless)
+    }
+
+    private func open(_ target: TileTarget) {
+        switch target {
+        case .tab(let selected): tab = selected
+        case .section(let selected): section = selected
+        }
+    }
+
+    private static func initialSection() -> HomeSection? {
+        #if DEBUG
+        // Lets simulator runs open a detail screen: -liosSection car|solar.
+        return UserDefaults.standard.string(forKey: "liosSection").flatMap(HomeSection.init)
+        #else
+        return nil
+        #endif
     }
 
     // MARK: - Tiles
 
     private var tiles: [Tile] {
-        healthTiles + usageTiles
+        carTiles + solarTiles + healthTiles + usageTiles
+    }
+
+    private var carTiles: [Tile] {
+        homeTiles(home.car, title: "Car", symbol: "car", color: .blue, section: .car) { (tile: inout Tile, car: CarValues) in
+            tile.value = car.batteryPercent.value.map { "\(homeNumber($0, digits: 0))%" }
+            var notes: [String] = []
+            if car.locks.value?.contains(where: { $0.open == true }) == true {
+                notes.append("Unlocked")
+            }
+            if car.openings.value?.contains(where: { $0.open == true }) == true {
+                notes.append("Open")
+            }
+            if car.chargingState.current?.lowercased() == "charging" {
+                notes.append("Charging")
+            }
+            if let range = car.range.text {
+                notes.append(range)
+            }
+            // "Locked" only when every lock said so.
+            if car.locks.state == "ok", car.locks.value?.allSatisfy({ $0.open == false }) == true {
+                notes.append("Locked")
+            }
+            tile.note = notes.isEmpty ? "No data" : notes.prefix(2).joined(separator: " · ")
+            if car.batteryPercent.state == "stale" {
+                tile.note = "Battery not up to date"
+                tile.dimmed = true
+            }
+        }
+    }
+
+    private var solarTiles: [Tile] {
+        homeTiles(home.solar, title: "Solar", symbol: "sun.max", color: .orange, section: .solar) { (tile: inout Tile, solar: SolarValues) in
+            tile.value = solar.power.text
+            tile.note = solar.today.current.flatMap { _ in solar.today.text.map { "\($0) today" } }
+                ?? "No value for today"
+            if solar.power.state == "stale" {
+                tile.note = "Not up to date"
+                tile.dimmed = true
+            }
+            // Without a power sensor, today's production is the headline.
+            if solar.power.state == "not_configured" {
+                tile.value = solar.today.current.flatMap { _ in solar.today.text }
+                tile.note = tile.value == nil ? "No value for today" : "Today"
+            }
+        }
+    }
+
+    /// One tile per source; none when Home Assistant is off.
+    private func homeTiles<Payload: Decodable>(
+        _ response: HomeResponse<Payload>?, title: String, symbol: String, color: Color,
+        section: HomeSection, fill: (inout Tile, Payload) -> Void
+    ) -> [Tile] {
+        guard let response, response.enabled else { return [] }
+        let empty = Tile(title: title, symbol: symbol, color: color, target: .section(section))
+        if response.sources.isEmpty {
+            var tile = empty
+            tile.note = "Not set up"
+            return [tile]
+        }
+        return response.sources.map { source in
+            var tile = empty
+            if response.sources.count > 1 {
+                tile.title += " · \(source.source)"
+            }
+            if let values = source.values {
+                fill(&tile, values)
+            }
+            let current = home.errorText == nil && source.status == "ok"
+                && source.fetchedAt.map {
+                    clock.timeIntervalSince($0) <= Double(response.staleAfterSeconds)
+                } ?? false
+            if !current {
+                tile.note = source.status == "not_connected" ? "Not connected" : "Not up to date"
+                tile.dimmed = true
+            }
+            return tile
+        }
     }
 
     private var healthTiles: [Tile] {
@@ -76,7 +191,7 @@ struct DailyView: View {
         if response?.status == "disabled" { return [] }
         let current = response.map { health.effectiveStatus($0, at: clock) == "ok" } ?? false
 
-        var weight = Tile(title: "Weight", symbol: "scalemass", color: .pink, tab: .health)
+        var weight = Tile(title: "Weight", symbol: "scalemass", color: .pink, target: .tab(.health))
         if let latest = response?.latest {
             weight.value = "\(healthFormatWeight(latest.value)) \(latest.unit)"
             var note = Calendar.current.isDateInToday(latest.measuredAt)
@@ -88,7 +203,7 @@ struct DailyView: View {
             weight.note = note
         }
 
-        var sleep = Tile(title: "Sleep", symbol: "bed.double", color: .indigo, tab: .health)
+        var sleep = Tile(title: "Sleep", symbol: "bed.double", color: .indigo, target: .tab(.health))
         if let night = response?.sleep?.lastNight {
             sleep.value = duration(night.asleepMinutes)
             if let usual = response?.sleep?.usual {
@@ -99,7 +214,7 @@ struct DailyView: View {
             }
         }
 
-        var steps = Tile(title: "Steps", symbol: "figure.walk", color: .green, tab: .health)
+        var steps = Tile(title: "Steps", symbol: "figure.walk", color: .green, target: .tab(.health))
         if let today = response?.steps?.today {
             steps.value = today.formatted()
             if let usual = response?.steps?.usualByNow {
@@ -130,7 +245,7 @@ struct DailyView: View {
             var tile = Tile(
                 title: source.displayName, symbol: "sparkles",
                 color: source.provider == "claude" ? .orange : source.provider == "codex" ? .blue : .teal,
-                tab: .aiUsage)
+                target: .tab(.aiUsage))
             if source.provider == "openrouter" {
                 if let balance = source.values?.balance {
                     tile.value = String(format: "$%.2f", balance.amount)
@@ -222,11 +337,23 @@ struct DailyView: View {
     }
 }
 
+enum HomeSection: String, Identifiable {
+    case car
+    case solar
+
+    var id: String { rawValue }
+}
+
+private enum TileTarget {
+    case tab(AppTab)
+    case section(HomeSection)
+}
+
 private struct Tile: Identifiable {
     var title: String
     let symbol: String
     let color: Color
-    let tab: AppTab
+    let target: TileTarget
     /// `nil` when there is nothing to show; never shown as zero.
     var value: String?
     var note = "No data"

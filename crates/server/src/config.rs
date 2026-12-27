@@ -3,7 +3,7 @@ use std::time::Duration;
 use chrono_tz::Tz;
 use lios_connectors::{ClaudeCli, ClaudeConnector, CodexAuthStore, CodexEndpoints};
 
-use crate::connectors::ConnectorDefaults;
+use crate::connectors::{validate_instance, ConnectorDefaults, InstanceDefault};
 
 pub const DEFAULT_BIND: &str = "0.0.0.0:8080";
 pub const DEFAULT_DB_PATH: &str = "/data/lios.db";
@@ -12,6 +12,7 @@ pub const DEFAULT_CLAUDE_CONFIG_DIR: &str = "/data/claude";
 pub const DEFAULT_INTERVAL_SECS: u64 = 900;
 pub const DEFAULT_STALE_AFTER_SECS: u64 = 1800;
 pub const DEFAULT_TZ: &str = "UTC";
+pub const DEFAULT_HA_SENSOR_STALE_SECS: u64 = 86_400;
 
 #[derive(Clone)]
 pub struct Config {
@@ -24,6 +25,8 @@ pub struct Config {
     pub tz: Tz,
     /// Connector settings changed in the app (env LIOS_SETTINGS_PATH).
     pub settings_path: String,
+    /// A Home Assistant sensor not reported for longer than this is stale.
+    pub ha_sensor_stale: Duration,
     pub connectors: ConnectorDefaults,
 }
 
@@ -57,6 +60,33 @@ fn parse_mail_accounts(raw: Option<String>) -> Vec<String> {
         }
     }
     accounts
+}
+
+/// `LIOS_HA_INSTANCES` names the instances; `LIOS_HA_<NAME>_URL` and `_TOKEN` are each
+/// one's defaults, `<NAME>` in capitals with '_' for spaces and '-'.
+fn parse_ha_instances(
+    names: Option<String>,
+    var: impl Fn(&str) -> Option<String>,
+) -> Result<Vec<InstanceDefault>, String> {
+    let mut instances: Vec<InstanceDefault> = Vec::new();
+    let mut keys: Vec<String> = Vec::new();
+    for name in names.as_deref().unwrap_or("").split(',') {
+        if name.trim().is_empty() {
+            continue;
+        }
+        let name = validate_instance(name).map_err(|e| format!("LIOS_HA_INSTANCES: {e}"))?;
+        let key = name.to_ascii_uppercase().replace([' ', '-'], "_");
+        if keys.contains(&key) {
+            return Err("LIOS_HA_INSTANCES names an instance twice".to_string());
+        }
+        instances.push(InstanceDefault {
+            url: var(&format!("LIOS_HA_{key}_URL")),
+            token: var(&format!("LIOS_HA_{key}_TOKEN")),
+            name,
+        });
+        keys.push(key);
+    }
+    Ok(instances)
 }
 
 impl Config {
@@ -117,7 +147,10 @@ impl Config {
             mail_ai_base_url: env_nonempty("LITELLM_BASE_URL"),
             mail_ai_key: env_nonempty("LIOS_AI_KEY"),
             mail_ai_model: env_nonempty("LIOS_AI_MODEL"),
+            ha_instances: parse_ha_instances(env_nonempty("LIOS_HA_INSTANCES"), env_nonempty)?,
         };
+        let ha_sensor_stale_secs =
+            env_u64("LIOS_HA_SENSOR_STALE_SECS", DEFAULT_HA_SENSOR_STALE_SECS)?;
 
         Ok(ParsedEnv {
             config: Config {
@@ -128,8 +161,30 @@ impl Config {
                 stale_after: Duration::from_secs(stale_after_secs),
                 tz,
                 settings_path,
+                ha_sensor_stale: Duration::from_secs(ha_sensor_stale_secs),
                 connectors,
             },
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ha_instances_come_from_their_own_variables() {
+        let var = |name: &str| match name {
+            "LIOS_HA_NORTH_WING_URL" => Some("http://north.invalid".to_string()),
+            "LIOS_HA_SOUTH_TOKEN" => Some("south-token".to_string()),
+            _ => None,
+        };
+        let instances = parse_ha_instances(Some("North wing, south,".to_string()), var).unwrap();
+        assert_eq!(instances.len(), 2);
+        assert_eq!(instances[0].url.as_deref(), Some("http://north.invalid"));
+        assert_eq!(instances[0].token, None);
+        assert_eq!(instances[1].token.as_deref(), Some("south-token"));
+        assert!(parse_ha_instances(Some("a-b,A_B".to_string()), var).is_err());
+        assert!(parse_ha_instances(Some("x/y".to_string()), var).is_err());
     }
 }

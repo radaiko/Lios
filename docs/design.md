@@ -106,14 +106,26 @@ If a source genuinely can only be reached by an agent routine, it becomes a vali
 ingest endpoint with an expected interval and a heartbeat so staleness is visible.
 Last resort, not the pattern.
 
-### Home Assistant connector (later slice)
+### Home Assistant connector
 
-Car and solar come from Home Assistant, read only. The connector reads entity states
-and long-term statistics over the HA HTTP API. Car data (battery/range, charging,
-unlocked/open, location) is a separate kind from the HA transport so a direct car
-connector can replace it later without touching the app or the API. If HA entities
-are unavailable (e.g. car entities stale), the source is reported as failed/stale,
-not zero.
+Car and solar come from Home Assistant, read only. Instances (name, URL, token) are
+configuration; each is its own activation with its own status. Which entity fills which role
+is mapped per instance in the app, so nothing about an installation is in the code.
+
+- Transport (`connectors/src/ha/client.rs`): `GET /api/states` every snapshot interval, and
+  the WebSocket API only for `recorder/statistics_during_period`. No services, no writes.
+- The car and solar kinds (`CarStatus`, `SolarStatus` in `connector-sdk`) are separate from
+  the transport: a direct car connector can fill `GET /v1/car` without changing the app or
+  the API.
+- Each value carries its own state: `ok`, `stale` (a sensor not reported for
+  `LIOS_HA_SENSOR_STALE_SECS`; locks, contacts, charging state and trackers are not aged,
+  they need not report while unchanged), `failed` (missing, `unavailable`, `unknown`, wrong
+  unit) or `not_configured`. Never 0 for missing.
+- Storage: `home_snapshots` is append-only, one row per instance and attempt.
+  `daily_values` holds solar kWh, charged kWh and odometer per day in `LIOS_TZ`.
+- Backfill: the statistics are asked by month for the first month with data, then read
+  hourly in 31-day pages and summed into local days. A marker per instance and metric
+  remembers the last finished day; another entity starts over.
 
 ### AI usage connectors (slice 1)
 
@@ -296,6 +308,7 @@ server's environment (`LIOS_APP_TOKEN`). Every request except `/healthz` needs
   trend, `pending`/`ok`/`stale`).
 - `GET /v1/mail`, `POST /v1/mail/opened`, `POST /v1/mail/read`, `POST /v1/mail/bucket`
   — see Mail below.
+- `GET /v1/car`, `GET /v1/solar` — see the Home Assistant connector above.
 - Later slices: `GET /v1/items?kind=…`, `POST /v1/items/{id}/read`, actions.
 
 The app shows `fetched_at` (when the values were fetched), `generated_at`, and turns a

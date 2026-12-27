@@ -285,3 +285,109 @@ pub fn parse_rfc3339(value: &serde_json::Value) -> Option<DateTime<Utc>> {
         .ok()
         .map(|d| d.with_timezone(&Utc))
 }
+
+/// How far one value of a car or solar installation can be trusted.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ReadingState {
+    Ok,
+    /// There is a value, but the source has not reported it for too long.
+    Stale,
+    /// There should be a value and there is none; `reason` says why.
+    Failed,
+    #[default]
+    NotConfigured,
+}
+
+/// One value with its own state. A missing value is `None`, never 0.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Reading<T> {
+    pub state: ReadingState,
+    pub value: Option<T>,
+    pub unit: Option<String>,
+    pub reason: Option<String>,
+    /// When the source last reported it.
+    pub updated_at: Option<DateTime<Utc>>,
+}
+
+impl<T> Default for Reading<T> {
+    fn default() -> Self {
+        Self {
+            state: ReadingState::NotConfigured,
+            value: None,
+            unit: None,
+            reason: None,
+            updated_at: None,
+        }
+    }
+}
+
+impl<T> Reading<T> {
+    pub fn ok(value: T, unit: Option<&str>, updated_at: Option<DateTime<Utc>>) -> Self {
+        Self {
+            state: ReadingState::Ok,
+            value: Some(value),
+            unit: unit.map(str::to_string),
+            reason: None,
+            updated_at,
+        }
+    }
+
+    pub fn failed(reason: impl Into<String>) -> Self {
+        Self {
+            state: ReadingState::Failed,
+            reason: Some(reason.into()),
+            ..Self::default()
+        }
+    }
+
+    /// The value, only when it is current.
+    pub fn current(&self) -> Option<&T> {
+        self.value
+            .as_ref()
+            .filter(|_| self.state == ReadingState::Ok)
+    }
+}
+
+/// One lock, window or door. `open` means unlocked for a lock; `None` is unknown.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Contact {
+    pub name: String,
+    pub open: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct Location {
+    /// The place name the source gives (e.g. a zone).
+    pub name: Option<String>,
+    pub latitude: Option<f64>,
+    pub longitude: Option<f64>,
+}
+
+/// A car, whatever it is read from.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct CarStatus {
+    pub battery_percent: Reading<f64>,
+    pub range: Reading<f64>,
+    pub charging_state: Reading<String>,
+    pub charging_power_kw: Reading<f64>,
+    pub odometer: Reading<f64>,
+    /// Energy charged since the start of the server's day.
+    pub charged_today_kwh: Reading<f64>,
+    pub locks: Reading<Vec<Contact>>,
+    /// Windows, doors, trunk.
+    pub openings: Reading<Vec<Contact>>,
+    pub location: Reading<Location>,
+}
+
+/// A solar installation, whatever it is read from.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct SolarStatus {
+    pub power_kw: Reading<f64>,
+    pub today_kwh: Reading<f64>,
+    pub grid_power_kw: Reading<f64>,
+    pub battery_percent: Reading<f64>,
+    pub battery_power_kw: Reading<f64>,
+}
