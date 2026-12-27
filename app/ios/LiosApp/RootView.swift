@@ -14,7 +14,7 @@ struct RootTabView: View {
 
     var body: some View {
         TabView(selection: $selectedTab) {
-            DailyView()
+            DailyView(health: healthModel, tab: $selectedTab)
                 .tabItem {
                     Label("Daily", systemImage: "sun.max")
                 }
@@ -58,28 +58,11 @@ struct RootTabView: View {
         case "mail": return .mail
         case "health": return .health
         case "settings": return .settings
-        default: return .aiUsage
+        case "aiUsage": return .aiUsage
+        default: return .daily
         }
         #else
-        return .aiUsage
+        return .daily
         #endif
-    }
-}
-
-struct DailyView: View {
-    var body: some View {
-        NavigationStack {
-            VStack(alignment: .leading, spacing: 10) {
-                Text("Car, solar, finance and infrastructure will appear here as those sections are added.")
-                    .foregroundStyle(.secondary)
-                Text("Mail, AI Usage and Health are ready in their tabs.")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-                Spacer()
-            }
-            .padding()
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .toolbar(.hidden, for: .navigationBar)
-        }
     }
 }

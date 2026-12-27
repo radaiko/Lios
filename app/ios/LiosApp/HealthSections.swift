@@ -1,7 +1,7 @@
 import Charts
 import SwiftUI
 
-private func duration(_ minutes: Int) -> String {
+func duration(_ minutes: Int) -> String {
     let value = abs(minutes)
     return value < 60 ? "\(value) min" : "\(value / 60) h \(String(format: "%02d", value % 60))"
 }
