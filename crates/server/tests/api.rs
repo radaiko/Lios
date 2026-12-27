@@ -12,8 +12,12 @@ use chrono_tz::Tz;
 use http_body_util::BodyExt;
 use lios_connector_sdk::{Connector, Money, ProviderValues};
 use lios_connectors::codex::{CodexTokens, CODEX_CLIENT_ID};
-use lios_connectors::{CodexAuthStore, CodexConnector, CodexEndpoints, LiteLlmCodexConnector};
+use lios_connectors::{
+    ClaudeCli, ClaudeConnector, CodexAuthStore, CodexConnector, CodexEndpoints,
+    LiteLlmCodexConnector,
+};
 use lios_server::api::{build_latest, router, AppState};
+use lios_server::claude_connect::ClaudeConnectManager;
 use lios_server::codex_connect::CodexConnectManager;
 use lios_server::health;
 use lios_server::scheduler;
@@ -1577,4 +1581,113 @@ fn health_latest_computes_changes_trend_and_staleness() {
     assert!(pending["latest"].is_null());
     assert!(pending["changes"].is_null());
     assert_eq!(pending["trend"].as_array().unwrap().len(), 0);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn claude_connect_flow_passes_the_code_to_claude_code() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = std::env::temp_dir().join(format!(
+        "lios-claude-connect-{}-{}",
+        std::process::id(),
+        Utc::now().timestamp_nanos_opt().unwrap_or(0)
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    // Stands in for Claude Code: same commands and output shape.
+    let bin = dir.join("claude");
+    std::fs::write(
+        &bin,
+        r#"#!/bin/sh
+case "$1 $2" in
+"auth login")
+  echo "If the browser didn't open, visit:"
+  echo "https://claude.ai/oauth/authorize?state=fixture"
+  printf 'Paste code here if prompted > '
+  read -r code
+  [ "$code" = "good#code" ] || exit 1
+  touch "$CLAUDE_CONFIG_DIR/logged-in" ;;
+"auth status")
+  [ -f "$CLAUDE_CONFIG_DIR/logged-in" ] && echo '{"loggedIn":true}' || echo '{"loggedIn":false}' ;;
+"-p /usage")
+  echo '{"is_error":false,"result":"Current session: 2% used · resets Dec 27 at 8:20pm (UTC)"}' ;;
+esac
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let cli = ClaudeCli::new(&bin, dir.join("config"));
+    let connector = Arc::new(ClaudeConnector::new(cli.clone()));
+    let store = Arc::new(Store::open_in_memory().unwrap());
+    scheduler::run_connector(
+        &store,
+        connector.as_ref(),
+        &reqwest::Client::new(),
+        Utc::now(),
+    )
+    .await;
+    assert_eq!(
+        store.latest_attempt("claude").unwrap().unwrap().outcome,
+        "not_connected"
+    );
+    let app = router(
+        state(store.clone()).with_claude(Arc::new(ClaudeConnectManager::new(cli)), connector),
+    );
+
+    let send = |uri: String, body: Value, token: &'static str| {
+        let app = app.clone();
+        async move {
+            let resp = app
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(uri)
+                        .header("Authorization", format!("Bearer {token}"))
+                        .header("Content-Type", "application/json")
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = resp.status();
+            let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+            let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+            (status, body)
+        }
+    };
+    let start = || send("/v1/claude/connect".into(), json!({}), TOKEN);
+    let code_uri = |flow: &Value| format!("/v1/claude/connect/{}/code", flow.as_str().unwrap());
+
+    let (status, _) = send("/v1/claude/connect".into(), json!({}), "wrong").await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let (status, body) = start().await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        body["verification_url"],
+        "https://claude.ai/oauth/authorize?state=fixture"
+    );
+    let uri = code_uri(&body["flow_id"]);
+    let (status, _) = send(uri.clone(), json!({"code": "a\nb"}), TOKEN).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (_, body) = send(uri.clone(), json!({"code": "bad"}), TOKEN).await;
+    assert_eq!(body["status"], "failed");
+    // A used flow is gone.
+    let (status, _) = send(uri, json!({"code": "good#code"}), TOKEN).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let (_, body) = start().await;
+    let (_, body) = send(
+        code_uri(&body["flow_id"]),
+        json!({"code": " good#code "}),
+        TOKEN,
+    )
+    .await;
+    assert_eq!(body["status"], "connected");
+    let attempt = store.latest_attempt("claude").unwrap().unwrap();
+    assert_eq!(attempt.outcome, "ok");
+    assert_eq!(attempt.values.unwrap().windows[0].used_percent, Some(2.0));
+
+    let _ = std::fs::remove_dir_all(dir);
 }

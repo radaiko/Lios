@@ -158,6 +158,16 @@ struct LatestResponse: Decodable {
     }
 }
 
+struct ClaudeConnectStart: Decodable {
+    let flowId: String
+    let verificationUrl: String
+
+    enum CodingKeys: String, CodingKey {
+        case flowId = "flow_id"
+        case verificationUrl = "verification_url"
+    }
+}
+
 struct CodexConnectStart: Decodable {
     let flowId: String
     let verificationUrl: String

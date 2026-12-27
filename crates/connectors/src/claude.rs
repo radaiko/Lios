@@ -1,42 +1,199 @@
-//! Claude subscription usage.
+//! Claude subscription usage, through the unmodified Claude Code CLI.
 //!
-//! Endpoint (undocumented, may change):
-//!   GET https://api.anthropic.com/api/oauth/usage
-//!   Authorization: Bearer <OAuth token>
-//!   anthropic-beta: oauth-2025-04-20
+//! Lios never reads, stores or refreshes Claude tokens: Claude Code signs in through
+//! Anthropic's own flow and keeps its login in its own config directory. Lios only runs
+//!   `claude auth login --claudeai`  (prints a sign-in URL, reads the pasted code)
+//!   `claude auth status`            (JSON with `loggedIn`)
+//!   `claude -p /usage`              (local command, no model request)
 //!
-//! Fields: five_hour / seven_day (and optionally seven_day_opus / seven_day_sonnet),
-//! each with `utilization` and `resets_at`; optional `extra_usage`.
-//!
-//! Unit of `utilization`: a percentage (live endpoint observed 5.0 and 14.0 for 5% and
-//! 14%). Values are clamped to 0..=100; nothing is scaled.
-//!
-//! Login handling is not part of this slice: the connector reports "not connected".
-//! The parser is implemented and tested against fixtures so a later slice only has to
-//! add credential storage.
+//! `/usage` is human-readable text, so a Claude Code update can change it. Lines read:
+//!   `Current session: 2% used · ... · resets Dec 27 at 8:20pm (UTC)`
+//!   `Current week (all models): 3% used · ... · resets Jan 2, 2027 at 10pm (UTC)`
+//! A response without any such line is a parse error, never 0%.
 
-use chrono::{DateTime, Utc};
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::time::Duration;
+
+use chrono::{DateTime, Datelike, NaiveDateTime, Utc};
 use lios_connector_sdk::{
-    parse_rfc3339, ConnectionStatus, Connector, ConnectorError, ErrorKind, ProviderValues,
-    UsageWindow, WindowScope,
+    ConnectionStatus, Connector, ConnectorError, ErrorKind, ProviderValues, UsageWindow,
+    WindowScope,
 };
 use serde_json::Value;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
-pub const USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
-pub const OAUTH_BETA_HEADER: &str = "oauth-2025-04-20";
+pub const DEFAULT_BIN: &str = "claude";
+const LOGIN_URL_TIMEOUT: Duration = Duration::from_secs(20);
+const LOGIN_CODE_TIMEOUT: Duration = Duration::from_secs(45);
 
-#[derive(Clone)]
-pub struct ClaudeConnector;
+/// How to run Claude Code: the binary and the directory holding its own login.
+#[derive(Debug, Clone)]
+pub struct ClaudeCli {
+    bin: PathBuf,
+    config_dir: PathBuf,
+}
 
-impl ClaudeConnector {
-    pub fn new() -> Self {
-        Self
+/// A running `claude auth login` that is waiting for the code from the browser.
+pub struct ClaudeLogin {
+    pub url: String,
+    child: Child,
+    stdin: ChildStdin,
+    stdout: ChildStdout,
+}
+
+impl ClaudeCli {
+    pub fn new(bin: impl Into<PathBuf>, config_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            bin: bin.into(),
+            config_dir: config_dir.into(),
+        }
+    }
+
+    /// Whether the binary exists (a bare name is looked up in `PATH`).
+    pub fn is_installed(&self) -> bool {
+        if self.bin.components().count() > 1 {
+            return self.bin.is_file();
+        }
+        std::env::var_os("PATH")
+            .is_some_and(|path| std::env::split_paths(&path).any(|d| d.join(&self.bin).is_file()))
+    }
+
+    /// A command with a clean environment: the server's own secrets are not passed on.
+    fn command(&self, args: &[&str]) -> Result<Command, ConnectorError> {
+        std::fs::create_dir_all(&self.config_dir).map_err(|e| {
+            ConnectorError::new(
+                ErrorKind::Io,
+                None,
+                format!("Claude config directory could not be created: {e}"),
+            )
+        })?;
+        let mut command = Command::new(&self.bin);
+        command
+            .args(args)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", &self.config_dir)
+            .env("CLAUDE_CONFIG_DIR", &self.config_dir)
+            // Reset times are printed in this zone.
+            .env("TZ", "UTC")
+            // There is no browser here; the URL is opened on the phone.
+            .env("BROWSER", "true")
+            .env("DISABLE_AUTOUPDATER", "1")
+            .current_dir(&self.config_dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        Ok(command)
+    }
+
+    /// Run to completion and read the JSON it prints (also on a non-zero exit).
+    async fn json(&self, args: &[&str], context: &str) -> Result<Value, ConnectorError> {
+        let output = self
+            .command(args)?
+            .output()
+            .await
+            .map_err(|e| start_error(context, e))?;
+        serde_json::from_slice(&output.stdout)
+            .map_err(|_| ConnectorError::parse(format!("{context}: output is not valid JSON")))
+    }
+
+    /// Start a subscription login and return once the sign-in URL is known.
+    pub async fn start_login(&self) -> Result<ClaudeLogin, ConnectorError> {
+        let context = "Claude login";
+        let mut child = self
+            .command(&["auth", "login", "--claudeai"])?
+            .stdin(Stdio::piped())
+            .spawn()
+            .map_err(|e| start_error(context, e))?;
+        let (Some(stdin), Some(mut stdout)) = (child.stdin.take(), child.stdout.take()) else {
+            return Err(ConnectorError::parse(
+                "Claude login: no pipes to Claude Code",
+            ));
+        };
+        let url = tokio::time::timeout(LOGIN_URL_TIMEOUT, read_login_url(&mut stdout))
+            .await
+            .ok()
+            .flatten()
+            .ok_or_else(|| ConnectorError::parse("Claude login: no sign-in URL was printed"))?;
+        Ok(ClaudeLogin {
+            url,
+            child,
+            stdin,
+            stdout,
+        })
     }
 }
 
-impl Default for ClaudeConnector {
-    fn default() -> Self {
-        Self::new()
+impl ClaudeLogin {
+    /// Hand the pasted code to Claude Code and wait for it to finish signing in.
+    pub async fn submit(mut self, code: &str) -> Result<(), ConnectorError> {
+        let rejected = || {
+            ConnectorError::new(
+                ErrorKind::NotConnected,
+                None,
+                "Claude did not accept the code; start the connection again",
+            )
+        };
+        self.stdin
+            .write_all(format!("{code}\n").as_bytes())
+            .await
+            .map_err(|_| rejected())?;
+        let finished = async {
+            let mut rest = Vec::new();
+            // Drain the output so the process is never blocked on a full pipe.
+            let _ = self.stdout.read_to_end(&mut rest).await;
+            self.child.wait().await
+        };
+        match tokio::time::timeout(LOGIN_CODE_TIMEOUT, finished).await {
+            Ok(Ok(status)) if status.success() => Ok(()),
+            _ => Err(rejected()),
+        }
+    }
+}
+
+fn start_error(context: &str, err: std::io::Error) -> ConnectorError {
+    ConnectorError::new(
+        ErrorKind::Io,
+        None,
+        format!("{context}: Claude Code could not be started ({err})"),
+    )
+}
+
+/// The URL is complete once the prompt after it has been printed.
+async fn read_login_url(stdout: &mut ChildStdout) -> Option<String> {
+    let mut seen = Vec::new();
+    let mut buffer = [0u8; 1024];
+    loop {
+        let n = stdout.read(&mut buffer).await.ok()?;
+        if n == 0 {
+            return None;
+        }
+        seen.extend_from_slice(&buffer[..n]);
+        let text = String::from_utf8_lossy(&seen);
+        if text.contains("Paste code here") {
+            return text
+                .split_whitespace()
+                .find(|word| word.starts_with("https://"))
+                .map(str::to_string);
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct ClaudeConnector {
+    cli: ClaudeCli,
+}
+
+impl ClaudeConnector {
+    pub fn new(cli: ClaudeCli) -> Self {
+        Self { cli }
+    }
+
+    pub fn cli(&self) -> ClaudeCli {
+        self.cli.clone()
     }
 }
 
@@ -51,114 +208,118 @@ impl Connector for ClaudeConnector {
     }
 
     fn connection(&self) -> ConnectionStatus {
-        ConnectionStatus::not_connected(
-            "Claude login is not implemented in the server yet; no token is configured",
-        )
+        if self.cli.is_installed() {
+            ConnectionStatus::ready()
+        } else {
+            ConnectionStatus::not_connected("Claude Code is not installed on the server")
+        }
     }
 
     async fn fetch(
         &self,
         _http: &reqwest::Client,
-        _now: DateTime<Utc>,
+        now: DateTime<Utc>,
     ) -> Result<ProviderValues, ConnectorError> {
-        Err(ConnectorError::new(
-            ErrorKind::NotConfigured,
-            None,
-            "Claude login is not implemented in the server yet",
-        ))
+        let status = self.cli.json(&["auth", "status"], "Claude status").await?;
+        if status.get("loggedIn").and_then(Value::as_bool) != Some(true) {
+            return Err(ConnectorError::new(
+                ErrorKind::NotConnected,
+                None,
+                "Claude is not connected",
+            ));
+        }
+        let usage = self
+            .cli
+            .json(
+                &[
+                    "-p",
+                    "/usage",
+                    "--no-session-persistence",
+                    "--output-format",
+                    "json",
+                ],
+                "Claude /usage",
+            )
+            .await?;
+        if usage.get("is_error").and_then(Value::as_bool) != Some(false) {
+            return Err(ConnectorError::parse("Claude /usage: command failed"));
+        }
+        let text = usage
+            .get("result")
+            .and_then(Value::as_str)
+            .ok_or_else(|| ConnectorError::parse("Claude /usage: no result text"))?;
+        parse_claude_usage(text, now)
     }
 }
 
-/// Fetch path for a later slice, given an OAuth token. Not called by the server yet.
-pub async fn fetch_with_token(
-    http: &reqwest::Client,
-    token: &str,
-    _now: DateTime<Utc>,
-) -> Result<ProviderValues, ConnectorError> {
-    let payload = lios_connector_sdk::get_json(
-        http,
-        USAGE_URL,
-        "Claude /api/oauth/usage",
-        Some(token),
-        &[("anthropic-beta", OAUTH_BETA_HEADER)],
-    )
-    .await?;
-    parse_claude_usage(&payload)
-}
-
-fn utilization_percent(value: Option<&Value>) -> Option<f64> {
-    let raw = value?.as_f64()?;
-    if !raw.is_finite() || raw < 0.0 {
-        return None;
-    }
-    Some(raw.clamp(0.0, 100.0))
-}
-
-/// Parse a `/api/oauth/usage` response into normalized values.
-pub fn parse_claude_usage(payload: &Value) -> Result<ProviderValues, ConnectorError> {
-    let obj = payload
-        .as_object()
-        .ok_or_else(|| ConnectorError::parse("Claude usage: response is not an object"))?;
-
-    let mut values = ProviderValues {
-        provider: "claude".to_string(),
-        ..Default::default()
+/// `Dec 27 at 8:20pm` or `Jan 2, 2027 at 10pm`, in UTC. Without a year, the one that
+/// puts the reset closest to `now` is used.
+fn parse_reset(text: &str, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    let (date, time) = text.strip_suffix(" (UTC)")?.split_once(" at ")?;
+    let (clock, half) = time.split_at_checked(time.len().checked_sub(2)?)?;
+    let (hour, minute) = clock.split_once(':').unwrap_or((clock, "00"));
+    let time = format!("{hour}:{minute} {}", half.to_ascii_uppercase());
+    let with_year = |date: String| {
+        NaiveDateTime::parse_from_str(&format!("{date} {time}"), "%b %d, %Y %I:%M %p")
+            .ok()
+            .map(|naive| naive.and_utc())
     };
+    if date.contains(',') {
+        return with_year(date.to_string());
+    }
+    [now.year() - 1, now.year(), now.year() + 1]
+        .into_iter()
+        .filter_map(|year| with_year(format!("{date}, {year}")))
+        .min_by_key(|reset| (*reset - now).num_seconds().abs())
+}
 
-    let windows: [(&str, &str, WindowScope); 4] = [
-        ("five_hour", "Current session", WindowScope::Account),
-        ("seven_day", "Current week", WindowScope::Account),
-        ("seven_day_opus", "Opus week", WindowScope::Model),
-        ("seven_day_sonnet", "Sonnet week", WindowScope::Model),
-    ];
-
-    for (key, label, scope) in windows {
-        let Some(window) = obj.get(key).and_then(|w| w.as_object()) else {
+/// Parse the text of `claude -p /usage` into normalized values.
+pub fn parse_claude_usage(
+    text: &str,
+    now: DateTime<Utc>,
+) -> Result<ProviderValues, ConnectorError> {
+    let mut windows = Vec::new();
+    for line in text.lines() {
+        let Some((name, rest)) = line.trim().split_once(": ") else {
             continue;
         };
-        let Some(used_percent) = utilization_percent(window.get("utilization")) else {
+        if !name.starts_with("Current ") {
+            continue;
+        }
+        let Some(used) = rest
+            .split_once("% used")
+            .and_then(|(number, _)| number.trim_start_matches('<').parse::<f64>().ok())
+            .filter(|used| used.is_finite() && *used >= 0.0)
+        else {
             continue;
         };
-        values.windows.push(UsageWindow {
+        let used = used.min(100.0);
+        let (label, scope) = match name {
+            "Current session" => (name, WindowScope::Account),
+            "Current week (all models)" => ("Current week", WindowScope::Account),
+            other => (other, WindowScope::Model),
+        };
+        let reset = rest.split_once("resets ").map(|(_, reset)| reset.trim());
+        let resets_at = reset.and_then(|r| parse_reset(r, now));
+        windows.push(UsageWindow {
             label: label.to_string(),
-            used_percent: Some(used_percent),
-            remaining_percent: Some((100.0 - used_percent).max(0.0)),
-            resets_at: window.get("resets_at").and_then(parse_rfc3339),
+            used_percent: Some(used),
+            remaining_percent: Some(100.0 - used),
+            resets_at,
+            // Keep the provider's wording when the time cannot be read.
+            resets_text: reset.filter(|_| resets_at.is_none()).map(str::to_string),
             scope,
             ..Default::default()
         });
     }
-
-    if let Some(extra) = obj.get("extra_usage").and_then(|e| e.as_object()) {
-        let enabled = extra
-            .get("is_enabled")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        if enabled {
-            let used = extra.get("used_credits").and_then(|v| v.as_f64());
-            let limit = extra.get("monthly_limit").and_then(|v| v.as_f64());
-            let currency = extra
-                .get("currency")
-                .and_then(|v| v.as_str())
-                .unwrap_or("USD")
-                .to_ascii_lowercase();
-            if let (Some(used), Some(limit)) = (used, limit) {
-                values
-                    .details
-                    .push(format!("Extra usage: {used:.2} / {limit:.2} {currency}"));
-                values.currency = Some(currency.clone());
-                values.spend_this_month = Some(lios_connector_sdk::Money {
-                    amount: used,
-                    currency,
-                });
-            }
-        }
-    }
-
-    if values.windows.is_empty() {
+    if windows.is_empty() {
         return Err(ConnectorError::parse(
-            "Claude usage: no known usage windows in response",
+            "Claude /usage: no usage lines; reconnect Claude if this persists",
         ));
     }
-    Ok(values)
+    Ok(ProviderValues {
+        provider: "claude".to_string(),
+        windows,
+        ..Default::default()
+    })
 }

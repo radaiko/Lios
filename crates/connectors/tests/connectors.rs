@@ -6,8 +6,8 @@ use axum::extract::{Form, Query};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::{DateTime, Utc};
-use lios_connector_sdk::{ConnectionState, Connector, ErrorKind};
-use lios_connectors::claude::{parse_claude_usage, ClaudeConnector};
+use lios_connector_sdk::{ConnectionState, Connector, ErrorKind, WindowScope};
+use lios_connectors::claude::{parse_claude_usage, ClaudeCli, ClaudeConnector};
 use lios_connectors::codex::{
     exchange_device_code, parse_codex_usage, poll_device_authorization, request_device_code,
     CodexAuthStore, CodexConnector, CodexEndpoints, CodexTokens, DevicePoll, CODEX_CLIENT_ID,
@@ -144,60 +144,44 @@ fn openrouter_activity_window_is_last_30_completed_utc_days() {
     assert_eq!(window.to, "2026-12-25");
 }
 
+const CLAUDE_USAGE: &str = "You are currently using your subscription\n\n\
+Current session: 2% used · 17m of 5h · resets Dec 27 at 8:20pm (UTC)\n\
+Current week (all models): 100% used · day 1 of 7 · resets Jan 2, 2027 at 10pm (UTC)\n\
+Current week (Opus): <1% used\n\n\
+What's contributing to your usage?\n  53%  Turn off skills you don't use\n";
+
 #[test]
-fn claude_utilization_is_a_percentage() {
-    let values = parse_claude_usage(&fixture("claude_usage.json")).unwrap();
-    assert_eq!(values.provider, "claude");
-    assert_eq!(values.windows.len(), 3);
-
-    let session = &values.windows[0];
-    assert_eq!(session.label, "Current session");
-    assert!((session.used_percent.unwrap() - 5.0).abs() < 1e-9);
-    assert!((session.remaining_percent.unwrap() - 95.0).abs() < 1e-9);
+fn claude_usage_text_is_parsed() {
+    let now = "2026-12-27T19:00:00Z".parse().unwrap();
+    let values = parse_claude_usage(CLAUDE_USAGE, now).unwrap();
+    let w = &values.windows;
+    assert_eq!(w.len(), 3);
+    assert_eq!(w[0].label, "Current session");
+    assert_eq!(w[0].used_percent, Some(2.0));
     assert_eq!(
-        session.resets_at.unwrap().to_rfc3339(),
-        "2026-12-26T15:00:00+00:00"
+        w[0].resets_at,
+        Some("2026-12-27T20:20:00Z".parse().unwrap())
     );
-
-    let week = &values.windows[1];
-    assert!((week.used_percent.unwrap() - 14.0).abs() < 1e-9);
+    assert_eq!(w[1].label, "Current week");
+    assert_eq!(w[1].remaining_percent, Some(0.0));
     assert_eq!(
-        week.resets_at.unwrap().to_rfc3339(),
-        "2026-12-30T00:00:00+00:00"
+        w[1].resets_at,
+        Some("2027-01-02T22:00:00Z".parse().unwrap())
     );
-
-    let opus = &values.windows[2];
-    assert_eq!(opus.label, "Opus week");
-    assert_eq!(opus.scope, lios_connector_sdk::WindowScope::Model);
-    assert!((opus.used_percent.unwrap() - 2.0).abs() < 1e-9);
-    assert_eq!(values.spend_this_month.as_ref().unwrap().amount, 3.5);
+    assert_eq!(w[2].used_percent, Some(1.0));
+    assert_eq!(w[2].scope, WindowScope::Model);
 }
 
 #[test]
-fn claude_single_digit_one_stays_one_percent() {
-    let values = parse_claude_usage(&fixture("claude_usage_percent.json")).unwrap();
-    // Live endpoint reports percentages: 1.0 is 1%, not a fraction that becomes 100%.
-    assert!((values.windows[0].used_percent.unwrap() - 1.0).abs() < 1e-9);
-    assert!((values.windows[1].used_percent.unwrap() - 100.0).abs() < 1e-9);
-
-    let clamped = parse_claude_usage(&json!({
-        "five_hour": {"utilization": 150.0, "resets_at": "2026-12-26T15:00:00Z"}
-    }))
-    .unwrap();
-    assert!((clamped.windows[0].used_percent.unwrap() - 100.0).abs() < 1e-9);
-}
-
-#[test]
-fn claude_empty_payload_is_a_parse_error() {
-    let err = parse_claude_usage(&json!({})).unwrap_err();
+fn claude_text_without_usage_lines_is_a_parse_error() {
+    let err = parse_claude_usage("Total cost: $0.00", chrono::Utc::now()).unwrap_err();
     assert_eq!(err.kind, ErrorKind::Parse);
 }
 
 #[test]
-fn claude_reports_not_connected() {
-    let c = ClaudeConnector::new();
+fn claude_without_the_cli_is_not_connected() {
+    let c = ClaudeConnector::new(ClaudeCli::new("/nonexistent/claude", std::env::temp_dir()));
     assert_eq!(c.connection().state, ConnectionState::NotConnected);
-    assert!(c.connection().detail.unwrap().contains("not implemented"));
 }
 
 #[test]

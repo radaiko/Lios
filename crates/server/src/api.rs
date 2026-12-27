@@ -13,6 +13,7 @@ use chrono_tz::Tz;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use crate::claude_connect::{ClaudeConnectManager, FLOW_TIMEOUT_SECONDS};
 use crate::codex_connect::{CodexConnectManager, ConnectStatus};
 use crate::store::{SnapshotRow, Store};
 
@@ -28,6 +29,8 @@ pub struct AppState {
     pub http: reqwest::Client,
     pub codex_connect: Option<Arc<CodexConnectManager>>,
     pub codex_connector: Option<Arc<lios_connectors::CodexConnector>>,
+    pub claude_connect: Option<Arc<ClaudeConnectManager>>,
+    pub claude_connector: Option<Arc<lios_connectors::ClaudeConnector>>,
 }
 
 impl AppState {
@@ -40,6 +43,8 @@ impl AppState {
             http: reqwest::Client::new(),
             codex_connect: None,
             codex_connector: None,
+            claude_connect: None,
+            claude_connector: None,
         }
     }
 
@@ -50,6 +55,16 @@ impl AppState {
     ) -> Self {
         self.codex_connect = Some(manager);
         self.http = http;
+        self
+    }
+
+    pub fn with_claude(
+        mut self,
+        manager: Arc<ClaudeConnectManager>,
+        connector: Arc<lios_connectors::ClaudeConnector>,
+    ) -> Self {
+        self.claude_connect = Some(manager);
+        self.claude_connector = Some(connector);
         self
     }
 
@@ -66,6 +81,11 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/ai-usage/history", get(history))
         .route("/v1/codex/connect", post(codex_connect_start))
         .route("/v1/codex/connect/{flow_id}", get(codex_connect_poll))
+        .route("/v1/claude/connect", post(claude_connect_start))
+        .route(
+            "/v1/claude/connect/{flow_id}/code",
+            post(claude_connect_code),
+        )
         .route("/v1/uploads/{kind}", post(upload))
         .route("/v1/health/latest", get(health_latest))
         .with_state(state)
@@ -149,6 +169,82 @@ async fn codex_connect_poll(
             Json(json!({ "error": "unknown flow" })),
         )
             .into_response(),
+    }
+}
+
+const MAX_CLAUDE_CODE_LEN: usize = 2048;
+
+fn claude_unavailable() -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(json!({ "error": "Claude connect is not available" })),
+    )
+        .into_response()
+}
+
+async fn claude_connect_start(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(resp) = authorize(&state, &headers) {
+        return resp;
+    }
+    let Some(manager) = &state.claude_connect else {
+        return claude_unavailable();
+    };
+    match manager.start().await {
+        Ok((flow_id, url)) => Json(json!({
+            "flow_id": flow_id,
+            "verification_url": url,
+            "expires_in_seconds": FLOW_TIMEOUT_SECONDS,
+        }))
+        .into_response(),
+        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "error": e.message }))).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct ClaudeCodeBody {
+    code: String,
+}
+
+async fn claude_connect_code(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(flow_id): Path<String>,
+    Json(body): Json<ClaudeCodeBody>,
+) -> Response {
+    if let Err(resp) = authorize(&state, &headers) {
+        return resp;
+    }
+    let Some(manager) = &state.claude_connect else {
+        return claude_unavailable();
+    };
+    let code = body.code.trim();
+    if code.is_empty() || code.len() > MAX_CLAUDE_CODE_LEN || code.chars().any(char::is_control) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "code must be a single non-empty line" })),
+        )
+            .into_response();
+    }
+    match manager.submit(&flow_id, code).await {
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "unknown flow" })),
+        )
+            .into_response(),
+        Some(Err(e)) => Json(json!({ "status": "failed", "error": e.message })).into_response(),
+        Some(Ok(())) => {
+            // Store a fresh snapshot first, so the app's reload shows the new values.
+            if let Some(connector) = &state.claude_connector {
+                crate::scheduler::run_connector(
+                    &state.store,
+                    connector.as_ref(),
+                    &state.http,
+                    Utc::now(),
+                )
+                .await;
+            }
+            Json(json!({ "status": "connected" })).into_response()
+        }
     }
 }
 

@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use lios_connector_sdk::Connector;
 use lios_server::api::{router, AppState};
+use lios_server::claude_connect::ClaudeConnectManager;
 use lios_server::codex_connect::CodexConnectManager;
 use lios_server::config::Config;
 use lios_server::scheduler;
@@ -46,9 +47,10 @@ async fn main() {
     };
 
     let codex_connector = Arc::new(config.codex.clone());
+    let claude_connector = Arc::new(config.claude.clone());
     let connectors: Vec<Arc<dyn Connector>> = vec![
         Arc::new(config.openrouter.clone()),
-        Arc::new(config.claude.clone()),
+        claude_connector.clone(),
         codex_connector.clone(),
     ];
     let http = match reqwest::Client::builder()
@@ -68,6 +70,8 @@ async fn main() {
         config.codex_endpoints.clone(),
     ));
 
+    let claude_connect = Arc::new(ClaudeConnectManager::new(config.claude.cli()));
+
     tokio::spawn(scheduler::run_loop(
         store.clone(),
         connectors,
@@ -77,7 +81,8 @@ async fn main() {
 
     let state = AppState::new(store, config.app_token, config.stale_after, config.tz)
         .with_codex_connect(codex_connect, http)
-        .with_codex_connector(codex_connector);
+        .with_codex_connector(codex_connector)
+        .with_claude(claude_connect, claude_connector);
     let app = router(state);
     let listener = match tokio::net::TcpListener::bind(&config.bind).await {
         Ok(l) => l,

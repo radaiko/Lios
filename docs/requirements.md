@@ -46,7 +46,7 @@ Checked 2026-12-26.
 
 | Provider | Reports | Does not report | Access |
 |---|---|---|---|
-| Claude (subscription) | used % and reset time for the session and week windows; extra-usage spend if enabled | money spent or balance for the subscription itself | OAuth login; undocumented endpoint, may change |
+| Claude (subscription) | used % and reset time for the session and week windows | money spent or balance for the subscription itself | Claude Code's own login and `/usage` output, which may change |
 | Codex (subscription) | used % and reset time for the 5-hour and weekly windows, plan (live call not yet tested) | money spent | own OAuth device-code login (tokens stored by Lios; never another tool's auth file) |
 | OpenRouter | account credits bought and used (so the balance); per key: limit, remaining, spend today; per day request counts (last 30 completed UTC days) with a management key | account-wide spend per day with a normal key | API key; management key for request counts |
 

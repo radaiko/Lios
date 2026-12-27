@@ -43,6 +43,8 @@ spec:
               value: "900"
             - name: LIOS_STALE_AFTER_SECS
               value: "1800"
+            - name: LIOS_CLAUDE_CONFIG_DIR
+              value: /data/claude
             - name: LIOS_TZ
               value: "UTC"
             - name: LIOS_APP_TOKEN
@@ -77,6 +79,9 @@ spec:
           volumeMounts:
             - name: data
               mountPath: /data
+            # Claude Code needs a writable /tmp (the root filesystem is read-only).
+            - name: tmp
+              mountPath: /tmp
           readinessProbe:
             httpGet:
               path: /healthz
@@ -91,9 +96,10 @@ spec:
           resources:
             requests:
               cpu: 50m
-              memory: 32Mi
+              memory: 64Mi
             limits:
-              memory: 128Mi
+              # Claude Code runs as a short-lived child process for usage and login.
+              memory: 768Mi
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -103,3 +109,5 @@ spec:
         - name: data
           persistentVolumeClaim:
             claimName: lios-data
+        - name: tmp
+          emptyDir: {}
