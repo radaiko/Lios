@@ -13,14 +13,16 @@ personal data.
 Requirements and design live in [docs/requirements.md](docs/requirements.md) and
 [docs/design.md](docs/design.md).
 
-> Status: early. Slice 1 (AI usage: server, connectors, SwiftUI screen) is in progress.
+> Status: early. Slice 1 (AI usage: server, connectors, SwiftUI screen) is in use; the
+> Health tab (Apple Health weight upload, latest values, changes and 30-day trend) is
+> being added.
 
 ## Server
 
 Workspace: `crates/connector-sdk` (connector trait), `crates/connectors` (OpenRouter,
 Claude, Codex with its own OAuth login and optional LiteLLM traffic counts),
 `crates/server` (append-only SQLite history, 15-minute scheduler, bearer-token JSON
-API).
+API, phone uploads and health endpoints).
 
 ```sh
 cargo test
@@ -56,6 +58,32 @@ Endpoints (all except `/healthz` require `Authorization: Bearer <LIOS_...>`):
 - `GET /v1/codex/connect/{flow_id}` — poll the login: `pending`, `connected`,
   `expired`, or `failed` (the app shows the verification URL and user code and polls
   until the browser approval completes)
+- `POST /v1/uploads/health` — upload weight measurements from the phone
+  (`measurements: [{id, metric, value, unit, measured_at}]`, max 5000 per request;
+  metric `weight`, unit `kg`, value `0 < value < 1000`). Rows are upserted by
+  `(kind, client_id)`, so re-sending the same HealthKit sample UUIDs is idempotent.
+  The response carries `accepted` and `last_uploaded_at`.
+- `GET /v1/health/latest` — latest weight with its measurement time, changes for
+  `today` / `7_days` / `30_days` / `longer` (each `delta`, `from`, `to` or `null` when
+  there is no baseline), the latest weight per day for the last 30 days (`trend`), and a
+  `status`: `pending` (nothing uploaded yet), `ok` (last upload within the stale
+  window) or `stale` (last upload older than the stale window). Missing values stay
+  `null`; the API never reports a missing measurement as 0.
+
+### Health data and backup
+
+Phone-only weight arrives through `POST /v1/uploads/health`. Two tables hold it in
+the SQLite file:
+
+| Table | Contents |
+|---|---|
+| `health_measurements` | `kind`, `client_id` (HealthKit sample UUID), `metric`, `value`, `unit`, `measured_at`; primary key `(kind, client_id)` |
+| `uploads` | `kind` → `last_uploaded_at`, when the phone last uploaded for that kind |
+
+The SQLite database file (`LIOS_DB_PATH`) is what backup and restore cover. A whole-file
+backup includes these tables along with the AI usage history; a table-selective backup
+must include `health_measurements` and `uploads` too. To verify a backup, check that both
+tables are present and restore by replacing the database file while the server is stopped.
 
 ### Codex login
 
@@ -87,9 +115,21 @@ There is no Ingress: the service is reachable on the LAN/VPN only.
 ## App
 
 SwiftUI app in `app/ios` (xcodegen `project.yml`, bundle id `dev.radaiko.lios`).
-The app is organized as tabs: Daily and Health (placeholders until those sections are
-added), AI Usage, and Settings. Set the server base URL and bearer token in the Settings
-tab (saved automatically on the device); the AI Usage tab lists each source with its
+The app is organized as tabs: Daily (placeholder until that section is added), Health,
+AI Usage, and Settings. Set the server base URL and bearer token in the Settings
+tab (saved automatically on the device).
+
+The Health tab reads body weight from Apple Health (HealthKit, read-only; the
+`com.apple.developer.healthkit` entitlement and `NSHealthShareUsageDescription` are in
+`app/ios/project.yml`). On app open and on pull to refresh the app uploads weight
+samples in kg: the first time all history in batches of up to 5000 samples, later only
+samples newer than the stored high-water mark (re-uploading the latest sample when
+there is nothing new, which is idempotent). It shows the latest weight with its date
+and upload time, changes today / 7 days / 30 days / longer, and a 30-day trend chart.
+Health access denied or empty, upload errors, and the server's `pending` and `stale`
+states are shown explicitly; missing values are shown as "—", never 0.
+
+The AI Usage tab lists each source with its
 status (OK / stale / failed / not connected), when the values were fetched, usd limits,
 balance and spend, and supports pull to refresh. For OpenRouter it shows the account
 balance, account spend today and the number of requests for the last 7 completed UTC

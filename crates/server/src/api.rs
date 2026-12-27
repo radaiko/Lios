@@ -66,6 +66,8 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/ai-usage/history", get(history))
         .route("/v1/codex/connect", post(codex_connect_start))
         .route("/v1/codex/connect/{flow_id}", get(codex_connect_poll))
+        .route("/v1/uploads/{kind}", post(upload))
+        .route("/v1/health/latest", get(health_latest))
         .with_state(state)
 }
 
@@ -145,6 +147,61 @@ async fn codex_connect_poll(
         ConnectStatus::Unknown => (
             StatusCode::NOT_FOUND,
             Json(json!({ "error": "unknown flow" })),
+        )
+            .into_response(),
+    }
+}
+
+async fn upload(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(kind): Path<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    if let Err(resp) = authorize(&state, &headers) {
+        return resp;
+    }
+    if kind != crate::health::HEALTH_KIND {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("unknown upload kind: {kind}") })),
+        )
+            .into_response();
+    }
+    let items = match crate::health::validate_upload(&kind, &body) {
+        Ok(items) => items,
+        Err(message) => {
+            return (StatusCode::BAD_REQUEST, Json(json!({ "error": message }))).into_response()
+        }
+    };
+    let now = Utc::now();
+    if let Err(e) = state
+        .store
+        .upsert_health_measurements(&kind, &items)
+        .and_then(|_| state.store.touch_upload(&kind, now))
+    {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("store error: {e}") })),
+        )
+            .into_response();
+    }
+    Json(json!({
+        "accepted": items.len(),
+        "last_uploaded_at": now.to_rfc3339(),
+    }))
+    .into_response()
+}
+
+async fn health_latest(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(resp) = authorize(&state, &headers) {
+        return resp;
+    }
+    match crate::health::build_latest(&state.store, Utc::now(), state.stale_after, state.tz) {
+        Ok(body) => Json(body).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("store error: {e}") })),
         )
             .into_response(),
     }
@@ -311,7 +368,7 @@ fn source_json(
 }
 
 /// Start of the local day containing `now`, expressed in UTC.
-fn start_of_day(now: DateTime<Utc>, tz: Tz) -> DateTime<Utc> {
+pub(crate) fn start_of_day(now: DateTime<Utc>, tz: Tz) -> DateTime<Utc> {
     let local = now.with_timezone(&tz);
     let naive = local
         .date_naive()

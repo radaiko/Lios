@@ -254,12 +254,18 @@ Apple Health and weight exist only on the phone, so the app uploads them:
 
 - `POST /v1/uploads/{kind}` with a bearer token and a batch of measurements keyed by
   a stable client id (e.g. HealthKit sample UUID), so re-uploads are idempotent
-  (upsert keyed by `(kind, client_id)`) and duplicates are ignored.
+  (upsert keyed by `(kind, client_id)`) and duplicates are ignored. Currently `kind`
+  is `health`, metric `weight` in `kg`, at most 5000 items per request.
 - The app keeps a local high-water mark of what it has uploaded and catches up after
   being offline or off the VPN. Opening the app always triggers a catch-up.
 - A one-time backfill of past history uses the same endpoint.
 - Uploads cannot be relied on to run in the background; the server therefore treats
   health data as fresh when the app recently uploaded and stale otherwise.
+- The server stores measurements in `health_measurements` and the last accepted upload
+  per kind in `uploads`; both live in the SQLite file covered by backup/restore.
+- `GET /v1/health/latest` returns the latest weight, changes for today / 7 days /
+  30 days / longer, the last 30 days of daily values, and status `pending`, `ok` or
+  `stale`. Missing values are `null`, never 0.
 
 ## API
 
@@ -276,7 +282,10 @@ server's environment (`LIOS_APP_TOKEN`). Every request except `/healthz` needs
 - `POST /v1/codex/connect` and `GET /v1/codex/connect/{flow_id}` — authenticated
   device-code login flow; responses carry the verification URL/user code and poll
   status only, never tokens.
-- Later slices: `GET /v1/items?kind=…`, `POST /v1/items/{id}/read`, uploads, actions.
+- `POST /v1/uploads/health` and `GET /v1/health/latest` — phone health uploads and
+  the Health tab payload (latest weight, changes today/7/30 days/longer, 30-day
+  trend, `pending`/`ok`/`stale`).
+- Later slices: `GET /v1/items?kind=…`, `POST /v1/items/{id}/read`, actions.
 
 The app shows `fetched_at` (when the values were fetched), `generated_at`, and turns a
 source visibly stale or failed instead of showing zero or hiding it.

@@ -15,6 +15,24 @@ pub struct SnapshotRow {
     pub values: Option<ProviderValues>,
 }
 
+#[derive(Debug, Clone)]
+pub struct NewHealthMeasurement {
+    pub client_id: String,
+    pub metric: String,
+    pub value: f64,
+    pub unit: String,
+    pub measured_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone)]
+pub struct HealthMeasurement {
+    pub client_id: String,
+    pub metric: String,
+    pub value: f64,
+    pub unit: String,
+    pub measured_at: DateTime<Utc>,
+}
+
 pub struct Store {
     conn: Mutex<Connection>,
 }
@@ -51,6 +69,21 @@ CREATE TABLE IF NOT EXISTS daily_coverage (
     provider TEXT PRIMARY KEY,
     covered_from TEXT NOT NULL,
     covered_to TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS health_measurements (
+    kind TEXT NOT NULL,
+    client_id TEXT NOT NULL,
+    metric TEXT NOT NULL,
+    value REAL NOT NULL,
+    unit TEXT NOT NULL,
+    measured_at TEXT NOT NULL,
+    PRIMARY KEY (kind, client_id)
+);
+CREATE INDEX IF NOT EXISTS idx_health_measurements_time
+    ON health_measurements (kind, metric, measured_at);
+CREATE TABLE IF NOT EXISTS uploads (
+    kind TEXT PRIMARY KEY,
+    last_uploaded_at TEXT NOT NULL
 );
 "#;
 
@@ -257,6 +290,100 @@ impl Store {
             };
             if let Some(total) = values.total_usage {
                 out.push((at.with_timezone(&Utc), total));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Idempotently store phone-uploaded health measurements keyed by (kind, client_id).
+    pub fn upsert_health_measurements(
+        &self,
+        kind: &str,
+        items: &[NewHealthMeasurement],
+    ) -> Result<(), rusqlite::Error> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO health_measurements
+                     (kind, client_id, metric, value, unit, measured_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(kind, client_id) DO UPDATE SET
+                     metric = excluded.metric,
+                     value = excluded.value,
+                     unit = excluded.unit,
+                     measured_at = excluded.measured_at",
+            )?;
+            for item in items {
+                stmt.execute(params![
+                    kind,
+                    item.client_id,
+                    item.metric,
+                    item.value,
+                    item.unit,
+                    item.measured_at.to_rfc3339(),
+                ])?;
+            }
+        }
+        tx.commit()
+    }
+
+    /// Record the time of the last accepted upload batch for `kind`.
+    pub fn touch_upload(&self, kind: &str, at: DateTime<Utc>) -> Result<(), rusqlite::Error> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute(
+            "INSERT INTO uploads (kind, last_uploaded_at) VALUES (?1, ?2)
+             ON CONFLICT(kind) DO UPDATE SET last_uploaded_at = excluded.last_uploaded_at",
+            params![kind, at.to_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    pub fn last_upload(&self, kind: &str) -> Result<Option<DateTime<Utc>>, rusqlite::Error> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let mut stmt = conn.prepare("SELECT last_uploaded_at FROM uploads WHERE kind = ?1")?;
+        let mut rows = stmt.query_map(params![kind], |row| row.get::<_, String>(0))?;
+        match rows.next().transpose()? {
+            Some(text) => Ok(DateTime::parse_from_rfc3339(&text)
+                .ok()
+                .map(|d| d.with_timezone(&Utc))),
+            None => Ok(None),
+        }
+    }
+
+    /// All measurements of one metric for a kind, oldest first.
+    pub fn health_measurements(
+        &self,
+        kind: &str,
+        metric: &str,
+    ) -> Result<Vec<HealthMeasurement>, rusqlite::Error> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT client_id, metric, value, unit, measured_at
+             FROM health_measurements
+             WHERE kind = ?1 AND metric = ?2
+             ORDER BY measured_at ASC, client_id ASC",
+        )?;
+        let rows = stmt.query_map(params![kind, metric], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, f64>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (client_id, metric, value, unit, measured_at) = row?;
+            if let Ok(at) = DateTime::parse_from_rfc3339(&measured_at) {
+                out.push(HealthMeasurement {
+                    client_id,
+                    metric,
+                    value,
+                    unit,
+                    measured_at: at.with_timezone(&Utc),
+                });
             }
         }
         Ok(out)

@@ -3,5 +3,6 @@
 pub mod api;
 pub mod codex_connect;
 pub mod config;
+pub mod health;
 pub mod scheduler;
 pub mod store;

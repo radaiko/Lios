@@ -190,6 +190,106 @@ struct CodexConnectStatus: Decodable {
     }
 }
 
+struct HealthMeasurement: Decodable {
+    let value: Double
+    let unit: String
+    let measuredAt: Date
+
+    enum CodingKeys: String, CodingKey {
+        case value
+        case unit
+        case measuredAt = "measured_at"
+    }
+}
+
+struct HealthChange: Decodable {
+    let delta: Double
+    let from: HealthMeasurement
+    let to: HealthMeasurement
+}
+
+struct HealthChanges: Decodable {
+    let today: HealthChange?
+    let sevenDays: HealthChange?
+    let thirtyDays: HealthChange?
+    let longer: HealthChange?
+
+    enum CodingKeys: String, CodingKey {
+        case today
+        case sevenDays = "7_days"
+        case thirtyDays = "30_days"
+        case longer
+    }
+}
+
+struct HealthTrendPoint: Decodable, Identifiable {
+    let date: String
+    let value: Double
+    let measuredAt: Date
+
+    var id: String { date }
+
+    enum CodingKeys: String, CodingKey {
+        case date
+        case value
+        case measuredAt = "measured_at"
+    }
+}
+
+struct HealthResponse: Decodable {
+    let generatedAt: Date
+    let staleAfterSeconds: Int
+    let metric: String
+    let unit: String
+    let status: String
+    let lastUploadedAt: Date?
+    let latest: HealthMeasurement?
+    let changes: HealthChanges?
+    let trend: [HealthTrendPoint]
+
+    enum CodingKeys: String, CodingKey {
+        case generatedAt = "generated_at"
+        case staleAfterSeconds = "stale_after_seconds"
+        case metric
+        case unit
+        case status
+        case lastUploadedAt = "last_uploaded_at"
+        case latest
+        case changes
+        case trend
+    }
+}
+
+struct HealthUploadItem: Encodable {
+    let id: String
+    let metric: String
+    let value: Double
+    let unit: String
+    let measuredAt: Date
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case metric
+        case value
+        case unit
+        case measuredAt = "measured_at"
+    }
+}
+
+struct HealthUploadRequest: Encodable {
+    let measurements: [HealthUploadItem]
+}
+
+struct HealthUploadResponse: Decodable {
+    let accepted: Int
+    let lastUploadedAt: Date
+
+    enum CodingKeys: String, CodingKey {
+        case accepted
+        case lastUploadedAt = "last_uploaded_at"
+    }
+}
+
 enum LiosJSON {
     static func decoder() -> JSONDecoder {
         let decoder = JSONDecoder()
@@ -207,6 +307,15 @@ enum LiosJSON {
         return decoder
     }
 
+    static func encoder() -> JSONEncoder {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .custom { date, encoder in
+            var container = encoder.singleValueContainer()
+            try container.encode(format(date))
+        }
+        return encoder
+    }
+
     private static let formatterWithFraction: ISO8601DateFormatter = {
         let f = ISO8601DateFormatter()
         f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
@@ -221,5 +330,9 @@ enum LiosJSON {
 
     static func parse(_ text: String) -> Date? {
         formatterWithFraction.date(from: text) ?? formatterPlain.date(from: text)
+    }
+
+    static func format(_ date: Date) -> String {
+        formatterWithFraction.string(from: date)
     }
 }
