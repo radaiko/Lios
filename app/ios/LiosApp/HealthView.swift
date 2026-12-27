@@ -74,6 +74,17 @@ struct HealthView: View {
                 Label("Apple Health is not available on this device.", systemImage: "heart.slash")
                     .foregroundStyle(.secondary)
             }
+        case .notAnswered:
+            Section {
+                Label(
+                    "The Apple Health request was closed before it was answered.",
+                    systemImage: "heart.text.square"
+                )
+                .foregroundStyle(.orange)
+                Button("Ask again") {
+                    Task { await model.syncAndLoad() }
+                }
+            }
         case .denied:
             Section {
                 Label(
