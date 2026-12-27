@@ -58,10 +58,11 @@ struct RootTabView: View {
         case "mail": return .mail
         case "health": return .health
         case "settings": return .settings
-        default: return .aiUsage
+        case "aiUsage": return .aiUsage
+        default: return .daily
         }
         #else
-        return .aiUsage
+        return .daily
         #endif
     }
 }
