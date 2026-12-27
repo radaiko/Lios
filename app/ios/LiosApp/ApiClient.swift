@@ -4,6 +4,7 @@ enum ApiError: LocalizedError {
     case notConfigured
     case invalidResponse
     case server(Int)
+    case rejected(String)
 
     var errorDescription: String? {
         switch self {
@@ -13,6 +14,8 @@ enum ApiError: LocalizedError {
             return "The server response could not be read."
         case .server(let code):
             return "The server answered HTTP \(code)."
+        case .rejected(let message):
+            return message
         }
     }
 }
@@ -53,6 +56,12 @@ struct ApiClient {
             throw ApiError.invalidResponse
         }
         guard (200...299).contains(http.statusCode) else {
+            // A rejected setting comes with the reason.
+            if http.statusCode == 400,
+               let body = try? JSONDecoder().decode([String: String].self, from: data),
+               let message = body["error"] {
+                throw ApiError.rejected(message)
+            }
             throw ApiError.server(http.statusCode)
         }
         return data
@@ -62,6 +71,30 @@ struct ApiClient {
         let request = try request(path: "/v1/ai-usage/latest", method: "GET")
         let data = try await data(for: request)
         return try LiosJSON.decoder().decode(LatestResponse.self, from: data)
+    }
+
+    func fetchConnectors() async throws -> [ConnectorInfo] {
+        let request = try request(path: "/v1/connectors", method: "GET")
+        let data = try await data(for: request)
+        return try LiosJSON.decoder().decode(ConnectorList.self, from: data).connectors
+    }
+
+    func updateConnector(_ id: String, change: ConnectorChange) async throws -> ConnectorInfo {
+        var request = try request(path: "/v1/connectors/\(id)", method: "PUT")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONEncoder().encode(change)
+        // The server fetches the source before it answers.
+        request.timeoutInterval = 90
+        let data = try await data(for: request)
+        return try LiosJSON.decoder().decode(ConnectorInfo.self, from: data)
+    }
+
+    func disconnectConnector(_ id: String) async throws -> ConnectorInfo {
+        var request = try request(path: "/v1/connectors/\(id)/disconnect", method: "POST")
+        request.httpBody = Data()
+        request.timeoutInterval = 90
+        let data = try await data(for: request)
+        return try LiosJSON.decoder().decode(ConnectorInfo.self, from: data)
     }
 
     func startClaudeConnect() async throws -> ClaudeConnectStart {

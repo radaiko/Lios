@@ -354,3 +354,42 @@ enum LiosJSON {
         formatterWithFraction.string(from: date)
     }
 }
+
+struct ConnectorField: Decodable, Identifiable {
+    let key: String
+    let label: String
+    /// "secret" (write-only) or "url".
+    let kind: String
+    /// Where the value comes from: "app", "server" or "unset".
+    let source: String
+    let value: String?
+
+    var id: String { key }
+}
+
+struct ConnectorInfo: Decodable, Identifiable {
+    let id: String
+    let name: String
+    let group: String
+    let login: Bool
+    let enabled: Bool
+    let status: String
+    let error: String?
+    let loggedIn: Bool?
+    let fields: [ConnectorField]
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, group, login, enabled, status, error, fields
+        case loggedIn = "logged_in"
+    }
+}
+
+struct ConnectorList: Decodable {
+    let connectors: [ConnectorInfo]
+}
+
+/// A nil value removes what was entered in the app.
+struct ConnectorChange: Encodable {
+    var enabled: Bool?
+    var values: [String: String?] = [:]
+}

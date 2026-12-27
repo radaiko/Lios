@@ -5,6 +5,7 @@ use chrono::{DateTime, Utc};
 use lios_connector_sdk::{Connector, ErrorKind, ProviderValues};
 use tracing::{info, warn};
 
+use crate::connectors::Registry;
 use crate::store::Store;
 
 pub const FETCH_TIMEOUT: Duration = Duration::from_secs(30);
@@ -161,7 +162,7 @@ pub async fn run_cycle(
 /// Run a cycle immediately, then every `interval`, forever.
 pub async fn run_loop(
     store: Arc<Store>,
-    connectors: Vec<Arc<dyn Connector>>,
+    registry: Arc<Registry>,
     http: reqwest::Client,
     interval: Duration,
 ) {
@@ -169,6 +170,7 @@ pub async fn run_loop(
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         ticker.tick().await;
-        run_cycle(&store, &connectors, &http, Utc::now()).await;
+        // Read each time, so changes made in the app apply without a restart.
+        run_cycle(&store, &registry.active(), &http, Utc::now()).await;
     }
 }

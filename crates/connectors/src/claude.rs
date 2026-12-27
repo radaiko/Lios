@@ -27,6 +27,7 @@ use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 pub const DEFAULT_BIN: &str = "claude";
 const LOGIN_URL_TIMEOUT: Duration = Duration::from_secs(20);
 const LOGIN_CODE_TIMEOUT: Duration = Duration::from_secs(45);
+const STATUS_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How to run Claude Code: the binary and the directory holding its own login.
 #[derive(Debug, Clone)]
@@ -98,6 +99,28 @@ impl ClaudeCli {
             .map_err(|e| start_error(context, e))?;
         serde_json::from_slice(&output.stdout)
             .map_err(|_| ConnectorError::parse(format!("{context}: output is not valid JSON")))
+    }
+
+    /// Whether Claude Code holds a login; `None` when it cannot be asked.
+    pub async fn logged_in(&self) -> Option<bool> {
+        let status = self.json(&["auth", "status"], "Claude status");
+        let status = tokio::time::timeout(STATUS_TIMEOUT, status).await.ok()?;
+        status.ok()?.get("loggedIn")?.as_bool()
+    }
+
+    /// Sign Claude Code out, removing its stored login.
+    pub async fn logout(&self) -> Result<(), ConnectorError> {
+        let context = "Claude logout";
+        let mut command = self.command(&["auth", "logout"])?;
+        match tokio::time::timeout(STATUS_TIMEOUT, command.output()).await {
+            Ok(Ok(output)) if output.status.success() => Ok(()),
+            Ok(Err(e)) => Err(start_error(context, e)),
+            _ => Err(ConnectorError::new(
+                ErrorKind::Io,
+                None,
+                "Claude logout: Claude Code did not sign out",
+            )),
+        }
     }
 
     /// Start a subscription login and return once the sign-in URL is known.

@@ -37,6 +37,7 @@ Environment variables:
 | `LIOS_APP_TOKEN` | yes | — | bearer token the app sends (min 16 chars) |
 | `LIOS_BIND` | no | `0.0.0.0:8080` | listen address |
 | `LIOS_DB_PATH` | no | `/data/lios.db` | SQLite history path (append-only) |
+| `LIOS_SETTINGS_PATH` | no | `connector-settings.json` next to the database | connector settings changed in the app (mode 0600) |
 | `LIOS_SNAPSHOT_INTERVAL_SECS` | no | `900` | snapshot interval (15 minutes) |
 | `LIOS_STALE_AFTER_SECS` | no | `1800` | age at which a source is reported stale |
 | `LIOS_TZ` | no | `UTC` | IANA timezone for server-side day/month boundaries (e.g. `Europe/Vienna`) |
@@ -53,6 +54,11 @@ Environment variables:
 Endpoints (all except `/healthz` require `Authorization: Bearer <LIOS_...>`):
 
 - `GET /healthz`
+- `GET /v1/connectors` — every connector with its on/off state, status and settings;
+  secret values are never returned
+- `PUT /v1/connectors/{id}` — body `{"enabled": false}` and/or
+  `{"values": {"api_key": "..."}}`; a `null` value removes what was set in the app
+- `POST /v1/connectors/{id}/disconnect` — remove the Claude or Codex login
 - `GET /v1/ai-usage/latest`
 - `GET /v1/ai-usage/history?provider=openrouter&limit=100`
 - `POST /v1/codex/connect` — start the Codex device-code login; returns `flow_id`,
@@ -93,6 +99,16 @@ The SQLite database file (`LIOS_DB_PATH`) is what backup and restore cover. A wh
 backup includes these tables along with the AI usage history; a table-selective backup
 must include `health_measurements` and `uploads` too. To verify a backup, check that both
 tables are present and restore by replacing the database file while the server is stopped.
+
+### Connector settings
+
+Settings → Connectors in the app lists every data source, grouped by area (AI usage,
+Health), and can turn each on or off and change its credentials. While Apple Health is
+off, uploads are refused and the phone catches up when it is on again. The variables
+above are the defaults; a value set in the app wins until it is removed there. A
+connector that is off is not fetched and is left out of `/v1/ai-usage/latest`; its
+history stays. The settings file holds keys in plain text and is not part of the
+database, so back it up separately if it should survive a restore.
 
 ### Claude login
 
