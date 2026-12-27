@@ -4,6 +4,7 @@ import HealthKit
 enum HealthAccessState: Equatable {
     case checking
     case unavailable
+    case notAnswered
     case denied
     case noData
     case available
@@ -141,6 +142,10 @@ final class HealthModel: ObservableObject {
                 try saveAnchor(newAnchor, serverUrl: serverUrl)
             }
             lastSyncAt = Date()
+        } catch let error as HKError where error.code == .errorAuthorizationNotDetermined {
+            // The permission sheet was closed without an answer, for example because the
+            // app was left while it was open. Not a failure: the next sync asks again.
+            access = .notAnswered
         } catch let error as HealthSyncError {
             if case .denied = error {
                 access = .denied
