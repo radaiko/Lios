@@ -10,5 +10,6 @@ pub mod mail;
 pub mod mail_api;
 pub mod mail_classify;
 pub mod mail_store;
+pub mod overview;
 pub mod scheduler;
 pub mod store;

@@ -10,7 +10,7 @@ use axum::Router;
 use chrono::{DateTime, Utc};
 use chrono_tz::Tz;
 use http_body_util::BodyExt;
-use lios_connector_sdk::{Connector, Money, ProviderValues};
+use lios_connector_sdk::{Connector, Money, ProviderValues, UsageWindow};
 use lios_connectors::codex::{CodexTokens, CODEX_CLIENT_ID};
 use lios_connectors::{
     ClaudeCli, ClaudeConnector, CodexAuthStore, CodexConnector, CodexEndpoints,
@@ -1690,4 +1690,47 @@ esac
     assert_eq!(attempt.values.unwrap().windows[0].used_percent, Some(2.0));
 
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn latest_compares_claude_and_codex() {
+    let store = Arc::new(Store::open_in_memory().unwrap());
+    let now = Utc::now();
+    let week = |label: &str, used: f64| ProviderValues {
+        windows: vec![UsageWindow {
+            label: label.to_string(),
+            used_percent: Some(used),
+            resets_at: Some(now + chrono::Duration::days(4)),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    for (provider, label, earlier, used) in [
+        ("claude", "Current week", 30.0, 61.0),
+        ("codex", "Weekly", 10.0, 28.0),
+    ] {
+        for (at, value) in [(now - chrono::Duration::days(1), earlier), (now, used)] {
+            store
+                .record(provider, at, "ok", None, Some(&week(label, value)))
+                .unwrap();
+        }
+    }
+
+    let body = build_latest(&state(store.clone()), now).unwrap();
+    let overview = &body["overview"];
+    assert_eq!(overview["recommendation"]["advice"], "use");
+    assert_eq!(overview["recommendation"]["provider"], "codex");
+    assert_eq!(overview["recommendation"]["window"], "week");
+    let claude = &overview["providers"][0];
+    assert_eq!(claude["week"]["outlook"], "will_hit");
+    assert_eq!(claude["history"].as_array().unwrap().len(), 2);
+    assert_eq!(claude["history"][0][1], 30.0);
+
+    store
+        .record("codex", now, "not_connected", Some("gone"), None)
+        .unwrap();
+    let body = build_latest(&state(store), now).unwrap();
+    let providers = body["overview"]["providers"].as_array().unwrap();
+    assert_eq!(providers.len(), 1);
+    assert_eq!(body["overview"]["recommendation"]["advice"], "running_out");
 }

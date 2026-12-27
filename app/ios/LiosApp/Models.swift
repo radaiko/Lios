@@ -95,7 +95,59 @@ struct DerivedRequests: Decodable {
     let complete: Bool?
 }
 
+struct Limit: Decodable {
+    let label: String
+    let usedPercent: Double
+    let resetsAt: Date?
+    /// Share of the window that had passed when the value was read, 0 to 1.
+    let elapsed: Double?
+    /// "on_track", "will_hit", "limit_reached" or "too_early".
+    let outlook: String?
+    let projectedPercent: Double?
+    let hitsAt: Date?
+    /// Where the projection ends: share of the window, percent.
+    let projection: [Double]?
+
+    enum CodingKeys: String, CodingKey {
+        case label
+        case usedPercent = "used_percent"
+        case resetsAt = "resets_at"
+        case elapsed
+        case outlook
+        case projectedPercent = "projected_percent"
+        case hitsAt = "hits_at"
+        case projection
+    }
+}
+
+struct OverviewProvider: Decodable, Identifiable {
+    let provider: String
+    let current: Bool
+    let session: Limit?
+    let week: Limit?
+    let extra: [Limit]
+    let history: [[Double]]
+
+    var id: String { provider }
+}
+
+struct Recommendation: Decodable {
+    /// "fine", "both_fine", "use", "running_out", "both_running_out", "blocked" or
+    /// "both_blocked".
+    let advice: String
+    let provider: String
+    let other: String?
+    let window: String?
+    let at: Date?
+}
+
+struct Overview: Decodable {
+    let providers: [OverviewProvider]
+    let recommendation: Recommendation?
+}
+
 struct Derived: Decodable {
+    let spendPerDay: Double?
     let accountSpendToday: DerivedSpend?
     let needsManagementKey: Bool?
     let requestsWeek: DerivedRequests?
@@ -105,6 +157,7 @@ struct Derived: Decodable {
     let daily: [DailyUsage]?
 
     enum CodingKeys: String, CodingKey {
+        case spendPerDay = "spend_per_day"
         case accountSpendToday = "account_spend_today"
         case needsManagementKey = "needs_management_key"
         case requestsWeek = "requests_week"
@@ -149,11 +202,13 @@ struct Source: Decodable, Identifiable {
 struct LatestResponse: Decodable {
     let generatedAt: Date
     let staleAfterSeconds: Int
+    let overview: Overview
     let sources: [Source]
 
     enum CodingKeys: String, CodingKey {
         case generatedAt = "generated_at"
         case staleAfterSeconds = "stale_after_seconds"
+        case overview
         case sources
     }
 }
