@@ -59,6 +59,13 @@ final class MailModel: ObservableObject {
     @Published var isLoading = false
 
     private let client = ApiClient()
+    /// Whether loading counts as the owner having seen the list.
+    private let marksOpened: Bool
+
+    init(marksOpened: Bool = true) {
+        self.marksOpened = marksOpened
+    }
+
     /// "New" is counted from here for the whole visit; `nil` until the first load.
     private var visitSince: String?
 
@@ -75,6 +82,8 @@ final class MailModel: ObservableObject {
             let loaded = try await client.fetchMail(since: visitSince)
             response = loaded
             errorText = nil
+            // Without a visit the server keeps counting from the last one.
+            guard marksOpened else { return }
             // Before the very first visit everything counts as new.
             visitSince = loaded.since ?? "1970-01-01T00:00:00Z"
             try await client.markMailOpened(seenUntil: loaded.generatedAt)
