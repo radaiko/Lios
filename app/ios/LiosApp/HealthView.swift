@@ -30,7 +30,6 @@ struct HealthView: View {
 
                 if model.response?.status != "disabled" {
                     accessSection
-
                 }
 
                 if let response = model.response {

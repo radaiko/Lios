@@ -46,7 +46,6 @@ struct AIUsageView: View {
                         Section {
                             Text("All AI connectors are turned off in Settings.")
                                 .foregroundStyle(.secondary)
-                                .foregroundStyle(.secondary)
                         }
                     }
 
