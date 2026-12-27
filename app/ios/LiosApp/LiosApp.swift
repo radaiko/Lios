@@ -4,7 +4,7 @@ import SwiftUI
 struct LiosApp: App {
     var body: some Scene {
         WindowGroup {
-            AIUsageView()
+            RootTabView()
         }
     }
 }

@@ -87,12 +87,14 @@ There is no Ingress: the service is reachable on the LAN/VPN only.
 ## App
 
 SwiftUI app in `app/ios` (xcodegen `project.yml`, bundle id `dev.radaiko.lios`).
-Set the server base URL and bearer token in the app's Settings sheet; the screen lists
-each source with its status (OK / stale / failed / not connected), when the values were
-fetched, usd limits, balance and spend, and supports pull to refresh. For OpenRouter it
-shows the account balance, account spend today and the number of requests for the last
-7 completed UTC days and the current UTC month (today excluded; activity days are UTC).
-Per-API-key values (key limit/remaining and key spend) are not shown.
+The app is organized as tabs: Daily and Health (placeholders until those sections are
+added), AI Usage, and Settings. Set the server base URL and bearer token in the Settings
+tab (saved automatically on the device); the AI Usage tab lists each source with its
+status (OK / stale / failed / not connected), when the values were fetched, usd limits,
+balance and spend, and supports pull to refresh. For OpenRouter it shows the account
+balance, account spend today and the number of requests for the last 7 completed UTC
+days and the current UTC month (today excluded; activity days are UTC). Per-API-key
+values (key limit/remaining and key spend) are not shown.
 
 For Codex it shows the share still **available** (`100 - used_percent`) for the 5-hour
 and weekly windows, with reset times and the plan. Request and token counts are still
