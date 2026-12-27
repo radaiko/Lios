@@ -1,0 +1,293 @@
+import SwiftUI
+
+@MainActor
+final class ConnectorsModel: ObservableObject {
+    @Published var connectors: [ConnectorInfo] = []
+    @Published var errorText: String?
+
+    private let client = ApiClient()
+
+    /// Connectors by the area they feed, in the server's order.
+    var groups: [(name: String, connectors: [ConnectorInfo])] {
+        var names: [String] = []
+        for connector in connectors where !names.contains(connector.group) {
+            names.append(connector.group)
+        }
+        return names.map { name in (name, connectors.filter { $0.group == name }) }
+    }
+
+    func load() async {
+        do {
+            connectors = try await client.fetchConnectors()
+            errorText = nil
+        } catch {
+            connectors = []
+            errorText = error.localizedDescription
+        }
+    }
+}
+
+struct SettingsView: View {
+    @State private var url = LiosConfig.serverUrl
+    @State private var token = LiosConfig.token
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    TextField("Base URL (LAN/VPN, e.g. http://…:8080)", text: $url)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .keyboardType(.URL)
+                        .onChange(of: url) { _, newValue in
+                            LiosConfig.serverUrl = newValue
+                        }
+                    SecureField("Bearer token", text: $token)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .onChange(of: token) { _, newValue in
+                            LiosConfig.token = newValue
+                        }
+                } header: {
+                    Text("Server")
+                } footer: {
+                    Text("Saved automatically on this device. Use the LAN or VPN address of your Lios server.")
+                }
+
+                Section {
+                    NavigationLink("Connectors") {
+                        ConnectorsView()
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct ConnectorsView: View {
+    @StateObject private var model = ConnectorsModel()
+
+    var body: some View {
+        Form {
+            ForEach(model.groups, id: \.name) { group in
+                Section(group.name) {
+                    ForEach(group.connectors) { connector in
+                        NavigationLink {
+                            ConnectorDetailView(connector: connector)
+                        } label: {
+                            HStack {
+                                Text(connector.name)
+                                Spacer()
+                                StatusBadge(status: connector.status)
+                            }
+                        }
+                    }
+                }
+            }
+            if let errorText = model.errorText {
+                Section {
+                    Text("Could not load: \(errorText)")
+                        .foregroundStyle(.orange)
+                    Button("Try again") {
+                        Task { await model.load() }
+                    }
+                }
+            }
+        }
+        .navigationTitle("Connectors")
+        .navigationBarTitleDisplayMode(.inline)
+        // Runs again when returning from a connector.
+        .task {
+            await model.load()
+        }
+        .refreshable {
+            await model.load()
+        }
+    }
+}
+
+struct ConnectorDetailView: View {
+    @State var connector: ConnectorInfo
+    /// Text typed but not yet saved, by field key.
+    @State private var drafts: [String: String] = [:]
+    @State private var isSaving = false
+    @State private var errorText: String?
+    @State private var showConnect = false
+    @State private var confirmDisconnect = false
+
+    private let client = ApiClient()
+
+    /// Only what differs from the saved settings. A cleared URL removes the app's value.
+    private var changedValues: [String: String?] {
+        var changes: [String: String?] = [:]
+        for field in connector.fields {
+            guard let draft = drafts[field.key]?.trimmingCharacters(in: .whitespacesAndNewlines) else {
+                continue
+            }
+            if !draft.isEmpty {
+                if draft != field.value {
+                    changes[field.key] = draft
+                }
+            } else if field.kind == "url" && field.source == "app" {
+                changes.updateValue(nil, forKey: field.key)
+            }
+        }
+        return changes
+    }
+
+    var body: some View {
+        Form {
+            Section {
+                Toggle("Active", isOn: Binding(
+                    get: { connector.enabled },
+                    set: { enabled in
+                        Task { await apply(ConnectorChange(enabled: enabled)) }
+                    }
+                ))
+                HStack {
+                    Text("Status")
+                    Spacer()
+                    StatusBadge(status: connector.status)
+                }
+                if let error = connector.error {
+                    Text(error)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+            } footer: {
+                Text("When off, nothing is collected from this source and it is not shown. Its history is kept.")
+            }
+
+            if let errorText = errorText {
+                Section {
+                    Text(errorText)
+                        .foregroundStyle(.red)
+                }
+            }
+
+            ForEach(connector.fields) { field in
+                Section {
+                    input(field)
+                    if field.source == "app" {
+                        Button("Remove value entered in the app", role: .destructive) {
+                            Task { await apply(ConnectorChange(values: [field.key: nil])) }
+                        }
+                    }
+                } header: {
+                    Text(field.label)
+                } footer: {
+                    Text(sourceText(field.source))
+                }
+            }
+
+            if !connector.fields.isEmpty {
+                Section {
+                    Button("Save") {
+                        Task { await apply(ConnectorChange(values: changedValues)) }
+                    }
+                    .disabled(changedValues.isEmpty)
+                }
+            }
+
+            if connector.login {
+                Section {
+                    if connector.loggedIn == true {
+                        Button("Disconnect \(connector.name)", role: .destructive) {
+                            confirmDisconnect = true
+                        }
+                    } else {
+                        Button("Connect \(connector.name)") {
+                            showConnect = true
+                        }
+                    }
+                } header: {
+                    Text("Account")
+                }
+            }
+        }
+        .disabled(isSaving)
+        .overlay {
+            if isSaving {
+                ProgressView()
+            }
+        }
+        .navigationTitle(connector.name)
+        .navigationBarTitleDisplayMode(.inline)
+        .confirmationDialog(
+            "Disconnect \(connector.name)? The server removes its login.",
+            isPresented: $confirmDisconnect,
+            titleVisibility: .visible
+        ) {
+            Button("Disconnect", role: .destructive) {
+                Task { await disconnect() }
+            }
+        }
+        .sheet(isPresented: $showConnect, onDismiss: { Task { await reload() } }) {
+            if connector.id == "claude" {
+                ClaudeConnectView(onConnected: {})
+            } else {
+                CodexConnectView(onConnected: {})
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func input(_ field: ConnectorField) -> some View {
+        let text = Binding(
+            get: { drafts[field.key] ?? field.value ?? "" },
+            set: { drafts[field.key] = $0 }
+        )
+        if field.kind == "secret" {
+            SecureField(field.source == "unset" ? "Enter value" : "Enter a new value to replace", text: text)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+        } else {
+            TextField("http://…", text: text)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .keyboardType(.URL)
+        }
+    }
+
+    private func sourceText(_ source: String) -> String {
+        switch source {
+        case "app": return "Set in the app."
+        case "server": return "Set in the server configuration."
+        default: return "Not set."
+        }
+    }
+
+    private func apply(_ change: ConnectorChange) async {
+        await run {
+            connector = try await client.updateConnector(connector.id, change: change)
+            // Keep typed text when only the switch changed.
+            for key in change.values.keys {
+                drafts[key] = nil
+            }
+        }
+    }
+
+    private func disconnect() async {
+        await run {
+            connector = try await client.disconnectConnector(connector.id)
+        }
+    }
+
+    private func reload() async {
+        await run {
+            let all = try await client.fetchConnectors()
+            connector = all.first { $0.id == connector.id } ?? connector
+        }
+    }
+
+    private func run(_ action: () async throws -> Void) async {
+        isSaving = true
+        defer { isSaving = false }
+        do {
+            try await action()
+            errorText = nil
+        } catch {
+            errorText = error.localizedDescription
+        }
+    }
+}

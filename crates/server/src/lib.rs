@@ -4,6 +4,7 @@ pub mod api;
 pub mod claude_connect;
 pub mod codex_connect;
 pub mod config;
+pub mod connectors;
 pub mod health;
 pub mod mail;
 pub mod mail_api;

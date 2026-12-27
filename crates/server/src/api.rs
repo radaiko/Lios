@@ -4,7 +4,7 @@ use std::time::Duration;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use std::collections::BTreeMap;
 
@@ -15,6 +15,10 @@ use serde_json::{json, Value};
 
 use crate::claude_connect::{ClaudeConnectManager, FLOW_TIMEOUT_SECONDS};
 use crate::codex_connect::{CodexConnectManager, ConnectStatus};
+use crate::connectors::{
+    descriptor, Change, Descriptor, FieldKind, Registry, UpdateError, APPLE_HEALTH, CONNECTORS,
+    LITELLM,
+};
 use crate::mail::MailService;
 use crate::mail_api;
 use crate::store::{SnapshotRow, Store};
@@ -34,6 +38,7 @@ pub struct AppState {
     pub claude_connect: Option<Arc<ClaudeConnectManager>>,
     pub claude_connector: Option<Arc<lios_connectors::ClaudeConnector>>,
     pub mail: Option<Arc<MailService>>,
+    pub registry: Option<Arc<Registry>>,
 }
 
 impl AppState {
@@ -49,6 +54,7 @@ impl AppState {
             claude_connect: None,
             claude_connector: None,
             mail: None,
+            registry: None,
         }
     }
 
@@ -77,6 +83,15 @@ impl AppState {
         self
     }
 
+    pub fn with_registry(mut self, registry: Arc<Registry>) -> Self {
+        self.registry = Some(registry);
+        self
+    }
+
+    fn is_enabled(&self, id: &str) -> bool {
+        self.registry.as_ref().is_none_or(|r| r.is_enabled(id))
+    }
+
     pub fn with_codex_connector(mut self, connector: Arc<lios_connectors::CodexConnector>) -> Self {
         self.codex_connector = Some(connector);
         self
@@ -101,6 +116,9 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/mail/opened", post(mail_api::opened))
         .route("/v1/mail/read", post(mail_api::mark_read))
         .route("/v1/mail/bucket", post(mail_api::correct_bucket))
+        .route("/v1/connectors", get(connectors_list))
+        .route("/v1/connectors/{id}", put(connector_update))
+        .route("/v1/connectors/{id}/disconnect", post(connector_disconnect))
         .with_state(state)
 }
 
@@ -162,7 +180,9 @@ async fn codex_connect_poll(
         ConnectStatus::Connected => {
             // Store a fresh Codex snapshot before reporting success, so the app's
             // reload right after the login does not still see "not connected".
-            if let Some(connector) = &state.codex_connector {
+            if state.registry.is_some() {
+                refresh(&state, "codex").await;
+            } else if let Some(connector) = &state.codex_connector {
                 crate::scheduler::run_connector(
                     &state.store,
                     connector.as_ref(),
@@ -247,7 +267,11 @@ async fn claude_connect_code(
         Some(Err(e)) => Json(json!({ "status": "failed", "error": e.message })).into_response(),
         Some(Ok(())) => {
             // Store a fresh snapshot first, so the app's reload shows the new values.
-            if let Some(connector) = &state.claude_connector {
+            if let Some(connector) = state
+                .claude_connector
+                .as_ref()
+                .filter(|_| state.is_enabled("claude"))
+            {
                 crate::scheduler::run_connector(
                     &state.store,
                     connector.as_ref(),
@@ -276,6 +300,10 @@ async fn upload(
             Json(json!({ "error": format!("unknown upload kind: {kind}") })),
         )
             .into_response();
+    }
+    // Refused, so the phone keeps its sync position and sends these once it is on again.
+    if !state.is_enabled(APPLE_HEALTH) {
+        return error_response(StatusCode::CONFLICT, "Apple Health is turned off");
     }
     let upload = match crate::health::validate_upload(&kind, &body) {
         Ok(items) => items,
@@ -307,13 +335,226 @@ async fn health_latest(State(state): State<AppState>, headers: HeaderMap) -> Res
         return resp;
     }
     match crate::health::build_latest(&state.store, Utc::now(), state.stale_after, state.tz) {
-        Ok(body) => Json(body).into_response(),
+        Ok(mut body) => {
+            if !state.is_enabled(APPLE_HEALTH) {
+                // The stored measurements stay; they are just not shown.
+                body["status"] = json!("disabled");
+                body["latest"] = Value::Null;
+                body["changes"] = Value::Null;
+                body["trend"] = json!([]);
+            }
+            Json(body).into_response()
+        }
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": format!("store error: {e}") })),
         )
             .into_response(),
     }
+}
+
+/// Fetch one connector now, so a change shows up without waiting for the scheduler.
+async fn refresh(state: &AppState, id: &str) {
+    if let Some(connector) = state.registry.as_ref().and_then(|r| r.build(id)) {
+        crate::scheduler::run_connector(&state.store, connector.as_ref(), &state.http, Utc::now())
+            .await;
+    }
+}
+
+fn error_response(status: StatusCode, message: impl Into<String>) -> Response {
+    (status, Json(json!({ "error": message.into() }))).into_response()
+}
+
+/// The registry and the named connector, for an authorized request.
+fn settings_target(
+    state: &AppState,
+    headers: &HeaderMap,
+    id: &str,
+) -> Result<(Arc<Registry>, &'static Descriptor), Response> {
+    authorize(state, headers)?;
+    let registry = state.registry.clone().ok_or_else(|| {
+        error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "connector settings are not available",
+        )
+    })?;
+    let connector =
+        descriptor(id).ok_or_else(|| error_response(StatusCode::NOT_FOUND, "unknown connector"))?;
+    Ok((registry, connector))
+}
+
+/// One connector as the app sees it. Secret values are never included.
+async fn connector_json(
+    state: &AppState,
+    registry: &Registry,
+    connector: &Descriptor,
+) -> Result<Value, rusqlite::Error> {
+    let enabled = registry.is_enabled(connector.id);
+    let (status, error) = if !enabled {
+        (json!("disabled"), Value::Null)
+    } else if connector.id == APPLE_HEALTH {
+        let health =
+            crate::health::build_latest(&state.store, Utc::now(), state.stale_after, state.tz)?;
+        (health["status"].clone(), Value::Null)
+    } else if connector.id == LITELLM {
+        litellm_status(state, registry)?
+    } else {
+        let source = build_source(state, connector.id, Utc::now())?;
+        (source["status"].clone(), source["error"].clone())
+    };
+    let logged_in = match connector.id {
+        "claude" => registry.defaults().claude.cli().logged_in().await,
+        "codex" => Some(registry.defaults().codex_store.has_tokens()),
+        _ => None,
+    };
+    let fields: Vec<Value> = connector
+        .fields
+        .iter()
+        .map(|field| {
+            let (value, source) = registry.value(connector.id, field.key);
+            json!({
+                "key": field.key,
+                "label": field.label,
+                "kind": field.kind.as_str(),
+                "source": source.as_str(),
+                "value": value.filter(|_| field.kind != FieldKind::Secret),
+            })
+        })
+        .collect();
+    Ok(json!({
+        "id": connector.id,
+        "name": connector.name,
+        "group": connector.group,
+        "login": connector.login,
+        "enabled": enabled,
+        "status": status,
+        "error": error,
+        "logged_in": logged_in,
+        "fields": fields,
+    }))
+}
+
+/// LiteLLM has no snapshots of its own: a problem shows up in the latest Codex one.
+fn litellm_status(
+    state: &AppState,
+    registry: &Registry,
+) -> Result<(Value, Value), rusqlite::Error> {
+    if registry.litellm().is_none() {
+        return Ok((json!("not_connected"), json!("URL and API key are needed")));
+    }
+    let problem = state
+        .store
+        .latest_attempt("codex")?
+        .and_then(|row| row.values)
+        .and_then(|values| {
+            values
+                .details
+                .into_iter()
+                .find(|line| line.starts_with("Traffic counts unavailable"))
+        });
+    Ok(match problem {
+        Some(problem) => (json!("failed"), json!(problem)),
+        None => (json!("configured"), Value::Null),
+    })
+}
+
+async fn connector_response(
+    state: &AppState,
+    registry: &Registry,
+    connector: &Descriptor,
+) -> Response {
+    match connector_json(state, registry, connector).await {
+        Ok(body) => Json(body).into_response(),
+        Err(e) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("store error: {e}"),
+        ),
+    }
+}
+
+async fn connectors_list(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(resp) = authorize(&state, &headers) {
+        return resp;
+    }
+    let Some(registry) = &state.registry else {
+        return error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "connector settings are not available",
+        );
+    };
+    let mut connectors = Vec::new();
+    for connector in &CONNECTORS {
+        match connector_json(&state, registry, connector).await {
+            Ok(body) => connectors.push(body),
+            Err(e) => {
+                return error_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("store error: {e}"),
+                )
+            }
+        }
+    }
+    Json(json!({ "connectors": connectors })).into_response()
+}
+
+async fn connector_update(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: String,
+) -> Response {
+    let (registry, connector) = match settings_target(&state, &headers, &id) {
+        Ok(target) => target,
+        Err(resp) => return resp,
+    };
+    // Parsed by hand: the default rejection message can quote a submitted secret.
+    let Ok(change) = serde_json::from_str::<Change>(&body) else {
+        return error_response(StatusCode::BAD_REQUEST, "invalid settings request");
+    };
+    match registry.update(connector, change) {
+        Ok(()) => {}
+        Err(UpdateError::Invalid(message)) => {
+            return error_response(StatusCode::BAD_REQUEST, message)
+        }
+        Err(UpdateError::Save(e)) => {
+            tracing::warn!(error = %e, "failed to save connector settings");
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "the settings could not be saved",
+            );
+        }
+    }
+    let fetched_with = if connector.id == LITELLM {
+        "codex"
+    } else {
+        connector.id
+    };
+    refresh(&state, fetched_with).await;
+    connector_response(&state, &registry, connector).await
+}
+
+async fn connector_disconnect(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    let (registry, connector) = match settings_target(&state, &headers, &id) {
+        Ok(target) => target,
+        Err(resp) => return resp,
+    };
+    match connector.id {
+        "claude" => {
+            if let Err(e) = registry.defaults().claude.cli().logout().await {
+                return error_response(StatusCode::BAD_GATEWAY, e.message);
+            }
+        }
+        "codex" => registry.defaults().codex_store.clear_tokens().await,
+        _ => {
+            return error_response(StatusCode::BAD_REQUEST, "this connector has no login");
+        }
+    }
+    refresh(&state, connector.id).await;
+    connector_response(&state, &registry, connector).await
 }
 
 /// Constant-time comparison of the presented bearer token with the configured one.
@@ -363,6 +604,10 @@ async fn latest(State(state): State<AppState>, headers: HeaderMap) -> Response {
 pub fn build_latest(state: &AppState, now: DateTime<Utc>) -> Result<Value, rusqlite::Error> {
     let mut sources = Vec::new();
     for provider in PROVIDERS {
+        // A connector turned off in the app is not a data source; its history stays.
+        if !state.is_enabled(provider) {
+            continue;
+        }
         sources.push(build_source(state, provider, now)?);
     }
     Ok(json!({

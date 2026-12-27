@@ -175,7 +175,8 @@ retry/backoff; the item records `pending` / `done` / `failed` so the app can sho
 
 | Concern | Owner |
 |---|---|
-| Login/API keys/tokens | server configuration / secret store. Connectors never see secrets from disk. |
+| Login/API keys/tokens | server configuration / secret store, overridable in the app (server-side settings file, mode 0600, secrets write-only). Connectors never see secrets from disk. |
+| Connector on/off | app Settings → Connectors, stored in the same file; applies without a restart. Every data source is listed there with its area, including phone uploads (Apple Health) |
 | Scheduling, retries, timeouts | core scheduler (15 min, per-connector cap) |
 | Outbound HTTP | host-proxied: credential injection, allowlist |
 | Storage, dedup, history | core store; history is append-only |
@@ -279,6 +280,9 @@ server's environment (`LIOS_APP_TOKEN`). Every request except `/healthz` needs
 `Authorization: Bearer <token>`.
 
 - `GET /healthz`
+- `GET /v1/connectors`, `PUT /v1/connectors/{id}`, `POST /v1/connectors/{id}/disconnect`
+  — list, turn on/off, change and sign out connectors. Disabled connectors are not
+  fetched and are omitted from `/v1/ai-usage/latest`.
 - `GET /v1/ai-usage/latest` — for every provider: `status`, `fetched_at`,
   `last_attempt_at`, `error`, `values` (windows, balance, spend, per-day series),
   `derived` (OpenRouter account spend today/month with baseline and approximate flag
