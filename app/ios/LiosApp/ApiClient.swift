@@ -33,7 +33,7 @@ struct LiosConfig {
 }
 
 struct ApiClient {
-    private func request(path: String, method: String) throws -> URLRequest {
+    func request(path: String, method: String) throws -> URLRequest {
         let base = LiosConfig.serverUrl.trimmingCharacters(in: .whitespacesAndNewlines)
         let token = LiosConfig.token.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !base.isEmpty, !token.isEmpty, let url = URL(string: base + path) else {
@@ -47,7 +47,7 @@ struct ApiClient {
         return request
     }
 
-    private func data(for request: URLRequest) async throws -> Data {
+    func data(for request: URLRequest) async throws -> Data {
         let (data, response) = try await URLSession.shared.data(for: request)
         guard let http = response as? HTTPURLResponse else {
             throw ApiError.invalidResponse

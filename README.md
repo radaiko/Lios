@@ -22,7 +22,7 @@ Requirements and design live in [docs/requirements.md](docs/requirements.md) and
 Workspace: `crates/connector-sdk` (connector trait), `crates/connectors` (OpenRouter,
 Claude through Claude Code, Codex with its own OAuth login and optional LiteLLM traffic counts),
 `crates/server` (append-only SQLite history, 15-minute scheduler, bearer-token JSON
-API, phone uploads and health endpoints).
+API, mail sync, phone uploads and health endpoints).
 
 ```sh
 cargo test
@@ -49,6 +49,11 @@ Environment variables:
 | `LIOS_CODEX_USAGE_URL` | no | `https://chatgpt.com/backend-api/wham/usage` | Codex usage endpoint override (fixture/E2E runs) |
 | `LITELLM_BASE_URL` | no | — | LiteLLM proxy base URL; with `LITELLM_API_KEY`, per-day request/token counts are kept in history only (not shown in the Codex UI) |
 | `LITELLM_API_KEY` | no | — | dedicated key allowed to read `GET /user/daily/activity` |
+| `LIOS_MAIL_ACCOUNTS` | for Mail | — | comma list of account names on the mail MCP server; one activation (`mail:<account>`) each |
+| `MAIL_MCP_URL` | for Mail | — | mail MCP server (Streamable HTTP); `/mcp` is added to a URL without a path |
+| `MAIL_MCP_TOKEN` | for Mail | — | bearer token for it |
+| `LIOS_AI_KEY` | for Mail categories | — | LiteLLM key for mail classification (uses `LITELLM_BASE_URL`); limit it to the local model |
+| `LIOS_AI_MODEL` | no | `jarvis` | local model that classifies mail |
 
 Endpoints (all except `/healthz` require `Authorization: Bearer <LIOS_...>`):
 
@@ -78,6 +83,32 @@ Endpoints (all except `/healthz` require `Authorization: Bearer <LIOS_...>`):
   `status`: `pending` (nothing uploaded yet), `ok` (last upload within the stale
   window) or `stale` (last upload older than the stale window). Missing values stay
   `null`; the API never reports a missing measurement as 0.
+
+- `GET /v1/mail[?since=<time>]` — per account `status` (`ok`, `not_connected`, `stale`) with
+  `error_kind` and `reason`, `last_success_at` and counts per category of mail new since
+  `since` (default: when the Mail screen was last opened); total `counts`, `complete`,
+  `classifier` status and the newest 200 mails. Counts are `null`, never 0, when nothing was
+  ever fetched.
+- `POST /v1/mail/opened` — body `{"seen_until": "<generated_at of the shown list>"}`
+- `POST /v1/mail/read` — body `{"items": [{"account", "email_id"}]}`; queued, sent at the next
+  sync. Each mail's `read_state` is `unread`, `pending`, `read` or `failed`.
+- `POST /v1/mail/bucket` — body `{"account", "email_id", "bucket"}`; corrects a category and
+  remembers it for the sender
+
+### Mail
+
+Every snapshot interval the server reads new INBOX mail of each configured account from an
+[mcp-email-server](https://pypi.org/project/mcp-email-server/) endpoint (tested with 1.17.0),
+starting 7 days back. It uses four tools only: `list_available_accounts`,
+`list_emails_metadata`, `get_emails_content` and `mark_emails_as_read`; it cannot send, move,
+delete or draft. Each new mail is sorted by the local model into important, action needed,
+FYI or newsletter; a mail the model could not sort stays visible as unclassified and is
+retried.
+
+The database keeps, per mail, the account, id, subject, sender name and address, date, the
+first 200 characters of the text, category and read state — no body, HTML or attachments.
+Backups of the database therefore contain these. "Read" means marked through Lios; reading a
+mail elsewhere is not detected.
 
 ### Health data and backup
 
@@ -133,8 +164,8 @@ There is no Ingress: the service is reachable on the LAN/VPN only.
 ## App
 
 SwiftUI app in `app/ios` (xcodegen `project.yml`, bundle id `dev.radaiko.lios`).
-The app is organized as tabs: Daily (placeholder until that section is added), Health,
-AI Usage, and Settings. Set the server base URL and bearer token in the Settings
+The app is organized as tabs: Daily (placeholder until that section is added), Mail,
+Health, AI Usage, and Settings. Set the server base URL and bearer token in the Settings
 tab (saved automatically on the device).
 
 The Health tab reads body weight from Apple Health (HealthKit, read-only; the

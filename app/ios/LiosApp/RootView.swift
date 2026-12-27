@@ -2,6 +2,7 @@ import SwiftUI
 
 enum AppTab: Hashable {
     case daily
+    case mail
     case health
     case aiUsage
     case settings
@@ -18,6 +19,12 @@ struct RootTabView: View {
                     Label("Daily", systemImage: "sun.max")
                 }
                 .tag(AppTab.daily)
+
+            MailView()
+                .tabItem {
+                    Label("Mail", systemImage: "envelope")
+                }
+                .tag(AppTab.mail)
 
             HealthView(model: healthModel)
                 .tabItem {
@@ -45,9 +52,10 @@ struct RootTabView: View {
 
     private static func initialTab() -> AppTab {
         #if DEBUG
-        // Lets simulator runs and UI checks open a specific tab: -liosTab daily|health|aiUsage|settings.
+        // Lets simulator runs and UI checks open a specific tab: -liosTab daily|mail|health|aiUsage|settings.
         switch UserDefaults.standard.string(forKey: "liosTab") {
         case "daily": return .daily
+        case "mail": return .mail
         case "health": return .health
         case "settings": return .settings
         default: return .aiUsage
@@ -62,9 +70,9 @@ struct DailyView: View {
     var body: some View {
         NavigationStack {
             VStack(alignment: .leading, spacing: 10) {
-                Text("Car, solar, finance, infrastructure and mail will appear here as those sections are added.")
+                Text("Car, solar, finance and infrastructure will appear here as those sections are added.")
                     .foregroundStyle(.secondary)
-                Text("AI Usage and Health are ready in their tabs.")
+                Text("Mail, AI Usage and Health are ready in their tabs.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
                 Spacer()

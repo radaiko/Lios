@@ -290,10 +290,28 @@ server's environment (`LIOS_APP_TOKEN`). Every request except `/healthz` needs
 - `POST /v1/uploads/health` and `GET /v1/health/latest` — phone health uploads and
   the Health tab payload (latest weight, changes today/7/30 days/longer, 30-day
   trend, `pending`/`ok`/`stale`).
+- `GET /v1/mail`, `POST /v1/mail/opened`, `POST /v1/mail/read`, `POST /v1/mail/bucket`
+  — see Mail below.
 - Later slices: `GET /v1/items?kind=…`, `POST /v1/items/{id}/read`, actions.
 
 The app shows `fetched_at` (when the values were fetched), `generated_at`, and turns a
 source visibly stale or failed instead of showing zero or hiding it.
+
+## Mail
+
+Built ahead of the generic item model: mail has its own tables (`mail_items`, `mail_sync`,
+`mail_corrections`, `mail_screen`), updated in place, not the append-only history. The MCP
+client is in the connector crate and can call tools only from there; the server core does the
+sync and classification. Classification goes straight to one local model through LiteLLM
+with fallbacks disabled; there is no `AiBackend` trait yet.
+
+- The `date` mail-server field is the sender's `Date` header, while `since`/`before` filter on
+  the provider's INTERNALDATE. So the cursor is the end of the last fully stored time window,
+  re-read with 24 h overlap; windows over 1000 mails are halved.
+- "New" means first stored after the Mail screen was last opened.
+- Mark-read requests are sent at the next sync, not at once. A failed or unclear result is
+  `failed` until the owner asks again.
+- A correction is stored per sender address and added to the prompt for later mail.
 
 ## AI: processors and backends
 
@@ -339,6 +357,6 @@ From requirements.md, still open:
 4. How the app authenticates to the server inside the VPN — this slice uses a bearer
    token from env; whether to add per-device tokens or mTLS later is open.
 5. Whether stale mail/calendar data is acceptable while an MCP server or Hermes is down.
-6. Whether the mail MCP server exposes stable ids, full body and a mark-read tool.
+6. Mail ids are IMAP UIDs: a mailbox whose UIDVALIDITY changes would reuse them.
 7. Hermes transport: HTTP API from the container or CLI/host bridge.
 8. Claude usage is read from `/usage` text, which a Claude Code update may change.

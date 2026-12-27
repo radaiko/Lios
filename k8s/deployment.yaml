@@ -76,6 +76,30 @@ spec:
                   name: lios-secret
                   key: LITELLM_API_KEY
                   optional: true
+            - name: MAIL_MCP_URL
+              valueFrom:
+                secretKeyRef:
+                  name: lios-secret
+                  key: MAIL_MCP_URL
+                  optional: true
+            - name: MAIL_MCP_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: lios-secret
+                  key: MAIL_MCP_TOKEN
+                  optional: true
+            - name: LIOS_MAIL_ACCOUNTS
+              valueFrom:
+                secretKeyRef:
+                  name: lios-secret
+                  key: LIOS_MAIL_ACCOUNTS
+                  optional: true
+            - name: LIOS_AI_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: lios-secret
+                  key: LIOS_AI_KEY
+                  optional: true
           volumeMounts:
             - name: data
               mountPath: /data

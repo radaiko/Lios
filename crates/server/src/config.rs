@@ -4,8 +4,11 @@ use chrono_tz::Tz;
 use lios_connector_sdk::Connector;
 use lios_connectors::{
     ClaudeCli, ClaudeConnector, CodexAuthStore, CodexConnector, CodexEndpoints,
-    LiteLlmCodexConnector, OpenRouterConnector,
+    LiteLlmCodexConnector, MailEndpoint, OpenRouterConnector,
 };
+
+use crate::mail::MailSettings;
+use crate::mail_classify::Classifier;
 
 pub const DEFAULT_BIND: &str = "0.0.0.0:8080";
 pub const DEFAULT_DB_PATH: &str = "/data/lios.db";
@@ -28,6 +31,7 @@ pub struct Config {
     pub claude: ClaudeConnector,
     pub codex: CodexConnector,
     pub codex_endpoints: CodexEndpoints,
+    pub mail: MailSettings,
 }
 
 pub struct ParsedEnv {
@@ -49,6 +53,18 @@ fn env_u64(name: &str, default: u64) -> Result<u64, String> {
             .parse::<u64>()
             .map_err(|_| format!("{name} must be a positive integer, got {raw:?}")),
     }
+}
+
+/// Comma-separated account names; blanks and repeats are dropped.
+fn parse_mail_accounts(raw: Option<String>) -> Vec<String> {
+    let mut accounts: Vec<String> = Vec::new();
+    for name in raw.as_deref().unwrap_or("").split(',') {
+        let name = name.trim();
+        if !name.is_empty() && !accounts.iter().any(|a| a == name) {
+            accounts.push(name.to_string());
+        }
+    }
+    accounts
 }
 
 impl Config {
@@ -129,6 +145,32 @@ impl Config {
             );
         }
 
+        let mail = MailSettings {
+            accounts: parse_mail_accounts(env_nonempty("LIOS_MAIL_ACCOUNTS")),
+            endpoint: MailEndpoint::new(
+                env_nonempty("MAIL_MCP_URL"),
+                env_nonempty("MAIL_MCP_TOKEN"),
+            ),
+            classifier: Classifier::new(
+                env_nonempty("LITELLM_BASE_URL"),
+                env_nonempty("LIOS_AI_KEY"),
+                env_nonempty("LIOS_AI_MODEL"),
+            ),
+        };
+        if !mail.accounts.is_empty() {
+            if mail.endpoint.is_none() {
+                warnings.push(
+                    "Mail not connected: MAIL_MCP_URL / MAIL_MCP_TOKEN is not set".to_string(),
+                );
+            }
+            if mail.classifier.is_none() {
+                warnings.push(
+                    "Mail stays unclassified: LITELLM_BASE_URL / LIOS_AI_KEY is not set"
+                        .to_string(),
+                );
+            }
+        }
+
         Ok(ParsedEnv {
             config: Config {
                 bind,
@@ -141,6 +183,7 @@ impl Config {
                 claude,
                 codex,
                 codex_endpoints,
+                mail,
             },
             warnings,
         })

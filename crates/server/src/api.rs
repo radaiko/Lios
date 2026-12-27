@@ -15,6 +15,8 @@ use serde_json::{json, Value};
 
 use crate::claude_connect::{ClaudeConnectManager, FLOW_TIMEOUT_SECONDS};
 use crate::codex_connect::{CodexConnectManager, ConnectStatus};
+use crate::mail::MailService;
+use crate::mail_api;
 use crate::store::{SnapshotRow, Store};
 
 pub const PROVIDERS: [&str; 3] = ["openrouter", "claude", "codex"];
@@ -31,6 +33,7 @@ pub struct AppState {
     pub codex_connector: Option<Arc<lios_connectors::CodexConnector>>,
     pub claude_connect: Option<Arc<ClaudeConnectManager>>,
     pub claude_connector: Option<Arc<lios_connectors::ClaudeConnector>>,
+    pub mail: Option<Arc<MailService>>,
 }
 
 impl AppState {
@@ -45,6 +48,7 @@ impl AppState {
             codex_connector: None,
             claude_connect: None,
             claude_connector: None,
+            mail: None,
         }
     }
 
@@ -68,6 +72,11 @@ impl AppState {
         self
     }
 
+    pub fn with_mail(mut self, mail: Arc<MailService>) -> Self {
+        self.mail = Some(mail);
+        self
+    }
+
     pub fn with_codex_connector(mut self, connector: Arc<lios_connectors::CodexConnector>) -> Self {
         self.codex_connector = Some(connector);
         self
@@ -88,6 +97,10 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/v1/uploads/{kind}", post(upload))
         .route("/v1/health/latest", get(health_latest))
+        .route("/v1/mail", get(mail_api::get_mail))
+        .route("/v1/mail/opened", post(mail_api::opened))
+        .route("/v1/mail/read", post(mail_api::mark_read))
+        .route("/v1/mail/bucket", post(mail_api::correct_bucket))
         .with_state(state)
 }
 
@@ -317,7 +330,7 @@ fn token_matches(presented: &str, expected: &str) -> bool {
     diff == 0 && !expected.is_empty()
 }
 
-fn authorize(state: &AppState, headers: &HeaderMap) -> Result<(), Response> {
+pub(crate) fn authorize(state: &AppState, headers: &HeaderMap) -> Result<(), Response> {
     let presented = headers
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
