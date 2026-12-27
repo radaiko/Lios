@@ -42,15 +42,11 @@ struct AIUsageView: View {
                 }
 
                 if let response = model.response {
-                    Section {
-                        HStack {
-                            Text("Updated")
-                            Spacer()
-                            Text(dateText(response.generatedAt))
+                    if response.sources.isEmpty {
+                        Section {
+                            Text("No sources reported.")
                                 .foregroundStyle(.secondary)
                         }
-                    } footer: {
-                        Text("Stale after \(staleLimitText(response.staleAfterSeconds)). Pull down to refresh.")
                     }
 
                     ForEach(response.sources) { source in
@@ -67,7 +63,7 @@ struct AIUsageView: View {
                     }
                 }
             }
-            .navigationTitle("AI Usage")
+            .toolbar(.hidden, for: .navigationBar)
             .refreshable {
                 await model.load()
             }
@@ -145,7 +141,6 @@ struct SettingsView: View {
                     Text("Saved automatically on this device. Use the LAN or VPN address of your Lios server.")
                 }
             }
-            .navigationTitle("Settings")
         }
     }
 }
@@ -159,30 +154,25 @@ struct SourceSection: View {
 
     var body: some View {
         Section {
-            HStack {
+            HStack(alignment: .firstTextBaseline) {
                 Text(source.displayName)
                     .font(.headline)
                 Spacer()
-                StatusBadge(status: status)
-            }
-
-            if let fetchedAt = source.fetchedAt {
-                HStack {
-                    Text(status == "failed" || status == "stale" || (status == "not_connected" && source.values != nil) ? "Last good values from" : "Fetched")
-                    Spacer()
-                    Text(fetchedAt.formatted(date: .abbreviated, time: .shortened))
-                        .foregroundStyle(.secondary)
+                VStack(alignment: .trailing, spacing: 3) {
+                    if let fetchedAt = source.fetchedAt {
+                        Text(fetchedTimeText(source: source, fetchedAt: fetchedAt))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    StatusBadge(status: status)
                 }
             }
 
             if status == "failed" || status == "stale" {
                 if let attempt = source.lastAttemptAt {
-                    HStack {
-                        Text("Last attempt")
-                        Spacer()
-                        Text(attempt.formatted(date: .abbreviated, time: .shortened))
-                            .foregroundStyle(.secondary)
-                    }
+                    Text("Last attempt \(attempt.formatted(date: .abbreviated, time: .shortened))")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
                 if let error = source.error {
                     Text(error)
@@ -223,6 +213,13 @@ struct SourceSection: View {
                     .foregroundStyle(.secondary)
             }
         }
+    }
+
+    private func fetchedTimeText(source: Source, fetchedAt: Date) -> String {
+        let prefix = status == "failed" || status == "stale" || (status == "not_connected" && source.values != nil)
+            ? "Last good "
+            : ""
+        return prefix + fetchedAt.formatted(date: .abbreviated, time: .shortened)
     }
 }
 
@@ -444,6 +441,7 @@ struct ClaudeConnectView: View {
             }
             .padding()
             .navigationTitle("Connect Claude")
+            .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Close") { dismiss() }
@@ -537,6 +535,7 @@ struct CodexConnectView: View {
             }
             .padding()
             .navigationTitle("Connect Codex")
+            .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Close") { dismiss() }
