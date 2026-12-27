@@ -358,7 +358,7 @@ enum LiosJSON {
 struct ConnectorField: Decodable, Identifiable {
     let key: String
     let label: String
-    /// "secret" (write-only) or "url".
+    /// "secret" (write-only), "url" or "text".
     let kind: String
     /// Where the value comes from: "app", "server" or "unset".
     let source: String
@@ -377,11 +377,24 @@ struct ConnectorInfo: Decodable, Identifiable {
     let error: String?
     let loggedIn: Bool?
     let fields: [ConnectorField]
+    /// Mail only.
+    let accounts: [ConnectorAccount]?
 
     enum CodingKeys: String, CodingKey {
-        case id, name, group, login, enabled, status, error, fields
+        case id, name, group, login, enabled, status, error, fields, accounts
         case loggedIn = "logged_in"
     }
+}
+
+struct ConnectorAccount: Decodable, Identifiable {
+    let name: String
+    let enabled: Bool
+    /// "server" or "app".
+    let source: String
+    let status: String
+    let error: String?
+
+    var id: String { name }
 }
 
 struct ConnectorList: Decodable {
@@ -392,4 +405,6 @@ struct ConnectorList: Decodable {
 struct ConnectorChange: Encodable {
     var enabled: Bool?
     var values: [String: String?] = [:]
+    /// Mail only: true adds or switches on, false switches off, nil removes.
+    var accounts: [String: Bool?] = [:]
 }

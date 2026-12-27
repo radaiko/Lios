@@ -1,0 +1,20 @@
+{
+  "result": [
+    {
+      "account_name": "alpha",
+      "account_type": "email",
+      "description": "invented account",
+      "email_address": "owner@example.test",
+      "can_receive": true,
+      "can_send": false
+    },
+    {
+      "account_name": "beta",
+      "account_type": "email",
+      "description": "invented account",
+      "email_address": "owner@example.invalid",
+      "can_receive": true,
+      "can_send": false
+    }
+  ]
+}

@@ -1,0 +1,38 @@
+[
+  {
+    "email_id": "101",
+    "message_id": "<101@example.test>",
+    "subject": "Invoice 1001 due Friday",
+    "sender": "Ada Example <ada@example.test>",
+    "recipients": ["owner@example.test"],
+    "attachments": [],
+    "provider_keywords": [],
+    "semantic_tags": [],
+    "age_hours": 1,
+    "body": "Please pay invoice 1001 by Friday."
+  },
+  {
+    "email_id": "102",
+    "message_id": null,
+    "subject": "This week in gardening",
+    "sender": "Example Weekly <news@example.test>",
+    "recipients": ["owner@example.test"],
+    "attachments": [],
+    "provider_keywords": [],
+    "semantic_tags": [],
+    "age_hours": 2,
+    "body": "Ten tips for the winter garden. Unsubscribe at the bottom."
+  },
+  {
+    "email_id": "90",
+    "message_id": null,
+    "subject": "Old message",
+    "sender": "old@example.test",
+    "recipients": ["owner@example.test"],
+    "attachments": [],
+    "provider_keywords": [],
+    "semantic_tags": [],
+    "age_hours": 720,
+    "body": "From long ago."
+  }
+]

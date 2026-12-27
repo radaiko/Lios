@@ -34,7 +34,7 @@ pub struct HealthMeasurement {
 }
 
 pub struct Store {
-    conn: Mutex<Connection>,
+    pub(crate) conn: Mutex<Connection>,
 }
 
 const SCHEMA: &str = r#"
@@ -100,6 +100,7 @@ impl Store {
 
     fn init(conn: Connection) -> Result<Self, rusqlite::Error> {
         conn.execute_batch(SCHEMA)?;
+        conn.execute_batch(crate::mail_store::SCHEMA)?;
         Ok(Self {
             conn: Mutex::new(conn),
         })

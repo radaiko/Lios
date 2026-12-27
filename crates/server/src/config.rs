@@ -47,6 +47,18 @@ fn env_u64(name: &str, default: u64) -> Result<u64, String> {
     }
 }
 
+/// Comma-separated account names; blanks and repeats are dropped.
+fn parse_mail_accounts(raw: Option<String>) -> Vec<String> {
+    let mut accounts: Vec<String> = Vec::new();
+    for name in raw.as_deref().unwrap_or("").split(',') {
+        let name = name.trim();
+        if !name.is_empty() && !accounts.iter().any(|a| a == name) {
+            accounts.push(name.to_string());
+        }
+    }
+    accounts
+}
+
 impl Config {
     /// Build the configuration from the process environment.
     pub fn from_env() -> Result<ParsedEnv, String> {
@@ -99,6 +111,12 @@ impl Config {
             claude: ClaudeConnector::new(ClaudeCli::new(claude_bin, claude_config_dir)),
             codex_store: CodexAuthStore::new(codex_auth_path),
             codex_endpoints,
+            mail_url: env_nonempty("MAIL_MCP_URL"),
+            mail_token: env_nonempty("MAIL_MCP_TOKEN"),
+            mail_accounts: parse_mail_accounts(env_nonempty("LIOS_MAIL_ACCOUNTS")),
+            mail_ai_base_url: env_nonempty("LITELLM_BASE_URL"),
+            mail_ai_key: env_nonempty("LIOS_AI_KEY"),
+            mail_ai_model: env_nonempty("LIOS_AI_MODEL"),
         };
 
         Ok(ParsedEnv {

@@ -5,6 +5,7 @@ use lios_server::claude_connect::ClaudeConnectManager;
 use lios_server::codex_connect::CodexConnectManager;
 use lios_server::config::Config;
 use lios_server::connectors::{Registry, CONNECTORS};
+use lios_server::mail::MailService;
 use lios_server::scheduler;
 use lios_server::store::Store;
 use tracing::{error, info, warn};
@@ -91,10 +92,27 @@ async fn main() {
         config.snapshot_interval,
     ));
 
+    let mail_settings = registry.mail();
+    if !mail_settings.accounts.is_empty() {
+        if mail_settings.endpoint.is_none() {
+            warn!("Mail not connected: the mail server URL or token is not set");
+        }
+        if mail_settings.classifier.is_none() {
+            warn!("Mail stays unclassified: LITELLM_BASE_URL or the model key is not set");
+        }
+    }
+    let mail = Arc::new(MailService::new(
+        registry.clone(),
+        store.clone(),
+        http.clone(),
+    ));
+    tokio::spawn(mail.clone().run_loop(config.snapshot_interval));
+
     let state = AppState::new(store, config.app_token, config.stale_after, config.tz)
         .with_codex_connect(codex_connect, http)
         .with_claude(claude_connect, Arc::new(defaults.claude.clone()))
-        .with_registry(registry);
+        .with_registry(registry)
+        .with_mail(mail);
     let app = router(state);
     let listener = match tokio::net::TcpListener::bind(&config.bind).await {
         Ok(l) => l,
