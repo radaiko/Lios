@@ -135,28 +135,17 @@ final class HealthModel: ObservableObject {
             }
             uploadErrorText = error.localizedDescription
         } catch {
-            uploadErrorText = error.localizedDescription
             if access == .checking {
                 access = .failed(error.localizedDescription)
+            } else {
+                uploadErrorText = error.localizedDescription
             }
         }
     }
 
     private func ensureAuthorization(_ type: HKQuantityType) async throws {
-        if store.authorizationStatus(for: type) == .sharingDenied {
-            throw HealthSyncError.denied
-        }
-        let shouldRequest = try await withCheckedThrowingContinuation {
-            (continuation: CheckedContinuation<Bool, Error>) in
-            store.getRequestStatusForAuthorization(toShare: [], read: [type]) { status, error in
-                if let error {
-                    continuation.resume(throwing: error)
-                } else {
-                    continuation.resume(returning: status == .shouldRequest)
-                }
-            }
-        }
-        guard shouldRequest else { return }
+        // Asking again is harmless once access was decided; HealthKit only shows the
+        // prompt while the read status is still undetermined.
         let success = try await withCheckedThrowingContinuation {
             (continuation: CheckedContinuation<Bool, Error>) in
             store.requestAuthorization(toShare: [], read: [type]) { success, error in
