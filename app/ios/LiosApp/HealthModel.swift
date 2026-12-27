@@ -33,6 +33,7 @@ final class HealthModel: ObservableObject {
     @Published var response: HealthResponse?
     @Published var errorText: String?
     @Published var uploadErrorText: String?
+    @Published var activityErrorText: String?
     @Published var access: HealthAccessState = .checking
     @Published var isLoading = false
     @Published var isUploading = false
@@ -57,6 +58,13 @@ final class HealthModel: ObservableObject {
         HKObjectType.quantityType(forIdentifier: .bodyMass)
     }
 
+    private var stepType: HKQuantityType { HKQuantityType(.stepCount) }
+    private var sleepType: HKCategoryType { HKCategoryType(.sleepAnalysis) }
+
+    private var readTypes: Set<HKObjectType> {
+        [HKQuantityType(.bodyMass), stepType, sleepType]
+    }
+
     /// Upload new Apple Health weight samples and deletions, then load the server payload.
     func syncAndLoad() async {
         // Turned off in Settings: read and upload nothing. The sync anchor stays, so
@@ -65,6 +73,7 @@ final class HealthModel: ObservableObject {
             uploadErrorText = nil
         } else {
             await syncHealth()
+            await syncActivity()
         }
         await loadLatest()
     }
@@ -118,7 +127,7 @@ final class HealthModel: ObservableObject {
         uploadErrorText = nil
 
         do {
-            try await ensureAuthorization(type)
+            try await ensureAuthorization()
             let serverUrl = normalizedServerUrl()
             let anchor = loadAnchor(for: serverUrl)
             let result = try await anchoredQuery(type: type, anchor: anchor)
@@ -168,12 +177,127 @@ final class HealthModel: ObservableObject {
         }
     }
 
-    private func ensureAuthorization(_ type: HKQuantityType) async throws {
+    /// Steps and sleep of the last 35 days, replacing what the server holds for them.
+    /// Trackers rewrite these after the fact, so there is no anchor to follow.
+    private func syncActivity() async {
+        guard HKHealthStore.isHealthDataAvailable(), serverConfigured() else { return }
+        activityErrorText = nil
+        let calendar = Calendar.current
+        let today = calendar.startOfDay(for: Date())
+        guard let since = calendar.date(byAdding: .day, value: -35, to: today) else { return }
+        do {
+            try await ensureAuthorization()
+            try await uploadActivity(
+                try await hourlySteps(since: since),
+                metrics: ["steps"], since: since)
+            try await uploadActivity(
+                try await sleepSamples(since: since),
+                metrics: ["sleep_asleep", "sleep_core", "sleep_deep", "sleep_rem"], since: since)
+        } catch let error as HKError where error.code == .errorAuthorizationNotDetermined {
+            access = .notAnswered
+        } catch {
+            activityErrorText = error.localizedDescription
+        }
+    }
+
+    private func uploadActivity(
+        _ items: [HealthUploadItem],
+        metrics: [String],
+        since: Date
+    ) async throws {
+        // Nothing read can also mean no access: keep what the server has.
+        guard !items.isEmpty else { return }
+        var replace: HealthReplace? = HealthReplace(metrics: metrics, from: since)
+        for start in stride(from: 0, to: items.count, by: batchSize) {
+            let batch = Array(items[start..<min(start + batchSize, items.count)])
+            _ = try await client.uploadHealth(batch, deletedIds: [], replace: replace)
+            replace = nil
+        }
+    }
+
+    /// Hourly totals as Health computes them, so iPhone and Watch are not counted twice.
+    private func hourlySteps(since: Date) async throws -> [HealthUploadItem] {
+        try await withCheckedThrowingContinuation { continuation in
+            let query = HKStatisticsCollectionQuery(
+                quantityType: stepType,
+                quantitySamplePredicate: HKQuery.predicateForSamples(
+                    withStart: since, end: nil, options: .strictStartDate),
+                options: .cumulativeSum,
+                anchorDate: since,
+                intervalComponents: DateComponents(hour: 1)
+            )
+            query.initialResultsHandler = { _, collection, error in
+                if let error = error as? HKError, error.code == .errorNoData {
+                    continuation.resume(returning: [])
+                    return
+                }
+                if let error {
+                    continuation.resume(throwing: error)
+                    return
+                }
+                let items = (collection?.statistics() ?? []).compactMap { hour -> HealthUploadItem? in
+                    guard let sum = hour.sumQuantity() else { return nil }
+                    return HealthUploadItem(
+                        id: "steps-\(Int(hour.startDate.timeIntervalSince1970))",
+                        metric: "steps",
+                        value: sum.doubleValue(for: .count()).rounded(),
+                        unit: "count",
+                        measuredAt: hour.startDate
+                    )
+                }
+                continuation.resume(returning: items)
+            }
+            store.execute(query)
+        }
+    }
+
+    /// Time asleep only; time in bed and awake are not uploaded.
+    private func sleepSamples(since: Date) async throws -> [HealthUploadItem] {
+        try await withCheckedThrowingContinuation { continuation in
+            let query = HKSampleQuery(
+                sampleType: sleepType,
+                predicate: HKQuery.predicateForSamples(
+                    withStart: since, end: nil, options: .strictStartDate),
+                limit: HKObjectQueryNoLimit,
+                sortDescriptors: nil
+            ) { _, samples, error in
+                if let error {
+                    continuation.resume(throwing: error)
+                    return
+                }
+                let items = (samples as? [HKCategorySample] ?? []).compactMap {
+                    sample -> HealthUploadItem? in
+                    let metric: String
+                    switch HKCategoryValueSleepAnalysis(rawValue: sample.value) {
+                    case .asleepUnspecified: metric = "sleep_asleep"
+                    case .asleepCore: metric = "sleep_core"
+                    case .asleepDeep: metric = "sleep_deep"
+                    case .asleepREM: metric = "sleep_rem"
+                    default: return nil
+                    }
+                    let minutes = sample.endDate.timeIntervalSince(sample.startDate) / 60
+                    guard minutes > 0, minutes <= 1440 else { return nil }
+                    return HealthUploadItem(
+                        id: sample.uuid.uuidString,
+                        metric: metric,
+                        value: minutes,
+                        unit: "min",
+                        measuredAt: sample.startDate
+                    )
+                }
+                continuation.resume(returning: items)
+            }
+            store.execute(query)
+        }
+    }
+
+    private func ensureAuthorization() async throws {
         // Asking again is harmless once access was decided; HealthKit only shows the
         // prompt while the read status is still undetermined.
         let success = try await withCheckedThrowingContinuation {
             (continuation: CheckedContinuation<Bool, Error>) in
-            store.requestAuthorization(toShare: [], read: [type]) { success, error in
+            // All at once, so that there is one permission sheet.
+            store.requestAuthorization(toShare: [], read: readTypes) { success, error in
                 if let error {
                     continuation.resume(throwing: error)
                 } else {

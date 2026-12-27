@@ -97,7 +97,7 @@ struct HealthView: View {
         case .denied:
             Section {
                 Label(
-                    "Apple Health access is denied. Allow Lios to read weight in Settings.",
+                    "Apple Health access is denied. Allow Lios to read weight, steps and sleep in Settings.",
                     systemImage: "heart.slash.fill"
                 )
                 .foregroundStyle(.orange)
@@ -106,6 +106,7 @@ struct HealthView: View {
                 }
             }
         case .noData:
+            if model.response?.sleep == nil && model.response?.steps == nil && model.response?.latest == nil {
             Section {
                 Label(
                     "No weight data read from Apple Health. Access may be denied or no weight is recorded in Health.",
@@ -116,7 +117,8 @@ struct HealthView: View {
                     openSettings()
                 }
             } footer: {
-                Text("Lios only reads body weight from Apple Health. Grant read access under Settings → Health → Data Access & Devices → Lios.")
+                Text("Lios reads body weight, steps and sleep from Apple Health. Grant read access under Settings → Health → Data Access & Devices → Lios.")
+            }
             }
         case .failed(let message):
             Section {
@@ -132,13 +134,13 @@ struct HealthView: View {
             Section {
                 HStack(spacing: 8) {
                     ProgressView()
-                    Text("Uploading weight from Apple Health…")
+                    Text("Uploading from Apple Health…")
                         .foregroundStyle(.secondary)
                 }
             }
-        } else if let uploadErrorText = model.uploadErrorText {
+        } else if let error = model.uploadErrorText ?? model.activityErrorText {
             Section {
-                Label("Weight upload failed: \(uploadErrorText)", systemImage: "arrow.up.circle.badge.exclamationmark")
+                Label("Upload failed: \(error)", systemImage: "arrow.up.circle.badge.exclamationmark")
                     .foregroundStyle(.orange)
             }
         }
@@ -147,167 +149,29 @@ struct HealthView: View {
     @ViewBuilder
     private func serverSections(_ response: HealthResponse) -> some View {
         let status = model.effectiveStatus(response, at: clock)
-        if response.latest == nil {
+        let empty = response.latest == nil && response.sleep == nil && response.steps == nil
+        if empty {
             Section {
-                HStack {
-                    Text("Status")
-                    Spacer()
-                    StatusBadge(status: status)
-                }
-                Text("Pending: no weight measurement has been uploaded yet. Keep Lios open with the server reachable so it can upload weight from Apple Health.")
-                    .font(.footnote)
+                Text("Nothing has been uploaded from Apple Health yet. Keep Lios open with the server reachable.")
                     .foregroundStyle(.secondary)
             }
-        } else if let latest = response.latest {
-            Section {
-                HStack(alignment: .firstTextBaseline) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("\(healthFormatWeight(latest.value)) \(latest.unit)")
-                            .font(.system(size: 34, weight: .bold, design: .rounded))
-                            .monospacedDigit()
-                        Text("\(latest.measuredAt.formatted(date: .abbreviated, time: .shortened))\(checkedText())")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    StatusBadge(status: status)
-                }
-            } footer: {
-                statusFooter(response, status: status)
-            }
-
-            if let changes = response.changes {
-                Section {
-                    changeRow("Today", changes.today)
-                    changeRow("7 days", changes.sevenDays)
-                    changeRow("30 days", changes.thirtyDays)
-                    changeRow("Longer", changes.longer)
-                } header: {
-                    Text("Changes")
-                } footer: {
-                    Text("Today compares with the last measurement before today; 7 and 30 days compare with the last measurement at least that old; Longer compares with the earliest measurement.")
-                }
-            }
-
-            Section("30-day trend (\(response.unit))") {
-                if response.trend.isEmpty {
-                    Text("No measurements in the last 30 days.")
-                        .foregroundStyle(.secondary)
-                } else {
-                    HealthTrendChart(points: response.trend, unit: response.unit)
-                    if response.trend.count == 1 {
-                        Text("Only one measurement in the last 30 days; the trend line fills in with more.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-            }
-        }
-    }
-
-    /// Short note next to the latest measurement: when the phone last checked Apple Health.
-    private func checkedText() -> String {
-        guard let syncedAt = model.lastSyncAt, model.access == .available else { return "" }
-        return " · checked \(syncedAt.formatted(date: .omitted, time: .shortened))"
-    }
-
-    @ViewBuilder
-    private func statusFooter(_ response: HealthResponse, status: String) -> some View {
-        if status == "stale" {
-            Text("The last upload from the phone is older than the stale limit. Open Lios or pull down to upload weight again.")
-        } else if let uploaded = response.lastUploadedAt {
-            Text("Uploaded \(uploaded.formatted(date: .abbreviated, time: .shortened)). Stale after \(staleLimitText(response.staleAfterSeconds)). Weight is uploaded when the app opens and on pull to refresh.")
         } else {
-            Text("Stale after \(staleLimitText(response.staleAfterSeconds)). Weight is uploaded when the app opens and on pull to refresh.")
-        }
-    }
-
-    private func changeRow(_ label: String, _ change: HealthChange?) -> some View {
-        HStack {
-            Text(label)
-            Spacer()
-            if let change = change {
-                Text(signedWeight(change.delta, unit: change.to.unit))
-                    .monospacedDigit()
-            } else {
-                Text("No earlier measurement")
-                    .foregroundStyle(.secondary)
+            HeadlineSection(response: response, status: status)
+            if let sleep = response.sleep {
+                SleepSection(sleep: sleep)
+            }
+            if let steps = response.steps {
+                StepsSection(steps: steps)
+            }
+            if let latest = response.latest {
+                WeightSection(latest: latest, trend: response.weightTrend, points: response.trend)
             }
         }
-    }
-
-    private func signedWeight(_ delta: Double, unit: String) -> String {
-        let sign: String
-        if delta > 0 {
-            sign = "+"
-        } else if delta < 0 {
-            sign = "−"
-        } else {
-            sign = ""
-        }
-        return "\(sign)\(healthFormatWeight(abs(delta))) \(unit)"
-    }
-
-    private func staleLimitText(_ seconds: Int) -> String {
-        if seconds < 60 {
-            return seconds == 1 ? "1 second" : "\(seconds) seconds"
-        }
-        let minutes = seconds / 60
-        let rest = seconds % 60
-        let minuteText = minutes == 1 ? "1 minute" : "\(minutes) minutes"
-        if rest == 0 {
-            return minuteText
-        }
-        return "\(minuteText) \(rest) s"
     }
 
     private func openSettings() {
         if let url = URL(string: UIApplication.openSettingsURLString) {
             UIApplication.shared.open(url)
         }
-    }
-}
-
-struct HealthTrendChart: View {
-    let points: [HealthTrendPoint]
-    let unit: String
-
-    var body: some View {
-        let values = points.map(\.value)
-        let lowest = values.min() ?? 0
-        let highest = values.max() ?? 0
-        let padding = max((highest - lowest) * 0.15, 1.0)
-        Chart(points) { point in
-            LineMark(
-                x: .value("Date", point.measuredAt),
-                y: .value("Weight", point.value)
-            )
-            .interpolationMethod(.monotone)
-            .foregroundStyle(.pink)
-            PointMark(
-                x: .value("Date", point.measuredAt),
-                y: .value("Weight", point.value)
-            )
-            .foregroundStyle(.pink)
-        }
-        .chartYScale(domain: (lowest - padding)...(highest + padding))
-        .chartXAxis {
-            AxisMarks(values: .automatic(desiredCount: 4)) { value in
-                AxisGridLine()
-                AxisValueLabel(format: .dateTime.month(.abbreviated).day())
-            }
-        }
-        .chartYAxis {
-            AxisMarks(position: .leading) { value in
-                AxisGridLine()
-                AxisValueLabel {
-                    if let number = value.as(Double.self) {
-                        Text(healthFormatWeight(number))
-                    }
-                }
-            }
-        }
-        .frame(height: 200)
-        .accessibilityLabel("30-day weight trend in \(unit)")
     }
 }

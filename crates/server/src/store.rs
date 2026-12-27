@@ -332,10 +332,20 @@ impl Store {
         kind: &str,
         items: &[NewHealthMeasurement],
         deleted_ids: &[String],
+        replace: Option<&crate::health::Replace>,
         at: DateTime<Utc>,
     ) -> Result<usize, rusqlite::Error> {
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction()?;
+        if let Some(replace) = replace {
+            let mut stmt = tx.prepare(
+                "DELETE FROM health_measurements
+                 WHERE kind = ?1 AND metric = ?2 AND measured_at >= ?3",
+            )?;
+            for metric in &replace.metrics {
+                stmt.execute(params![kind, metric, replace.from.to_rfc3339()])?;
+            }
+        }
         upsert_health_tx(&tx, kind, items)?;
         let mut deleted = 0;
         {

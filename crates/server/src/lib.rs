@@ -6,6 +6,7 @@ pub mod codex_connect;
 pub mod config;
 pub mod connectors;
 pub mod health;
+pub mod health_insights;
 pub mod mail;
 pub mod mail_api;
 pub mod mail_classify;

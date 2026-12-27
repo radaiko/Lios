@@ -20,7 +20,7 @@ targets:
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: true
         NSLocalNetworkUsageDescription: Lios connects to your own self-hosted server on your LAN or VPN.
-        NSHealthShareUsageDescription: Lios reads body weight from Apple Health to show your weight trend.
+        NSHealthShareUsageDescription: Lios reads body weight, steps and sleep from Apple Health to compare today with your usual.
     entitlements:
       path: LiosApp.entitlements
       properties:

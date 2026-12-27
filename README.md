@@ -124,7 +124,7 @@ mail elsewhere is not detected.
 
 ### Health data and backup
 
-Phone-only weight arrives through `POST /v1/uploads/health`. Two tables hold it in
+Phone-only weight, steps and sleep arrive through `POST /v1/uploads/health`. Two tables hold it in
 the SQLite file:
 
 | Table | Contents |
@@ -190,15 +190,20 @@ The app is organized as tabs: Daily (placeholder until that section is added), M
 Health, AI Usage, and Settings. Set the server base URL and bearer token in the Settings
 tab (saved automatically on the device).
 
-The Health tab reads body weight from Apple Health (HealthKit, read-only; the
-`com.apple.developer.healthkit` entitlement and `NSHealthShareUsageDescription` are in
-`app/ios/project.yml`). On app open and on pull to refresh the app uploads weight
-samples in kg: the first time all history in batches of up to 5000 samples, later only
-samples newer than the stored high-water mark (re-uploading the latest sample when
-there is nothing new, which is idempotent). It shows the latest weight with its date
-and upload time, changes today / 7 days / 30 days / longer, and a 30-day trend chart.
-Health access denied or empty, upload errors, and the server's `pending` and `stale`
-states are shown explicitly; missing values are shown as "—", never 0.
+The Health tab reads body weight, steps and sleep from Apple Health (HealthKit,
+read-only; the `com.apple.developer.healthkit` entitlement and
+`NSHealthShareUsageDescription` are in `app/ios/project.yml`). It uploads on app open and
+on pull to refresh. Weight follows a HealthKit anchor: the first time all history, later
+only new and deleted samples. Steps (hourly totals, already de-duplicated by Health) and
+time asleep are sent for the last 35 days and replace what the server holds for that time.
+
+On top is the one thing worth saying about today: a short or long night, a quiet or active
+day, or a real move in weight, each against your own usual (the last 28 days), not a fixed
+goal. Below are bed and wake times of the last 14 nights with your usual ones, today's
+steps against your usual by the same time of day, and the weight smoothed over about a
+week with the single readings faded. There is no comparison before a week of data and no
+verdict when the last upload is stale; missing values are shown as "—", never 0. Days and
+nights follow the phone's timezone (`GET /v1/health/latest?tz=`).
 
 The AI Usage tab answers which of Claude and Codex to use. On top is a recommendation
 and a graph of both weekly limits: the horizontal axis is how far each one is through its

@@ -132,19 +132,24 @@ struct ApiClient {
     }
 
     func fetchHealthLatest() async throws -> HealthResponse {
-        let request = try request(path: "/v1/health/latest", method: "GET")
+        var request = try request(path: "/v1/health/latest", method: "GET")
+        if let url = request.url, var parts = URLComponents(url: url, resolvingAgainstBaseURL: false) {
+            parts.queryItems = [URLQueryItem(name: "tz", value: TimeZone.current.identifier)]
+            request.url = parts.url
+        }
         let data = try await data(for: request)
         return try LiosJSON.decoder().decode(HealthResponse.self, from: data)
     }
 
     func uploadHealth(
         _ measurements: [HealthUploadItem],
-        deletedIds: [String]
+        deletedIds: [String],
+        replace: HealthReplace? = nil
     ) async throws -> HealthUploadResponse {
         var request = try request(path: "/v1/uploads/health", method: "POST")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try LiosJSON.encoder().encode(
-            HealthUploadRequest(measurements: measurements, deletedIds: deletedIds)
+            HealthUploadRequest(measurements: measurements, deletedIds: deletedIds, replace: replace)
         )
         let data = try await data(for: request)
         return try LiosJSON.decoder().decode(HealthUploadResponse.self, from: data)
