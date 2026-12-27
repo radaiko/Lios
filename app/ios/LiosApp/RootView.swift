@@ -8,7 +8,7 @@ enum AppTab: Hashable {
 }
 
 struct RootTabView: View {
-    @State private var selectedTab: AppTab = .aiUsage
+    @State private var selectedTab: AppTab = Self.initialTab()
     @StateObject private var healthModel = HealthModel()
 
     var body: some View {
@@ -42,21 +42,36 @@ struct RootTabView: View {
             await healthModel.syncAndLoad()
         }
     }
+
+    private static func initialTab() -> AppTab {
+        #if DEBUG
+        // Lets simulator runs and UI checks open a specific tab: -liosTab daily|health|aiUsage|settings.
+        switch UserDefaults.standard.string(forKey: "liosTab") {
+        case "daily": return .daily
+        case "health": return .health
+        case "settings": return .settings
+        default: return .aiUsage
+        }
+        #else
+        return .aiUsage
+        #endif
+    }
 }
 
 struct DailyView: View {
     var body: some View {
         NavigationStack {
-            ContentUnavailableView {
-                Label("Daily overview", systemImage: "sun.max")
-            } description: {
+            VStack(alignment: .leading, spacing: 10) {
                 Text("Car, solar, finance, infrastructure and mail will appear here as those sections are added.")
-            } actions: {
-                Text("AI Usage is ready now in its own tab.")
+                    .foregroundStyle(.secondary)
+                Text("AI Usage and Health are ready in their tabs.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
+                Spacer()
             }
-            .navigationTitle("Daily")
+            .padding()
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .toolbar(.hidden, for: .navigationBar)
         }
     }
 }
