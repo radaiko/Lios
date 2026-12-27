@@ -251,6 +251,7 @@ fn environment(url: &str, accounts: &[&str]) -> ConnectorDefaults {
         mail_ai_base_url: value(url),
         mail_ai_key: value("ai-key"),
         mail_ai_model: None,
+        ha_instances: Vec::new(),
     }
 }
 

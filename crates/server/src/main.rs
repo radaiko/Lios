@@ -5,6 +5,7 @@ use lios_server::claude_connect::ClaudeConnectManager;
 use lios_server::codex_connect::CodexConnectManager;
 use lios_server::config::Config;
 use lios_server::connectors::{Registry, CONNECTORS};
+use lios_server::home::HomeService;
 use lios_server::mail::MailService;
 use lios_server::scheduler;
 use lios_server::store::Store;
@@ -108,11 +109,21 @@ async fn main() {
     ));
     tokio::spawn(mail.clone().run_loop(config.snapshot_interval));
 
+    let home = Arc::new(HomeService::new(
+        registry.clone(),
+        store.clone(),
+        http.clone(),
+        config.tz,
+        config.ha_sensor_stale,
+    ));
+    tokio::spawn(home.clone().run_loop(config.snapshot_interval));
+
     let state = AppState::new(store, config.app_token, config.stale_after, config.tz)
         .with_codex_connect(codex_connect, http)
         .with_claude(claude_connect, Arc::new(defaults.claude.clone()))
         .with_registry(registry)
-        .with_mail(mail);
+        .with_mail(mail)
+        .with_home(home);
     let app = router(state);
     let listener = match tokio::net::TcpListener::bind(&config.bind).await {
         Ok(l) => l,

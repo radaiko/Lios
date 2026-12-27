@@ -49,6 +49,7 @@ fn defaults(dir: &Path, openrouter_url: &str) -> ConnectorDefaults {
         mail_ai_base_url: None,
         mail_ai_key: None,
         mail_ai_model: None,
+        ha_instances: Vec::new(),
     }
 }
 

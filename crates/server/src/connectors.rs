@@ -10,6 +10,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use lios_connector_sdk::Connector;
+use lios_connectors::ha::{self, HaEndpoint};
 use lios_connectors::{
     ClaudeConnector, CodexAuthStore, CodexConnector, CodexEndpoints, LiteLlmCodexConnector,
     MailEndpoint, OpenRouterConnector,
@@ -22,6 +23,9 @@ use crate::mail_classify::{Classifier, DEFAULT_MODEL};
 const MAX_VALUE_LEN: usize = 4096;
 const MAX_ACCOUNT_LEN: usize = 128;
 const MAX_ACCOUNTS: usize = 50;
+const MAX_INSTANCES: usize = 10;
+const MAX_INSTANCE_LEN: usize = 32;
+const MAX_ENTITIES: usize = 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FieldKind {
@@ -63,10 +67,12 @@ pub const APPLE_HEALTH: &str = "apple_health";
 pub const LITELLM: &str = "litellm";
 /// Mail is synced per account by its own service, not as a usage source.
 pub const MAIL: &str = "mail";
+/// Home Assistant is read per instance by its own service and feeds Car and Solar.
+pub const HOME_ASSISTANT: &str = "homeassistant";
 
 /// Every connector the app can configure, whatever it feeds. For the fetched ones the id
 /// is also the history provider key.
-pub const CONNECTORS: [Descriptor; 6] = [
+pub const CONNECTORS: [Descriptor; 7] = [
     Descriptor {
         id: "openrouter",
         name: "OpenRouter",
@@ -125,6 +131,14 @@ pub const CONNECTORS: [Descriptor; 6] = [
         fields: &[],
     },
     Descriptor {
+        id: HOME_ASSISTANT,
+        name: "Home Assistant",
+        group: "Car and Solar",
+        login: false,
+        // Per instance: see `INSTANCE_FIELDS`.
+        fields: &[],
+    },
+    Descriptor {
         id: MAIL,
         name: "Mail",
         group: "Mail",
@@ -154,6 +168,28 @@ pub const CONNECTORS: [Descriptor; 6] = [
     },
 ];
 
+/// What every Home Assistant instance is configured with.
+pub const INSTANCE_FIELDS: [Field; 2] = [
+    Field {
+        key: "url",
+        label: "Home Assistant URL",
+        kind: FieldKind::Url,
+    },
+    Field {
+        key: "token",
+        label: "Long-lived access token",
+        kind: FieldKind::Secret,
+    },
+];
+
+/// An instance named by the server environment, with its defaults.
+#[derive(Clone)]
+pub struct InstanceDefault {
+    pub name: String,
+    pub url: Option<String>,
+    pub token: Option<String>,
+}
+
 pub fn descriptor(id: &str) -> Option<&'static Descriptor> {
     CONNECTORS.iter().find(|c| c.id == id)
 }
@@ -178,6 +214,8 @@ pub struct ConnectorDefaults {
     pub mail_ai_base_url: Option<String>,
     pub mail_ai_key: Option<String>,
     pub mail_ai_model: Option<String>,
+    /// `LIOS_HA_INSTANCES`, in order.
+    pub ha_instances: Vec<InstanceDefault>,
 }
 
 impl ConnectorDefaults {
@@ -204,6 +242,63 @@ struct Settings {
     values: BTreeMap<String, String>,
     /// Mail accounts changed in the app, on top of the server's list.
     accounts: BTreeMap<String, AccountSetting>,
+    /// Home Assistant instances changed or added in the app.
+    instances: BTreeMap<String, InstanceSetting>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default)]
+struct InstanceSetting {
+    enabled: bool,
+    /// Hides an instance the server configuration names.
+    removed: bool,
+    values: BTreeMap<String, String>,
+    roles: ha::Mapping,
+}
+
+impl Default for InstanceSetting {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            removed: false,
+            values: BTreeMap::new(),
+            roles: ha::Mapping::new(),
+        }
+    }
+}
+
+/// One configured Home Assistant instance. No `Debug`: it holds the token.
+#[derive(Clone)]
+pub struct Instance {
+    pub name: String,
+    pub enabled: bool,
+    /// Named by the server configuration, or added in the app.
+    pub source: Source,
+    pub url: (Option<String>, Source),
+    pub token: (Option<String>, Source),
+    pub roles: ha::Mapping,
+}
+
+impl Instance {
+    /// `None` when something is missing, or a server token would go to an address
+    /// chosen in the app.
+    pub fn endpoint(&self) -> Option<HaEndpoint> {
+        if self.url.1 == Source::App && self.token.1 == Source::Server {
+            return None;
+        }
+        HaEndpoint::new(self.url.0.clone(), self.token.0.clone())
+    }
+}
+
+/// A change to one instance from the app.
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct InstanceChange {
+    pub enabled: Option<bool>,
+    /// `url` and `token`; `null` removes the app's value.
+    pub values: BTreeMap<String, Option<String>>,
+    /// Role -> entity ids; an empty list unsets the role.
+    pub roles: BTreeMap<String, Vec<String>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -228,6 +323,7 @@ impl Default for Settings {
             enabled: true,
             values: BTreeMap::new(),
             accounts: BTreeMap::new(),
+            instances: BTreeMap::new(),
         }
     }
 }
@@ -242,6 +338,9 @@ pub struct Change {
     /// Mail only: `true` adds or switches on, `false` switches off, `null` removes.
     #[serde(default)]
     pub accounts: BTreeMap<String, Option<bool>>,
+    /// Home Assistant only: an object adds or changes an instance, `null` removes it.
+    #[serde(default)]
+    pub instances: BTreeMap<String, Option<InstanceChange>>,
 }
 
 #[derive(Debug)]
@@ -398,6 +497,46 @@ impl Registry {
         }
     }
 
+    /// The server's instances in their order, then those added in the app. Whether
+    /// Home Assistant as a whole is on is `is_enabled(HOME_ASSISTANT)`.
+    pub fn instances(&self) -> Vec<Instance> {
+        let changed = self.settings(HOME_ASSISTANT).instances;
+        let server = &self.defaults.ha_instances;
+        let added = changed
+            .keys()
+            .filter(|name| !server.iter().any(|d| d.name == **name));
+        server
+            .iter()
+            .map(|d| (&d.name, Some(d)))
+            .chain(added.map(|name| (name, None)))
+            .filter_map(|(name, default)| {
+                let setting = changed.get(name).cloned().unwrap_or_default();
+                if setting.removed {
+                    return None;
+                }
+                let value = |key: &str, server: Option<&String>| match setting.values.get(key) {
+                    Some(value) => (Some(value.clone()), Source::App),
+                    None => match server {
+                        Some(value) => (Some(value.clone()), Source::Server),
+                        None => (None, Source::Unset),
+                    },
+                };
+                Some(Instance {
+                    name: name.clone(),
+                    enabled: setting.enabled,
+                    source: if default.is_some() {
+                        Source::Server
+                    } else {
+                        Source::App
+                    },
+                    url: value("url", default.and_then(|d| d.url.as_ref())),
+                    token: value("token", default.and_then(|d| d.token.as_ref())),
+                    roles: setting.roles,
+                })
+            })
+            .collect()
+    }
+
     /// All enabled connectors.
     pub fn active(&self) -> Vec<Arc<dyn Connector>> {
         CONNECTORS.iter().filter_map(|c| self.build(c.id)).collect()
@@ -445,6 +584,16 @@ impl Registry {
         if entry.accounts.len() > MAX_ACCOUNTS {
             return Err(UpdateError::Invalid("too many mail accounts".to_string()));
         }
+        if !change.instances.is_empty() && connector.id != HOME_ASSISTANT {
+            return Err(UpdateError::Invalid(
+                "this connector has no instances".to_string(),
+            ));
+        }
+        for (name, change) in change.instances {
+            let name = validate_instance(&name).map_err(UpdateError::Invalid)?;
+            self.change_instance(entry, name, change)
+                .map_err(UpdateError::Invalid)?;
+        }
         // A server secret must not be sent to an address chosen in the app.
         let paired = match connector.id {
             LITELLM => Some((
@@ -467,6 +616,80 @@ impl Registry {
         }
         self.save(&next).map_err(UpdateError::Save)?;
         *all = next;
+        Ok(())
+    }
+
+    fn change_instance(
+        &self,
+        entry: &mut Settings,
+        name: String,
+        change: Option<InstanceChange>,
+    ) -> Result<(), String> {
+        let server = self.defaults.ha_instances.iter().find(|d| d.name == name);
+        let Some(change) = change else {
+            if server.is_some() {
+                // The app's values and mapping go with it.
+                let removed = InstanceSetting {
+                    removed: true,
+                    ..InstanceSetting::default()
+                };
+                entry.instances.insert(name, removed);
+            } else {
+                entry.instances.remove(&name);
+            }
+            return Ok(());
+        };
+        if server.is_none() && !entry.instances.contains_key(&name) {
+            // Names that only differ in case would be confused with each other.
+            let taken = entry
+                .instances
+                .keys()
+                .chain(self.defaults.ha_instances.iter().map(|d| &d.name))
+                .any(|other| other.eq_ignore_ascii_case(&name));
+            if taken {
+                return Err("an instance with this name exists already".to_string());
+            }
+        }
+        let instance = entry.instances.entry(name).or_default();
+        instance.removed = false;
+        if let Some(enabled) = change.enabled {
+            instance.enabled = enabled;
+        }
+        for (key, value) in change.values {
+            let field = INSTANCE_FIELDS
+                .iter()
+                .find(|f| f.key == key)
+                .ok_or_else(|| format!("unknown setting: {key}"))?;
+            match value {
+                None => {
+                    instance.values.remove(&key);
+                }
+                Some(value) => {
+                    let value = validate(field, &value)?;
+                    instance.values.insert(key, value);
+                }
+            }
+        }
+        for (key, ids) in change.roles {
+            let role = ha::role(&key).ok_or_else(|| format!("unknown role: {key}"))?;
+            let ids = validate_entities(role, &ids)?;
+            if ids.is_empty() {
+                instance.roles.remove(&key);
+            } else {
+                instance.roles.insert(key, ids);
+            }
+        }
+        let has_app_url = instance.values.contains_key("url");
+        let server_token =
+            !instance.values.contains_key("token") && server.is_some_and(|d| d.token.is_some());
+        if has_app_url && server_token {
+            return Err(
+                "enter the Home Assistant token together with a new Home Assistant URL".to_string(),
+            );
+        }
+        if entry.instances.len() > MAX_INSTANCES {
+            return Err("too many Home Assistant instances".to_string());
+        }
         Ok(())
     }
 
@@ -505,6 +728,43 @@ fn effective(
         Some(value) => (Some(value.to_string()), Source::Server),
         None => (None, Source::Unset),
     }
+}
+
+/// A name is part of the history key and of the environment variable names.
+pub(crate) fn validate_instance(name: &str) -> Result<String, String> {
+    let name = name.trim();
+    let allowed = |c: char| c.is_ascii_alphanumeric() || matches!(c, ' ' | '-' | '_');
+    if name.is_empty() || name.len() > MAX_INSTANCE_LEN || !name.chars().all(allowed) {
+        return Err("an instance name is up to 32 letters, digits, spaces, '-' or '_'".to_string());
+    }
+    Ok(name.to_string())
+}
+
+fn validate_entities(role: &ha::Role, ids: &[String]) -> Result<Vec<String>, String> {
+    let label = role.label;
+    let part = |p: &str| {
+        !p.is_empty()
+            && p.chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+    };
+    let mut valid: Vec<String> = Vec::new();
+    for id in ids.iter().map(|id| id.trim()).filter(|id| !id.is_empty()) {
+        let well_formed = id.len() <= 255
+            && id
+                .split_once('.')
+                .is_some_and(|(domain, object)| part(domain) && part(object));
+        if !well_formed {
+            return Err(format!("{label}: an entity id looks like sensor.name"));
+        }
+        if !valid.iter().any(|v| v == id) {
+            valid.push(id.to_string());
+        }
+    }
+    let limit = if role.multiple { MAX_ENTITIES } else { 1 };
+    if valid.len() > limit {
+        return Err(format!("{label} takes at most {limit} entities"));
+    }
+    Ok(valid)
 }
 
 fn validate_account(name: &str) -> Result<String, String> {

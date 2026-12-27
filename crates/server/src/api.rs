@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 
 use chrono::{DateTime, Datelike, NaiveDate, TimeZone, Utc};
 use chrono_tz::Tz;
+use lios_connectors::ha;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -17,8 +18,10 @@ use crate::claude_connect::{ClaudeConnectManager, FLOW_TIMEOUT_SECONDS};
 use crate::codex_connect::{CodexConnectManager, ConnectStatus};
 use crate::connectors::{
     descriptor, Change, Descriptor, FieldKind, Registry, UpdateError, APPLE_HEALTH, CONNECTORS,
-    LITELLM, MAIL,
+    HOME_ASSISTANT, INSTANCE_FIELDS, LITELLM, MAIL,
 };
+use crate::home::HomeService;
+use crate::home_api;
 use crate::mail::MailService;
 use crate::mail_api;
 use crate::overview;
@@ -39,6 +42,7 @@ pub struct AppState {
     pub claude_connect: Option<Arc<ClaudeConnectManager>>,
     pub claude_connector: Option<Arc<lios_connectors::ClaudeConnector>>,
     pub mail: Option<Arc<MailService>>,
+    pub home: Option<Arc<HomeService>>,
     pub registry: Option<Arc<Registry>>,
 }
 
@@ -55,6 +59,7 @@ impl AppState {
             claude_connect: None,
             claude_connector: None,
             mail: None,
+            home: None,
             registry: None,
         }
     }
@@ -81,6 +86,11 @@ impl AppState {
 
     pub fn with_mail(mut self, mail: Arc<MailService>) -> Self {
         self.mail = Some(mail);
+        self
+    }
+
+    pub fn with_home(mut self, home: Arc<HomeService>) -> Self {
+        self.home = Some(home);
         self
     }
 
@@ -113,6 +123,8 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/v1/uploads/{kind}", post(upload))
         .route("/v1/health/latest", get(health_latest))
+        .route("/v1/car", get(home_api::car))
+        .route("/v1/solar", get(home_api::solar))
         .route("/v1/mail", get(mail_api::get_mail))
         .route("/v1/mail/opened", post(mail_api::opened))
         .route("/v1/mail/read", post(mail_api::mark_read))
@@ -419,6 +431,8 @@ async fn connector_json(
         litellm_status(state, registry)?
     } else if connector.id == MAIL {
         mail_status(state, registry)?
+    } else if connector.id == HOME_ASSISTANT {
+        home_status(state, registry)?
     } else {
         let source = build_source(state, connector.id, Utc::now())?;
         (source["status"].clone(), source["error"].clone())
@@ -447,6 +461,9 @@ async fn connector_json(
         .transpose()?;
     Ok(json!({
         "accounts": accounts,
+        "instances": (connector.id == HOME_ASSISTANT)
+            .then(|| instances_json(state, registry))
+            .transpose()?,
         "id": connector.id,
         "name": connector.name,
         "group": connector.group,
@@ -457,6 +474,84 @@ async fn connector_json(
         "logged_in": logged_in,
         "fields": fields,
     }))
+}
+
+/// Each Home Assistant instance with its own status, settings and role mapping. The
+/// token is never included.
+fn instances_json(state: &AppState, registry: &Registry) -> Result<Vec<Value>, rusqlite::Error> {
+    registry
+        .instances()
+        .into_iter()
+        .map(|instance| {
+            let (status, error) = if !instance.enabled {
+                ("disabled", None)
+            } else if instance.endpoint().is_none() {
+                (
+                    "not_connected",
+                    Some("the URL or token is not set".to_string()),
+                )
+            } else {
+                home_api::instance_status(state, &instance.name, Utc::now())?
+            };
+            let fields: Vec<Value> = INSTANCE_FIELDS
+                .iter()
+                .map(|field| {
+                    let (value, source) = match field.key {
+                        "url" => &instance.url,
+                        _ => &instance.token,
+                    };
+                    json!({
+                        "key": field.key,
+                        "label": field.label,
+                        "kind": field.kind.as_str(),
+                        "source": source.as_str(),
+                        "value": value.as_ref().filter(|_| field.kind != FieldKind::Secret),
+                    })
+                })
+                .collect();
+            let roles: Vec<Value> = ha::ROLES
+                .iter()
+                .map(|role| {
+                    json!({
+                        "key": role.key,
+                        "label": role.label,
+                        "section": role.section.as_str(),
+                        "multiple": role.multiple,
+                        "entities": instance.roles.get(role.key).cloned().unwrap_or_default(),
+                    })
+                })
+                .collect();
+            Ok(json!({
+                "name": instance.name,
+                "enabled": instance.enabled,
+                "source": instance.source.as_str(),
+                "status": status,
+                "error": error,
+                "fields": fields,
+                "roles": roles,
+            }))
+        })
+        .collect()
+}
+
+/// Home Assistant is as good as its worst instance that is switched on.
+fn home_status(state: &AppState, registry: &Registry) -> Result<(Value, Value), rusqlite::Error> {
+    let instances = instances_json(state, registry)?;
+    let mut active = instances.iter().filter(|i| i["enabled"] == true).peekable();
+    if active.peek().is_none() {
+        return Ok((json!("not_connected"), json!("no instance is set up")));
+    }
+    Ok(match active.find(|i| i["status"] != "ok") {
+        Some(instance) => (
+            instance["status"].clone(),
+            json!(format!(
+                "{}: {}",
+                instance["name"].as_str().unwrap_or_default(),
+                instance["error"].as_str().unwrap_or("not read yet")
+            )),
+        ),
+        None => (json!("ok"), Value::Null),
+    })
 }
 
 /// Each configured mail account; `status` is what the last sync found.
@@ -614,6 +709,10 @@ async fn connector_update(
     if connector.id == MAIL {
         if let Some(mail) = &state.mail {
             mail.clone().recheck().await;
+        }
+    } else if connector.id == HOME_ASSISTANT {
+        if let Some(home) = &state.home {
+            home.clone().recheck().await;
         }
     } else {
         refresh(&state, fetched_with).await;

@@ -2,6 +2,7 @@
 
 pub mod claude;
 pub mod codex;
+pub mod ha;
 pub mod litellm_codex;
 pub mod mail;
 pub mod mcp;

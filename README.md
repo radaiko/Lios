@@ -20,7 +20,8 @@ Requirements and design live in [docs/requirements.md](docs/requirements.md) and
 ## Server
 
 Workspace: `crates/connector-sdk` (connector trait), `crates/connectors` (OpenRouter,
-Claude through Claude Code, Codex with its own OAuth login and optional LiteLLM traffic counts),
+Claude through Claude Code, Codex with its own OAuth login and optional LiteLLM traffic counts,
+the mail MCP client and Home Assistant),
 `crates/server` (append-only SQLite history, 15-minute scheduler, bearer-token JSON
 API, mail sync, phone uploads and health endpoints).
 
@@ -55,6 +56,10 @@ Environment variables:
 | `MAIL_MCP_TOKEN` | no | — | bearer token for it |
 | `LIOS_AI_KEY` | no | — | LiteLLM key for mail classification (uses the server's `LITELLM_BASE_URL`); limit it to the local model |
 | `LIOS_AI_MODEL` | no | `jarvis` | local model that classifies mail |
+| `LIOS_HA_INSTANCES` | no | — | comma list of Home Assistant instance names; more can be added in the app |
+| `LIOS_HA_<NAME>_URL` | no | — | address of that instance (`<NAME>` in capitals, `_` for spaces and `-`) |
+| `LIOS_HA_<NAME>_TOKEN` | no | — | long-lived access token for it |
+| `LIOS_HA_SENSOR_STALE_SECS` | no | `86400` | a sensor not reported for longer than this is stale |
 
 Endpoints (all except `/healthz` require `Authorization: Bearer <LIOS_...>`):
 
@@ -90,6 +95,11 @@ Endpoints (all except `/healthz` require `Authorization: Bearer <LIOS_...>`):
   window) or `stale` (last upload older than the stale window). Missing values stay
   `null`; the API never reports a missing measurement as 0.
 
+- `GET /v1/car` and `GET /v1/solar` — per source `status` (`ok`, `stale`, `failed`,
+  `not_connected`, `pending`), `error`, `fetched_at` and `values`. Every value has its own
+  `state` (`ok`, `stale`, `failed`, `not_configured`), `value`, `unit` and `reason`; a missing
+  value is `null`, never 0. Daily history of the last 30 days: `daily` (solar),
+  `odometer_daily` and `charged_daily` (car)
 - `GET /v1/mail[?since=<time>]` — per account `status` (`ok`, `not_connected`, `stale`) with
   `error_kind` and `reason`, `last_success_at` and counts per category of mail new since
   `since` (default: when the Mail screen was last opened); total `counts`, `complete`,
@@ -126,6 +136,34 @@ first 200 characters of the text, category and read state — no body, HTML or a
 Backups of the database therefore contain these. "Read" means marked through Lios; reading a
 mail elsewhere is not detected.
 
+### Car and Solar (Home Assistant)
+
+Set up in the app under Settings → Connectors → Home Assistant. Each instance has its own
+URL, long-lived access token and status; a value from the app wins over the variables above,
+the token is never returned, and a URL entered in the app needs a token entered in the app.
+
+Which entity means what is mapped per instance in the app; nothing is built in. Every role
+is optional and an unmapped one shows "not configured":
+
+- Car: battery percent, range, charging state, charging power, charged energy (a cumulative
+  kWh counter, e.g. of a wall box), odometer, locks, windows and doors, location
+- Solar: current production, production today, lifetime production counter, grid power,
+  home battery percent and power
+
+Units come from the entity (`W`/`kW`/`MW`, `Wh`/`kWh`/`MWh`; range and odometer keep theirs).
+"Today" uses the today counter when it is usable and otherwise the lifetime counter less its
+value at midnight. For a lock, `binary_sensor` "on" means unlocked.
+
+Lios only reads: `GET /api/states`, and `recorder/statistics_during_period` over the
+WebSocket API. It never calls a service. The token itself can do more, so give Lios its own
+user without administrator rights. A self-signed certificate is not accepted.
+
+Daily production and charged energy are kept permanently. The first sync fills past days
+from Home Assistant's long-term statistics, as far back as they go, in pages of 31 days;
+later syncs add the finished days, also after a downtime. The odometer is kept per day from
+the first sync on. A day without data has no entry. The database also keeps every snapshot,
+**including the car's location**, so its backups hold a location history.
+
 ### Health data and backup
 
 Phone-only weight, steps and sleep arrive through `POST /v1/uploads/health`. Two tables hold it in
@@ -144,7 +182,7 @@ tables are present and restore by replacing the database file while the server i
 ### Connector settings
 
 Settings → Connectors in the app lists every data source, grouped by area (AI usage,
-Health), and can turn each on or off and change its credentials. While Apple Health is
+Health, Car and Solar, Mail), and can turn each on or off and change its credentials. While Apple Health is
 off, uploads are refused and the phone catches up when it is on again. The variables
 above are the defaults; a value set in the app wins until it is removed there. A
 connector that is off is not fetched and is left out of `/v1/ai-usage/latest`; its
@@ -190,8 +228,8 @@ There is no Ingress: the service is reachable on the LAN/VPN only.
 ## App
 
 SwiftUI app in `app/ios` (xcodegen `project.yml`, bundle id `dev.radaiko.lios`).
-The app is organized as tabs: Daily (placeholder until that section is added), Mail,
-Health, AI Usage, and Settings. Set the server base URL and bearer token in the Settings
+The app is organized as tabs: Daily, Mail, Health, AI Usage, and Settings. Daily has a tile
+per indicator; the Car and Solar tiles open their detail screens. Set the server base URL and bearer token in the Settings
 tab (saved automatically on the device).
 
 The Health tab reads body weight, steps and sleep from Apple Health (HealthKit,

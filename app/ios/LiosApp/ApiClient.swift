@@ -73,6 +73,13 @@ struct ApiClient {
         return try LiosJSON.decoder().decode(LatestResponse.self, from: data)
     }
 
+    /// "car" or "solar".
+    func fetchHome<Values: Decodable>(_ section: String) async throws -> HomeResponse<Values> {
+        let request = try request(path: "/v1/\(section)", method: "GET")
+        let data = try await data(for: request)
+        return try LiosJSON.decoder().decode(HomeResponse<Values>.self, from: data)
+    }
+
     func fetchConnectors() async throws -> [ConnectorInfo] {
         let request = try request(path: "/v1/connectors", method: "GET")
         let data = try await data(for: request)
