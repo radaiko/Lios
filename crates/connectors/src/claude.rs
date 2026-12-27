@@ -15,7 +15,8 @@ use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
 
-use chrono::{DateTime, Datelike, NaiveDateTime, Utc};
+use chrono::{DateTime, Datelike, NaiveDateTime, TimeZone, Utc};
+use chrono_tz::Tz;
 use lios_connector_sdk::{
     ConnectionStatus, Connector, ConnectorError, ErrorKind, ProviderValues, UsageWindow,
     WindowScope,
@@ -275,17 +276,23 @@ impl Connector for ClaudeConnector {
     }
 }
 
-/// `Dec 27 at 8:20pm` or `Jan 2, 2027 at 10pm`, in UTC. Without a year, the one that
-/// puts the reset closest to `now` is used.
+/// `Dec 27, 9:20pm (Europe/Vienna)` or `Jan 2, 2027, 11pm (UTC)`; older versions put
+/// ` at ` before the time. Without a year, the one that puts the reset closest to `now`
+/// is used.
 fn parse_reset(text: &str, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
-    let (date, time) = text.strip_suffix(" (UTC)")?.split_once(" at ")?;
+    let (moment, zone) = text.strip_suffix(')')?.split_once(" (")?;
+    let zone: Tz = zone.parse().ok()?;
+    let (date, time) = moment
+        .split_once(" at ")
+        .or_else(|| moment.rsplit_once(", "))?;
     let (clock, half) = time.split_at_checked(time.len().checked_sub(2)?)?;
     let (hour, minute) = clock.split_once(':').unwrap_or((clock, "00"));
     let time = format!("{hour}:{minute} {}", half.to_ascii_uppercase());
     let with_year = |date: String| {
         NaiveDateTime::parse_from_str(&format!("{date} {time}"), "%b %d, %Y %I:%M %p")
             .ok()
-            .map(|naive| naive.and_utc())
+            .and_then(|naive| zone.from_local_datetime(&naive).earliest())
+            .map(|local| local.with_timezone(&Utc))
     };
     if date.contains(',') {
         return with_year(date.to_string());

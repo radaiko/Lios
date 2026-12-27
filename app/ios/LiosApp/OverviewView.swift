@@ -22,12 +22,16 @@ struct OverviewSections: View {
     var body: some View {
         if !overview.providers.isEmpty {
             Section {
-                VStack(alignment: .leading, spacing: 6) {
-                    headline
-                    if let budget {
-                        Text(budget)
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
+                if sentence != nil || budget != nil {
+                    VStack(alignment: .leading, spacing: 6) {
+                        if let sentence {
+                            Text(sentence)
+                        }
+                        if let budget {
+                            Text(budget)
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                        }
                     }
                 }
                 if overview.providers.contains(where: { $0.week?.elapsed != nil }) {
@@ -65,49 +69,36 @@ struct OverviewSections: View {
         return advice
     }
 
-    @ViewBuilder
-    private var headline: some View {
-        if let advice {
-            let name = displayName(advice.provider)
-            let other = advice.other.map(displayName) ?? ""
-            let window = advice.window ?? "limit"
-            let when = advice.at.map { " \(dayTime($0))" } ?? ""
-            switch advice.advice {
-            case "use":
-                title("Use \(name)", color(advice.provider))
-                Text("\(other)’s \(window) runs out\(advice.at.map { $0 > Date() ? when : "" } ?? "").\(left(advice.provider))")
-            case "both_fine":
-                title("Both fine", .green)
-                Text("Use whichever you like.")
-            case "fine":
-                title("\(name) is fine", .green)
-            case "running_out":
-                title("Slow down", color(advice.provider))
-                Text("\(name)’s \(window) runs out\(when).")
-            case "both_running_out":
-                title("Both running short", .orange)
-                Text("\(name) lasts longer: until\(when).")
-            case "blocked":
-                title("\(name) is out", .red)
-                if advice.at != nil { Text("Back\(when).") }
-            default:
-                title("Both are out", .red)
-                if advice.at != nil { Text("\(name) is back first:\(when).") }
-            }
-        } else {
-            title("No current advice", .secondary)
+    /// The advice as one sentence.
+    private var sentence: String? {
+        guard let advice else {
+            return overview.recommendation == nil ? nil : "Values are not current."
+        }
+        let name = displayName(advice.provider)
+        let other = advice.other.map(displayName) ?? ""
+        let window = advice.window ?? "limit"
+        let when = advice.at.map { " \(dayTime($0))" } ?? ""
+        switch advice.advice {
+        case "use":
+            return "Use \(name): \(other)’s \(window) runs out\(advice.at.map { $0 > Date() ? when : "" } ?? "")."
+                + left(advice.provider)
+        case "running_out":
+            return "\(name)’s \(window) runs out\(when)."
+        case "both_running_out":
+            return "Both are running short. \(name) lasts until\(when)."
+        case "blocked":
+            return "\(name) is out" + (advice.at == nil ? "." : " until\(when).")
+        case "both_blocked":
+            return "Both are out." + (advice.at == nil ? "" : " \(name) is back first:\(when).")
+        default:
+            // Nothing to act on.
+            return nil
         }
     }
 
     private func left(_ name: String) -> String {
         guard let week = overview.providers.first(where: { $0.provider == name })?.week else { return "" }
         return " \(displayName(name)) has \(Int((100 - week.usedPercent).rounded()))% of its week left."
-    }
-
-    private func title(_ text: String, _ color: Color) -> some View {
-        Text(text)
-            .font(.largeTitle.weight(.bold))
-            .foregroundStyle(color)
     }
 
     /// What it takes to make it to the reset, for each week that is running out.

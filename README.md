@@ -205,8 +205,8 @@ week with the single readings faded. There is no comparison before a week of dat
 verdict when the last upload is stale; missing values are shown as "—", never 0. Days and
 nights follow the phone's timezone (`GET /v1/health/latest?tz=`).
 
-The AI Usage tab answers which of Claude and Codex to use. On top is a recommendation
-and a graph of both weekly limits: the horizontal axis is how far each one is through its
+The AI Usage tab answers which of Claude and Codex to use. On top is one sentence of advice, when there is something
+to act on, and a graph of both weekly limits: the horizontal axis is how far each one is through its
 own week (they reset on different days), so both share one "safe pace" line. A solid line
 is the stored history of this week, a dashed one the projection at the average pace since
 the week started. Below are the session (5-hour) limits with a mark for the time gone, and
