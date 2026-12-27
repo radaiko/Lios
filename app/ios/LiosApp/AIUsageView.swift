@@ -49,12 +49,24 @@ struct AIUsageView: View {
                         }
                     }
 
+                    let statuses = Dictionary(
+                        uniqueKeysWithValues: response.sources.map {
+                            ($0.provider, effectiveStatus($0, response: response))
+                        })
+
+                    OverviewSections(overview: response.overview, statuses: statuses)
+
+                    // Claude and Codex are in the overview; they need their own
+                    // section only when something is wrong.
                     ForEach(response.sources) { source in
-                        SourceSection(
-                            source: source,
-                            status: effectiveStatus(source, response: response),
-                            onRefresh: { Task { await model.load() } }
-                        )
+                        let status = statuses[source.provider] ?? source.status
+                        if source.provider == "openrouter" || status != "ok" {
+                            SourceSection(
+                                source: source,
+                                status: status,
+                                onRefresh: { Task { await model.load() } }
+                            )
+                        }
                     }
                 } else if !model.isLoading {
                     Section {
@@ -121,18 +133,20 @@ struct SourceSection: View {
 
     var body: some View {
         Section {
-            HStack(alignment: .firstTextBaseline) {
+            HStack {
                 Text(source.displayName)
                     .font(.headline)
-                Spacer()
-                VStack(alignment: .trailing, spacing: 3) {
-                    if let fetchedAt = source.fetchedAt {
-                        Text(fetchedTimeText(source: source, fetchedAt: fetchedAt))
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
+                if status != "ok" {
+                    Spacer()
                     StatusBadge(status: status)
                 }
+            }
+
+            // Times are only of interest when the values are not current.
+            if status != "ok", let fetchedAt = source.fetchedAt {
+                Text("Last good \(fetchedAt.formatted(date: .abbreviated, time: .shortened))")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
 
             if status == "failed" || status == "stale" {
@@ -173,154 +187,53 @@ struct SourceSection: View {
                 }
             }
 
-            if let values = source.values {
-                ValuesView(values: values, derived: source.derived, dimmed: status != "ok")
-            } else if status == "ok" || status == "stale" {
-                Text("No values in snapshot")
-                    .foregroundStyle(.secondary)
-            }
-        }
-    }
-
-    private func fetchedTimeText(source: Source, fetchedAt: Date) -> String {
-        let prefix = status == "failed" || status == "stale" || (status == "not_connected" && source.values != nil)
-            ? "Last good "
-            : ""
-        return prefix + fetchedAt.formatted(date: .abbreviated, time: .shortened)
-    }
-}
-
-struct ValuesView: View {
-    let values: ProviderValues
-    let derived: Derived?
-    let dimmed: Bool
-
-    var body: some View {
-        if values.windows.isEmpty && values.balance == nil && (derived?.daily ?? []).isEmpty {
-            Text("No values reported")
-                .foregroundStyle(.secondary)
-        }
-
-        // Per-API-key values (key limit/remaining, key spend) are not shown for
-        // OpenRouter; the server may still keep recording them in history.
-        if values.provider == "codex" {
-            if let plan = values.plan {
-                row("Plan", plan)
-            }
-            ForEach(values.windows) { window in
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack {
-                        Text(window.label)
-                        Spacer()
-                        if let used = window.usedPercent {
-                            Text("\(Int((100 - used).rounded()))% available")
-                                .monospacedDigit()
-                        } else if let remaining = window.remainingPercent {
-                            Text("\(Int(remaining.rounded()))% available")
-                                .monospacedDigit()
-                        } else {
-                            Text("—")
-                        }
-                    }
-                    if let used = window.usedPercent {
-                        ProgressView(value: min(max(100 - used, 0), 100), total: 100)
-                    }
-                    if let resetsAt = window.resetsAt {
-                        Text("Resets \(resetsAt.formatted(date: .abbreviated, time: .shortened))")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    } else if let resetsText = window.resetsText {
-                        Text("Resets \(resetsText)")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-            }
-        } else if values.provider != "openrouter" {
-            ForEach(values.windows) { window in
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack {
-                        Text(window.label)
-                        Spacer()
-                        if let used = window.usedPercent {
-                            Text("\(Int(used.rounded()))% used")
-                                .monospacedDigit()
-                        } else if let used = window.used, let limit = window.limit {
-                            Text("\(formatAmount(used)) / \(formatAmount(limit))")
-                        } else {
-                            Text("—")
-                        }
-                    }
-                    if let used = window.usedPercent {
-                        ProgressView(value: min(max(used, 0), 100), total: 100)
-                    }
-                    if let remaining = window.remainingPercent {
-                        Text("\(Int(remaining.rounded()))% remaining")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    } else if let remaining = window.remaining, let limit = window.limit {
-                        Text("\(formatAmount(remaining)) of \(formatAmount(limit)) remaining")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    if let resetsAt = window.resetsAt {
-                        Text("Resets \(resetsAt.formatted(date: .abbreviated, time: .shortened))")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    } else if let resetsText = window.resetsText {
-                        Text("Resets \(resetsText)")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-            }
-        }
-
-        if let balance = values.balance {
-            row("Prepaid balance", money(balance))
-        }
-        if let today = derived?.accountSpendToday {
-            row(
-                today.approximate == true ? "Account spend today (approx.)" : "Account spend today",
-                money(Money(amount: today.amount, currency: today.currency))
-            )
-        } else if values.provider == "openrouter" {
-            row("Account spend today", "—")
-        }
-        if values.provider == "openrouter" {
-            if derived?.needsManagementKey == true {
-                row("Requests, 7 days (UTC, excl. today)", "needs management key")
-                row("Requests, this month (UTC, excl. today)", "needs management key")
-            } else {
-                if let week = derived?.requestsWeek {
-                    row("Requests, 7 days (UTC, excl. today)", formatNumber(week.requests))
-                } else {
-                    row("Requests, 7 days (UTC, excl. today)", "—")
-                }
-                if let month = derived?.requestsMonth {
-                    let suffix = month.complete == false ? " (incomplete)" : ""
-                    row("Requests, this month (UTC, excl. today)", formatNumber(month.requests) + suffix)
-                } else {
-                    row("Requests, this month (UTC, excl. today)", "—")
-                }
-                if derived?.requestsMonth?.complete == false {
-                    Text("Incomplete: the first days of this month are not in the stored history yet.")
-                        .font(.caption)
+            if source.provider == "openrouter" {
+                if let values = source.values {
+                    OpenRouterRows(values: values, derived: source.derived)
+                        .opacity(status == "ok" ? 1 : 0.5)
+                } else if status == "ok" || status == "stale" {
+                    Text("No values in snapshot")
                         .foregroundStyle(.secondary)
                 }
             }
-        } else if let month = values.spendThisMonth {
-            row("Extra usage this month", money(month))
         }
-        if let details = values.details {
-            let visible = details.filter { line in
-                !(values.provider == "openrouter" && line.hasPrefix("API key"))
+    }
+}
+
+struct OpenRouterRows: View {
+    let values: ProviderValues
+    let derived: Derived?
+
+    var body: some View {
+        VStack(spacing: 4) {
+            HStack(alignment: .firstTextBaseline) {
+                Text("Balance left")
+                Spacer()
+                Text(values.balance.map { money($0.amount) } ?? "—")
+                    .font(.title3.weight(.semibold))
+                    .monospacedDigit()
             }
-            ForEach(visible, id: \.self) { line in
-                Text(line)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+            if let perDay = derived?.spendPerDay, let balance = values.balance {
+                HStack {
+                    Text("About \(Int(max(balance.amount / perDay, 0))) days left")
+                    Spacer()
+                    Text("\(money(perDay)) a day")
+                }
+                .font(.caption)
+                .foregroundStyle(.secondary)
             }
+        }
+        // Request counts need a management key; without one there is nothing to show.
+        if derived?.needsManagementKey != true {
+            row("Requests, 7 days", derived?.requestsWeek.map { formatNumber($0.requests) } ?? "—")
+            let month = derived?.requestsMonth
+            let suffix = month?.complete == false ? " (incomplete)" : ""
+            row("Requests, this month", month.map { formatNumber($0.requests) + suffix } ?? "—")
+        }
+        ForEach((values.details ?? []).filter { $0.hasPrefix("Activity unavailable") }, id: \.self) { line in
+            Text(line)
+                .font(.caption)
+                .foregroundStyle(.secondary)
         }
     }
 
@@ -334,11 +247,7 @@ struct ValuesView: View {
         }
     }
 
-    private func money(_ money: Money) -> String {
-        String(format: "$%.2f", money.amount)
-    }
-
-    private func formatAmount(_ amount: Double) -> String {
+    private func money(_ amount: Double) -> String {
         String(format: "$%.2f", amount)
     }
 

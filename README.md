@@ -42,7 +42,7 @@ Environment variables:
 | `LIOS_STALE_AFTER_SECS` | no | `1800` | age at which a source is reported stale |
 | `LIOS_TZ` | no | `UTC` | IANA timezone for server-side day/month boundaries (e.g. `Europe/Vienna`) |
 | `OPENROUTER_API_KEY` | for OpenRouter | — | normal OpenRouter API key |
-| `OPENROUTER_MANAGEMENT_KEY` | no | — | OpenRouter management key, used only for `GET /api/v1/activity` (weekly/monthly request counts; without it the app shows "needs management key") |
+| `OPENROUTER_MANAGEMENT_KEY` | no | — | OpenRouter management key, used only for `GET /api/v1/activity` (weekly/monthly request counts; without it the app leaves them out) |
 | `LIOS_CLAUDE_BIN` | no | `claude` | Claude Code binary (included in the container image) |
 | `LIOS_CLAUDE_CONFIG_DIR` | no | `/data/claude` | Claude Code's own config and login; keep it on the data volume |
 | `LIOS_CODEX_AUTH_PATH` | no | `/data/codex-auth.json` | Codex OAuth token file (written with mode 0600, never stored in the history DB or returned by the API) |
@@ -200,22 +200,20 @@ and upload time, changes today / 7 days / 30 days / longer, and a 30-day trend c
 Health access denied or empty, upload errors, and the server's `pending` and `stale`
 states are shown explicitly; missing values are shown as "—", never 0.
 
-The AI Usage tab lists each source with its
-status (OK / stale / failed / not connected), when the values were fetched, usd limits,
-balance and spend, and supports pull to refresh. For OpenRouter it shows the account
-balance, account spend today and the number of requests for the last 7 completed UTC
-days and the current UTC month (today excluded; activity days are UTC). Per-API-key
-values (key limit/remaining and key spend) are not shown.
+The AI Usage tab answers which of Claude and Codex to use. On top is a recommendation
+and a graph of both weekly limits: the horizontal axis is how far each one is through its
+own week (they reset on different days), so both share one "safe pace" line. A solid line
+is the stored history of this week, a dashed one the projection at the average pace since
+the week started. Below are the session (5-hour) limits with a mark for the time gone, and
+OpenRouter's balance, with the days it lasts at the spend of the last two weeks once there
+is a day of history. Request counts show only when a management key is set.
 
-For Claude it shows the used share of the session and week windows with reset times, and
-a "Connect Claude" button ("Reconnect Claude" after a failure).
-
-For Codex it shows the share still **available** (`100 - used_percent`) for the 5-hour
-and weekly windows, with reset times and the plan. Request and token counts are still
-recorded in history when LiteLLM is configured, but are not shown. When Codex is not
-connected the section shows "not connected" with a "Connect Codex" button that starts
-the device-code flow and displays the verification URL and user code until the login
-completes; it never shows 0% or 100% in place of missing data.
+There is no projection during the first tenth of a window, and values that are not current
+take no part in the recommendation. A provider gets a section of its own, with its status
+and connect button, only when it is not OK; a connector that is off or not connected is
+not in the graph. Per-model weekly windows show only when reached or about to be. Missing
+values are never shown as 0% or 100%. `GET /v1/ai-usage/latest` carries all of this in
+`overview`.
 
 ## License
 

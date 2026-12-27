@@ -21,6 +21,7 @@ use crate::connectors::{
 };
 use crate::mail::MailService;
 use crate::mail_api;
+use crate::overview;
 use crate::store::{SnapshotRow, Store};
 
 pub const PROVIDERS: [&str; 3] = ["openrouter", "claude", "codex"];
@@ -679,11 +680,52 @@ pub fn build_latest(state: &AppState, now: DateTime<Utc>) -> Result<Value, rusql
         }
         sources.push(build_source(state, provider, now)?);
     }
+    let overview = build_overview(state, &sources, now)?;
     Ok(json!({
         "generated_at": now.to_rfc3339(),
         "stale_after_seconds": state.stale_after.as_secs(),
+        "overview": overview,
         "sources": sources,
     }))
+}
+
+/// Claude and Codex together, from the values the sources show.
+fn build_overview(
+    state: &AppState,
+    sources: &[Value],
+    now: DateTime<Utc>,
+) -> Result<overview::Overview, rusqlite::Error> {
+    let mut providers = Vec::new();
+    for source in sources {
+        let Some(name @ ("claude" | "codex")) = source["provider"].as_str() else {
+            continue;
+        };
+        // A login that is gone leaves old values behind; they are not compared.
+        let latest = state.store.latest_attempt(name)?;
+        if latest.is_some_and(|row| row.outcome == "not_connected") {
+            continue;
+        }
+        let Some(row) = state.store.last_ok(name)? else {
+            continue;
+        };
+        // No values on the source means they must not be shown.
+        let Some(values) = row.values.filter(|_| !source["values"].is_null()) else {
+            continue;
+        };
+        providers.push(overview::provider(
+            &state.store,
+            name,
+            &values,
+            row.fetched_at,
+            source["status"] == "ok",
+            now,
+        )?);
+    }
+    let recommendation = overview::recommend(&providers);
+    Ok(overview::Overview {
+        providers,
+        recommendation,
+    })
 }
 
 fn build_source(
@@ -829,6 +871,20 @@ fn derived_for(
     }
 }
 
+/// Average account spend per day over the last two weeks of snapshots; `None` with less
+/// than a day of history or nothing spent.
+fn spend_per_day(state: &AppState, now: DateTime<Utc>) -> Result<Option<f64>, rusqlite::Error> {
+    let since = now - chrono::Duration::days(14);
+    let points = state.store.usage_points("openrouter")?;
+    let mut recent = points.iter().filter(|(at, _)| *at >= since);
+    let (Some(first), Some(last)) = (recent.next(), recent.next_back()) else {
+        return Ok(None);
+    };
+    let days = (last.0 - first.0).num_seconds() as f64 / 86_400.0;
+    let spent = last.1 - first.1;
+    Ok((days >= 1.0 && spent > 0.0).then(|| spent / days))
+}
+
 fn derived_openrouter(
     state: &AppState,
     values: &Option<lios_connector_sdk::ProviderValues>,
@@ -899,6 +955,7 @@ fn derived_openrouter(
     }
 
     Ok(Some(json!({
+        "spend_per_day": spend_per_day(state, now)?,
         "account_spend_today": account_today,
         "needs_management_key": values.needs_management_key,
         "requests_week": requests_week,

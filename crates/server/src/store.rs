@@ -153,6 +153,23 @@ impl Store {
         rows.next().transpose()
     }
 
+    /// Successful rows fetched at or after `since`, oldest first.
+    pub fn ok_since(
+        &self,
+        provider: &str,
+        since: DateTime<Utc>,
+    ) -> Result<Vec<SnapshotRow>, rusqlite::Error> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT id, provider, fetched_at, outcome, error, payload
+             FROM snapshots
+             WHERE provider = ?1 AND outcome = 'ok' AND payload IS NOT NULL AND fetched_at >= ?2
+             ORDER BY fetched_at ASC, id ASC",
+        )?;
+        let rows = stmt.query_map(params![provider, since.to_rfc3339()], row_from_sql)?;
+        rows.collect()
+    }
+
     /// Most recent rows for a provider, newest first (for the recap / history view).
     pub fn history(&self, provider: &str, limit: u32) -> Result<Vec<SnapshotRow>, rusqlite::Error> {
         let conn = self.conn.lock().expect("store mutex poisoned");
