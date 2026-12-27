@@ -16,7 +16,8 @@ use serde_json::{json, Value};
 use crate::claude_connect::{ClaudeConnectManager, FLOW_TIMEOUT_SECONDS};
 use crate::codex_connect::{CodexConnectManager, ConnectStatus};
 use crate::connectors::{
-    descriptor, Change, Descriptor, FieldKind, Registry, UpdateError, CONNECTORS,
+    descriptor, Change, Descriptor, FieldKind, Registry, UpdateError, APPLE_HEALTH, CONNECTORS,
+    LITELLM,
 };
 use crate::store::{SnapshotRow, Store};
 
@@ -287,6 +288,10 @@ async fn upload(
         )
             .into_response();
     }
+    // Refused, so the phone keeps its sync position and sends these once it is on again.
+    if !state.is_enabled(APPLE_HEALTH) {
+        return error_response(StatusCode::CONFLICT, "Apple Health is turned off");
+    }
     let upload = match crate::health::validate_upload(&kind, &body) {
         Ok(items) => items,
         Err(message) => {
@@ -317,7 +322,16 @@ async fn health_latest(State(state): State<AppState>, headers: HeaderMap) -> Res
         return resp;
     }
     match crate::health::build_latest(&state.store, Utc::now(), state.stale_after, state.tz) {
-        Ok(body) => Json(body).into_response(),
+        Ok(mut body) => {
+            if !state.is_enabled(APPLE_HEALTH) {
+                // The stored measurements stay; they are just not shown.
+                body["status"] = json!("disabled");
+                body["latest"] = Value::Null;
+                body["changes"] = Value::Null;
+                body["trend"] = json!([]);
+            }
+            Json(body).into_response()
+        }
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": format!("store error: {e}") })),
@@ -363,13 +377,18 @@ async fn connector_json(
     connector: &Descriptor,
 ) -> Result<Value, rusqlite::Error> {
     let enabled = registry.is_enabled(connector.id);
-    let (status, error) = if enabled {
+    let (status, error) = if !enabled {
+        (json!("disabled"), Value::Null)
+    } else if connector.id == APPLE_HEALTH {
+        let health =
+            crate::health::build_latest(&state.store, Utc::now(), state.stale_after, state.tz)?;
+        (health["status"].clone(), Value::Null)
+    } else if connector.id == LITELLM {
+        litellm_status(state, registry)?
+    } else {
         let source = build_source(state, connector.id, Utc::now())?;
         (source["status"].clone(), source["error"].clone())
-    } else {
-        (json!("disabled"), Value::Null)
     };
-    // Only connectors with a login of their own can be signed in or out.
     let logged_in = match connector.id {
         "claude" => registry.defaults().claude.cli().logged_in().await,
         "codex" => Some(registry.defaults().codex_store.has_tokens()),
@@ -392,12 +411,38 @@ async fn connector_json(
     Ok(json!({
         "id": connector.id,
         "name": connector.name,
+        "group": connector.group,
+        "login": connector.login,
         "enabled": enabled,
         "status": status,
         "error": error,
         "logged_in": logged_in,
         "fields": fields,
     }))
+}
+
+/// LiteLLM has no snapshots of its own: a problem shows up in the latest Codex one.
+fn litellm_status(
+    state: &AppState,
+    registry: &Registry,
+) -> Result<(Value, Value), rusqlite::Error> {
+    if registry.litellm().is_none() {
+        return Ok((json!("not_connected"), json!("URL and API key are needed")));
+    }
+    let problem = state
+        .store
+        .latest_attempt("codex")?
+        .and_then(|row| row.values)
+        .and_then(|values| {
+            values
+                .details
+                .into_iter()
+                .find(|line| line.starts_with("Traffic counts unavailable"))
+        });
+    Ok(match problem {
+        Some(problem) => (json!("failed"), json!(problem)),
+        None => (json!("configured"), Value::Null),
+    })
 }
 
 async fn connector_response(
@@ -466,7 +511,12 @@ async fn connector_update(
             );
         }
     }
-    refresh(&state, connector.id).await;
+    let fetched_with = if connector.id == LITELLM {
+        "codex"
+    } else {
+        connector.id
+    };
+    refresh(&state, fetched_with).await;
     connector_response(&state, &registry, connector).await
 }
 

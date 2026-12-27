@@ -28,12 +28,21 @@ struct HealthView: View {
                     }
                 }
 
-                accessSection
+                if model.response?.status != "disabled" {
+                    accessSection
 
-                uploadSection
+                    uploadSection
+                }
 
                 if let response = model.response {
-                    serverSections(response)
+                    if response.status == "disabled" {
+                        Section {
+                            Text("Apple Health is turned off under Settings → Connectors.")
+                                .foregroundStyle(.secondary)
+                        }
+                    } else {
+                        serverSections(response)
+                    }
                 } else if model.isLoading {
                     Section {
                         HStack {
@@ -54,9 +63,7 @@ struct HealthView: View {
                 await model.syncAndLoad()
             }
             .task {
-                if model.lastLoadedAt == nil {
-                    await model.syncAndLoad()
-                }
+                await model.syncAndLoad()
             }
             .onReceive(Timer.publish(every: 15, on: .main, in: .common).autoconnect()) { _ in
                 clock = Date()

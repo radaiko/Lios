@@ -7,6 +7,15 @@ final class ConnectorsModel: ObservableObject {
 
     private let client = ApiClient()
 
+    /// Connectors by the area they feed, in the server's order.
+    var groups: [(name: String, connectors: [ConnectorInfo])] {
+        var names: [String] = []
+        for connector in connectors where !names.contains(connector.group) {
+            names.append(connector.group)
+        }
+        return names.map { name in (name, connectors.filter { $0.group == name }) }
+    }
+
     func load() async {
         do {
             connectors = try await client.fetchConnectors()
@@ -21,7 +30,6 @@ final class ConnectorsModel: ObservableObject {
 struct SettingsView: View {
     @State private var url = LiosConfig.serverUrl
     @State private var token = LiosConfig.token
-    @StateObject private var model = ConnectorsModel()
 
     var body: some View {
         NavigationStack {
@@ -47,7 +55,24 @@ struct SettingsView: View {
                 }
 
                 Section {
-                    ForEach(model.connectors) { connector in
+                    NavigationLink("Connectors") {
+                        ConnectorsView()
+                    }
+                }
+            }
+            .navigationTitle("Settings")
+        }
+    }
+}
+
+struct ConnectorsView: View {
+    @StateObject private var model = ConnectorsModel()
+
+    var body: some View {
+        Form {
+            ForEach(model.groups, id: \.name) { group in
+                Section(group.name) {
+                    ForEach(group.connectors) { connector in
                         NavigationLink {
                             ConnectorDetailView(connector: connector)
                         } label: {
@@ -58,25 +83,25 @@ struct SettingsView: View {
                             }
                         }
                     }
-                    if let errorText = model.errorText {
-                        Text("Could not load: \(errorText)")
-                            .foregroundStyle(.orange)
-                        Button("Try again") {
-                            Task { await model.load() }
-                        }
-                    }
-                } header: {
-                    Text("Connectors")
                 }
             }
-            .navigationTitle("Settings")
-            // Runs again when returning from a connector.
-            .task {
-                await model.load()
+            if let errorText = model.errorText {
+                Section {
+                    Text("Could not load: \(errorText)")
+                        .foregroundStyle(.orange)
+                    Button("Try again") {
+                        Task { await model.load() }
+                    }
+                }
             }
-            .refreshable {
-                await model.load()
-            }
+        }
+        .navigationTitle("Connectors")
+        // Runs again when returning from a connector.
+        .task {
+            await model.load()
+        }
+        .refreshable {
+            await model.load()
         }
     }
 }
@@ -91,10 +116,6 @@ struct ConnectorDetailView: View {
     @State private var confirmDisconnect = false
 
     private let client = ApiClient()
-
-    private var hasLogin: Bool {
-        connector.id == "claude" || connector.id == "codex"
-    }
 
     /// Only what differs from the saved settings. A cleared URL removes the app's value.
     private var changedValues: [String: String?] {
@@ -134,7 +155,7 @@ struct ConnectorDetailView: View {
                         .foregroundStyle(.secondary)
                 }
             } footer: {
-                Text("When off, the server does not fetch this source and it is hidden from the other tabs. Its history is kept.")
+                Text("When off, nothing is collected from this source and it is not shown. Its history is kept.")
             }
 
             if let errorText = errorText {
@@ -168,7 +189,7 @@ struct ConnectorDetailView: View {
                 }
             }
 
-            if hasLogin {
+            if connector.login {
                 Section {
                     if connector.loggedIn == true {
                         Button("Disconnect \(connector.name)", role: .destructive) {

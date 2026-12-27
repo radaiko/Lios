@@ -102,7 +102,9 @@ tables are present and restore by replacing the database file while the server i
 
 ### Connector settings
 
-The app can turn each connector on or off and change its credentials. The variables
+Settings → Connectors in the app lists every data source, grouped by area (AI usage,
+Health), and can turn each on or off and change its credentials. While Apple Health is
+off, uploads are refused and the phone catches up when it is on again. The variables
 above are the defaults; a value set in the app wins until it is removed there. A
 connector that is off is not fetched and is left out of `/v1/ai-usage/latest`; its
 history stays. The settings file holds keys in plain text and is not part of the

@@ -176,7 +176,7 @@ retry/backoff; the item records `pending` / `done` / `failed` so the app can sho
 | Concern | Owner |
 |---|---|
 | Login/API keys/tokens | server configuration / secret store, overridable in the app (server-side settings file, mode 0600, secrets write-only). Connectors never see secrets from disk. |
-| Connector on/off | app Settings, stored in the same file; applies without a restart |
+| Connector on/off | app Settings → Connectors, stored in the same file; applies without a restart. Every data source is listed there with its area, including phone uploads (Apple Health) |
 | Scheduling, retries, timeouts | core scheduler (15 min, per-connector cap) |
 | Outbound HTTP | host-proxied: credential injection, allowlist |
 | Storage, dedup, history | core store; history is append-only |

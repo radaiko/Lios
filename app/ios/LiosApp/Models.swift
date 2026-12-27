@@ -370,6 +370,8 @@ struct ConnectorField: Decodable, Identifiable {
 struct ConnectorInfo: Decodable, Identifiable {
     let id: String
     let name: String
+    let group: String
+    let login: Bool
     let enabled: Bool
     let status: String
     let error: String?
@@ -377,7 +379,7 @@ struct ConnectorInfo: Decodable, Identifiable {
     let fields: [ConnectorField]
 
     enum CodingKeys: String, CodingKey {
-        case id, name, enabled, status, error, fields
+        case id, name, group, login, enabled, status, error, fields
         case loggedIn = "logged_in"
     }
 }

@@ -59,7 +59,13 @@ final class HealthModel: ObservableObject {
 
     /// Upload new Apple Health weight samples and deletions, then load the server payload.
     func syncAndLoad() async {
-        await syncHealth()
+        // Turned off in Settings: read and upload nothing. The sync anchor stays, so
+        // turning it on again catches up.
+        if (try? await client.fetchHealthLatest())?.status == "disabled" {
+            uploadErrorText = nil
+        } else {
+            await syncHealth()
+        }
         await loadLatest()
     }
 

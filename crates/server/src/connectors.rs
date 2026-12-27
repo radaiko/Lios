@@ -43,14 +43,26 @@ pub struct Field {
 pub struct Descriptor {
     pub id: &'static str,
     pub name: &'static str,
+    /// The area of the app it feeds; the settings page groups by this.
+    pub group: &'static str,
+    /// Whether it has a login of its own to connect and disconnect.
+    pub login: bool,
     pub fields: &'static [Field],
 }
 
-/// Every connector the app can configure. The id is also the history provider key.
-pub const CONNECTORS: [Descriptor; 3] = [
+/// Apple Health is read on the phone and uploaded, so the server never fetches it.
+pub const APPLE_HEALTH: &str = "apple_health";
+/// LiteLLM adds traffic counts to the Codex history; it has no snapshots of its own.
+pub const LITELLM: &str = "litellm";
+
+/// Every connector the app can configure, whatever it feeds. For the fetched ones the id
+/// is also the history provider key.
+pub const CONNECTORS: [Descriptor; 5] = [
     Descriptor {
         id: "openrouter",
         name: "OpenRouter",
+        group: "AI usage",
+        login: false,
         fields: &[
             Field {
                 key: "api_key",
@@ -67,23 +79,41 @@ pub const CONNECTORS: [Descriptor; 3] = [
     Descriptor {
         id: "claude",
         name: "Claude",
+        group: "AI usage",
+        login: true,
         fields: &[],
     },
     Descriptor {
         id: "codex",
         name: "Codex",
+        group: "AI usage",
+        login: true,
+        fields: &[],
+    },
+    Descriptor {
+        id: LITELLM,
+        name: "LiteLLM (Codex traffic)",
+        group: "AI usage",
+        login: false,
         fields: &[
             Field {
-                key: "litellm_base_url",
-                label: "LiteLLM URL",
+                key: "base_url",
+                label: "URL",
                 kind: FieldKind::Url,
             },
             Field {
-                key: "litellm_api_key",
-                label: "LiteLLM API key",
+                key: "api_key",
+                label: "API key",
                 kind: FieldKind::Secret,
             },
         ],
+    },
+    Descriptor {
+        id: APPLE_HEALTH,
+        name: "Apple Health",
+        group: "Health",
+        login: false,
+        fields: &[],
     },
 ];
 
@@ -109,8 +139,8 @@ impl ConnectorDefaults {
         match (id, key) {
             ("openrouter", "api_key") => self.openrouter_api_key.as_deref(),
             ("openrouter", "management_key") => self.openrouter_management_key.as_deref(),
-            ("codex", "litellm_base_url") => self.litellm_base_url.as_deref(),
-            ("codex", "litellm_api_key") => self.litellm_api_key.as_deref(),
+            ("litellm", "base_url") => self.litellm_base_url.as_deref(),
+            ("litellm", "api_key") => self.litellm_api_key.as_deref(),
             _ => None,
         }
     }
@@ -230,9 +260,7 @@ impl Registry {
             ))),
             "claude" => Some(Arc::new(self.defaults.claude.clone())),
             "codex" => {
-                let litellm =
-                    LiteLlmCodexConnector::new(value("litellm_base_url"), value("litellm_api_key"));
-                let litellm = litellm.connection().is_ready().then_some(litellm);
+                let litellm = self.litellm();
                 Some(Arc::new(CodexConnector::with_endpoints(
                     self.defaults.codex_store.clone(),
                     litellm,
@@ -241,6 +269,14 @@ impl Registry {
             }
             _ => None,
         }
+    }
+
+    /// LiteLLM as currently configured, or `None` when it is off or incomplete.
+    pub fn litellm(&self) -> Option<LiteLlmCodexConnector> {
+        let settings = self.settings(LITELLM);
+        let value = |key| effective(&self.defaults, &settings, LITELLM, key).0;
+        let litellm = LiteLlmCodexConnector::new(value("base_url"), value("api_key"));
+        (settings.enabled && litellm.connection().is_ready()).then_some(litellm)
     }
 
     /// All enabled connectors.
@@ -273,11 +309,9 @@ impl Registry {
             }
         }
         // The server's key must not be sent to an address chosen in the app.
-        if connector.id == "codex" {
+        if connector.id == LITELLM {
             let source = |key| effective(&self.defaults, entry, connector.id, key).1;
-            if source("litellm_base_url") == Source::App
-                && source("litellm_api_key") == Source::Server
-            {
+            if source("base_url") == Source::App && source("api_key") == Source::Server {
                 return Err(UpdateError::Invalid(
                     "enter the LiteLLM API key together with a new LiteLLM URL".to_string(),
                 ));

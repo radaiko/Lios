@@ -44,7 +44,7 @@ struct AIUsageView: View {
                 if let response = model.response {
                     if response.sources.isEmpty {
                         Section {
-                            Text("All connectors are turned off in Settings.")
+                            Text("All AI connectors are turned off in Settings.")
                                 .foregroundStyle(.secondary)
                         }
                     }

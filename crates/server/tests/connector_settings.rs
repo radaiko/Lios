@@ -91,6 +91,7 @@ async fn send(app: &Router, method: &str, uri: &str, body: &str) -> (StatusCode,
         .method(method)
         .uri(uri)
         .header("Authorization", format!("Bearer {TOKEN}"))
+        .header("Content-Type", "application/json")
         .body(Body::from(body.to_string()))
         .unwrap();
     let response = app.clone().oneshot(request).await.unwrap();
@@ -211,6 +212,7 @@ async fn a_disabled_connector_is_not_fetched_or_listed() {
     assert!(seen.lock().unwrap().is_empty());
     assert!(registry.build("openrouter").is_none());
     assert_eq!(registry.active().len(), 2);
+    assert!(!registry.is_enabled("openrouter"));
     let (_, body) = send(&app, "GET", "/v1/ai-usage/latest", "").await;
     assert_eq!(providers(&body), ["claude", "codex"]);
 
@@ -237,22 +239,22 @@ async fn invalid_changes_are_rejected_without_quoting_them() {
         ("openrouter", r#"{"values":{"base_url":"http://secret"}}"#),
         ("openrouter", r#"{"values":{"api_key":["secret"]}}"#),
         ("openrouter", r#"{"secret":1}"#),
-        ("codex", r#"{"values":{"litellm_base_url":"ftp://secret"}}"#),
+        ("litellm", r#"{"values":{"base_url":"ftp://secret"}}"#),
         (
-            "codex",
-            r#"{"values":{"litellm_base_url":"http://user:secret@host"}}"#,
+            "litellm",
+            r#"{"values":{"base_url":"http://user:secret@host"}}"#,
         ),
         // The server's LiteLLM key must not follow a URL chosen in the app.
         (
-            "codex",
-            r#"{"enabled":false,"values":{"litellm_base_url":"http://elsewhere"}}"#,
+            "litellm",
+            r#"{"enabled":false,"values":{"base_url":"http://elsewhere"}}"#,
         ),
     ] {
         let (status, reply) = send(&app, "PUT", &format!("/v1/connectors/{uri}"), body).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
         assert!(!reply.contains("secret"), "{reply}");
     }
-    assert!(registry.is_enabled("codex"));
+    assert!(registry.is_enabled("litellm"));
     assert!(!dir.join("settings.json").exists());
 
     let (status, _) = send(&app, "PUT", "/v1/connectors/nope", "{}").await;
@@ -261,21 +263,21 @@ async fn invalid_changes_are_rejected_without_quoting_them() {
     let (status, body) = send(
         &app,
         "PUT",
-        "/v1/connectors/codex",
-        r#"{"values":{"litellm_base_url":"http://127.0.0.1:1","litellm_api_key":"own"}}"#,
+        "/v1/connectors/litellm",
+        r#"{"values":{"base_url":"http://127.0.0.1:1","api_key":"own"}}"#,
     )
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
-        field(&parse(&body), "litellm_base_url")["value"],
+        field(&parse(&body), "base_url")["value"],
         "http://127.0.0.1:1"
     );
     // Dropping the app key alone would pair the app URL with the server key.
     let (status, _) = send(
         &app,
         "PUT",
-        "/v1/connectors/codex",
-        r#"{"values":{"litellm_api_key":null}}"#,
+        "/v1/connectors/litellm",
+        r#"{"values":{"api_key":null}}"#,
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
@@ -334,4 +336,48 @@ esac
 
     let (status, _) = send(&app, "POST", "/v1/connectors/openrouter/disconnect", "").await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn apple_health_off_refuses_uploads_and_hides_but_keeps_data() {
+    let dir = temp_dir("health");
+    let (app, _) = app(&dir, "http://openrouter.invalid");
+    let upload = json!({"measurements": [{
+        "id": "a", "metric": "weight", "value": 1.5, "unit": "kg",
+        "measured_at": Utc::now().to_rfc3339(),
+    }]})
+    .to_string();
+    let (status, _) = send(&app, "POST", "/v1/uploads/health", &upload).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let uri = "/v1/connectors/apple_health";
+    let (_, body) = send(&app, "PUT", uri, r#"{"enabled":false}"#).await;
+    let connector = parse(&body);
+    assert_eq!(connector["status"], "disabled");
+    assert_eq!(connector["group"], "Health");
+    let (status, _) = send(&app, "POST", "/v1/uploads/health", &upload).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (_, body) = send(&app, "GET", "/v1/health/latest", "").await;
+    assert_eq!(parse(&body)["status"], "disabled");
+    assert!(parse(&body)["latest"].is_null());
+
+    let (_, body) = send(&app, "PUT", uri, r#"{"enabled":true}"#).await;
+    assert_eq!(parse(&body)["status"], "ok");
+    let (_, body) = send(&app, "GET", "/v1/health/latest", "").await;
+    assert_eq!(parse(&body)["latest"]["value"], 1.5);
+}
+
+#[tokio::test]
+async fn litellm_is_switched_on_its_own() {
+    let dir = temp_dir("litellm");
+    let (app, registry) = app(&dir, "http://openrouter.invalid");
+    assert!(registry.litellm().is_some());
+    let uri = "/v1/connectors/litellm";
+    let (_, body) = send(&app, "GET", "/v1/connectors", "").await;
+    assert_eq!(parse(&body)["connectors"][3]["status"], "configured");
+
+    let (_, body) = send(&app, "PUT", uri, r#"{"enabled":false}"#).await;
+    assert_eq!(parse(&body)["status"], "disabled");
+    assert!(registry.litellm().is_none());
+    assert!(registry.is_enabled("codex"));
 }

@@ -52,14 +52,17 @@ async fn main() {
         }
     };
     for connector in &CONNECTORS {
+        if !registry.is_enabled(connector.id) {
+            info!("{} connector is turned off in the app", connector.name);
+            continue;
+        }
         match registry.build(connector.id).map(|c| c.connection()) {
-            None => info!("{} connector is turned off in the app", connector.name),
             Some(status) if !status.is_ready() => warn!(
                 "{} connector not connected: {}",
                 connector.name,
                 status.detail.unwrap_or_default()
             ),
-            Some(_) => {}
+            _ => {}
         }
     }
     let http = match reqwest::Client::builder()
