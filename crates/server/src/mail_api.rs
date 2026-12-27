@@ -16,7 +16,7 @@ use crate::api::{authorize, AppState};
 use crate::connectors::MAIL;
 use crate::mail::{provider, MailService};
 use crate::mail_classify::Bucket;
-use crate::mail_store::{MailItem, MailSync};
+use crate::mail_store::{MailAction, MailItem, MailSync};
 
 const LIST_LIMIT: u32 = 200;
 const MAX_READ_REQUEST: usize = 500;
@@ -174,6 +174,7 @@ fn build(
                 "bucket": m.bucket.map_or("unclassified", Bucket::as_str),
                 "corrected": m.corrected,
                 "read_state": m.read_state,
+                "failed_action": m.failed_action,
                 "new": since.is_none_or(|since| m.fetched_at.timestamp_millis() > since.timestamp_millis()),
             })
         })
@@ -264,6 +265,52 @@ pub(crate) async fn mark_read(
         }));
     }
     Json(json!({ "items": results })).into_response()
+}
+
+#[derive(Deserialize)]
+pub(crate) struct ActionBody {
+    action: String,
+    items: Vec<ItemRef>,
+}
+
+/// Archive mails or move them to the Trash. Queued, and sent right away.
+pub(crate) async fn act(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<ActionBody>,
+) -> Response {
+    let mail = match service(&state, &headers) {
+        Ok(mail) => mail,
+        Err(response) => return response,
+    };
+    let action = match body.action.as_str() {
+        "archive" => MailAction::Archive,
+        "delete" => MailAction::Delete,
+        _ => return error(StatusCode::BAD_REQUEST, "action must be archive or delete"),
+    };
+    if body.items.is_empty() || body.items.len() > MAX_READ_REQUEST {
+        return error(StatusCode::BAD_REQUEST, "items must hold 1 to 500 mails");
+    }
+    let accounts = mail.settings().accounts;
+    let mut queued = 0;
+    for item in body.items {
+        if !accounts.contains(&item.account) {
+            continue;
+        }
+        match state
+            .store
+            .request_mail_action(&item.account, &item.email_id, action)
+        {
+            Ok(found) => queued += u32::from(found),
+            Err(e) => return store_error(e),
+        }
+    }
+    if queued == 0 {
+        return error(StatusCode::NOT_FOUND, "unknown mail");
+    }
+    // Do not make the owner wait for the next interval.
+    tokio::spawn(mail.recheck());
+    Json(json!({ "queued": queued })).into_response()
 }
 
 #[derive(Deserialize)]

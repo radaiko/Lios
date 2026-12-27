@@ -98,6 +98,9 @@ Endpoints (all except `/healthz` require `Authorization: Bearer <LIOS_...>`):
 - `POST /v1/mail/opened` — body `{"seen_until": "<generated_at of the shown list>"}`
 - `POST /v1/mail/read` — body `{"items": [{"account", "email_id"}]}`; queued, sent at the next
   sync. Each mail's `read_state` is `unread`, `pending`, `read` or `failed`.
+- `POST /v1/mail/action` — body `{"action": "archive" | "delete", "items": [...]}`; sent right
+  away. The mail leaves the list; if the mail server refuses, it returns with `failed_action`.
+  `delete` moves the mail to the account's Trash, never removing it for good.
 - `POST /v1/mail/bucket` — body `{"account", "email_id", "bucket"}`; corrects a category and
   remembers it for the sender
 
@@ -112,8 +115,9 @@ one entered for Codex traffic.
 Every snapshot interval the server reads new INBOX mail of each configured account from an
 [mcp-email-server](https://pypi.org/project/mcp-email-server/) endpoint (tested with 1.17.0),
 starting 7 days back. It uses four tools only: `list_available_accounts`,
-`list_emails_metadata`, `get_emails_content` and `mark_emails_as_read`; it cannot send, move,
-delete or draft. Each new mail is sorted by the local model into important, action needed,
+`list_emails_metadata`, `get_emails_content`, `mark_emails_as_read`, `archive_emails`, and
+`list_mailboxes` with `move_emails` to delete into the Trash; it cannot send, draft or delete
+for good. The mail server must allow the `organize` mutation class. Each new mail is sorted by the local model into important, action needed,
 FYI or newsletter; a mail the model could not sort stays visible as unclassified and is
 retried.
 

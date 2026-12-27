@@ -58,6 +58,8 @@ struct MailItem: Decodable, Identifiable, Hashable {
     let snippet: String?
     var bucket: String
     var readState: String
+    /// "archive" or "delete" when that was asked for and failed.
+    let failedAction: String?
     let isNew: Bool
 
     var id: String { "\(account)/\(emailId)" }
@@ -71,6 +73,7 @@ struct MailItem: Decodable, Identifiable, Hashable {
         case snippet
         case bucket
         case readState = "read_state"
+        case failedAction = "failed_action"
         case isNew = "new"
     }
 }
