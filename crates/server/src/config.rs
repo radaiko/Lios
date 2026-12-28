@@ -24,6 +24,8 @@ pub struct Config {
     pub db_path: String,
     pub app_token: String,
     pub t3_upload_token: Option<String>,
+    /// LiteLLM key that may only read `GET /model/info` (env LIOS_LITELLM_PRICING_KEY).
+    pub litellm_pricing_key: Option<String>,
     pub snapshot_interval: Duration,
     pub stale_after: Duration,
     /// Timezone for server-side day/month boundaries (env LIOS_TZ).
@@ -196,6 +198,7 @@ impl Config {
                 db_path,
                 app_token,
                 t3_upload_token,
+                litellm_pricing_key: env_nonempty("LIOS_LITELLM_PRICING_KEY"),
                 snapshot_interval: Duration::from_secs(interval_secs),
                 stale_after: Duration::from_secs(stale_after_secs),
                 tz,

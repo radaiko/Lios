@@ -6,6 +6,7 @@ struct T3ModelUsage: Decodable, Identifiable {
     let tokens: Int?
     let costUsd: Double?
     let unpricedTokens: Int?
+    let costSource: String?
 
     var id: String { "\(provider)/\(model)" }
 
@@ -15,6 +16,7 @@ struct T3ModelUsage: Decodable, Identifiable {
         case tokens
         case costUsd = "cost_usd"
         case unpricedTokens = "unpriced_tokens"
+        case costSource = "cost_source"
     }
 }
 

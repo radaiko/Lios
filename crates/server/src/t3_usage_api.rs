@@ -67,12 +67,15 @@ pub async fn upload(
                 .into_response()
         }
     };
-    let upload = match crate::t3_usage::validate_upload(&body) {
+    let mut upload = match crate::t3_usage::validate_upload(&body) {
         Ok(upload) => upload,
         Err(message) => {
             return (StatusCode::BAD_REQUEST, Json(json!({ "error": message }))).into_response()
         }
     };
+    if let Some(pricing) = state.litellm_pricing.as_deref() {
+        pricing.estimate(&mut upload.buckets).await;
+    }
     let now = Utc::now();
     match state.store.replace_t3_usage(
         &upload.machine,

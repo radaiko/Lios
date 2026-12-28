@@ -147,6 +147,27 @@ Every source in the API carries a status so the app never renders missing data a
   stale rules and missing values are never shown as 0% or 100%
 - `pending` — no attempt recorded yet
 
+### T3 usage and LiteLLM aliases
+
+Developer machines push T3 Code token totals to `POST /v1/t3-usage`; T3 prices them from
+LiteLLM's public price file, which has no entry for our own LiteLLM aliases. For a
+`litellm/<alias>` bucket that T3 left wholly unpriced, the server estimates the cost at
+upload time from `GET {LITELLM_BASE_URL}/model/info`, with a key that may call nothing else
+(`LIOS_LITELLM_PRICING_KEY`). The address comes from the server environment only, so the key
+is never sent to an address set in the app.
+
+`uncached input × input + cached input × cache read + cache creation × cache creation +
+output × output`; a missing cache rate falls back to the input rate. Reasoning tokens are
+part of output tokens (T3's `unpricedTokens` is exactly the sum of the other four) and are
+not priced again.
+
+The rates are cached for one hour, since an alias's upstream model and rates are rewritten
+daily. No rates (no input or output rate, unknown alias, request failed) means unpriced; old
+rates are not reused. The estimate is stored beside T3's own `cost_usd` and
+`unpriced_tokens`, and the API marks it `litellm_estimated`. Each upload replaces its day
+range, so those days are repriced with the rates of that moment, or lose their estimate if
+LiteLLM is unreachable until the next upload.
+
 ### Trait and layout
 
 ```
