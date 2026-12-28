@@ -35,6 +35,7 @@ use crate::mail_api;
 use crate::news::NewsService;
 use crate::news_api;
 use crate::overview;
+use crate::recap;
 use crate::store::{SnapshotRow, Store};
 
 pub const PROVIDERS: [&str; 3] = ["openrouter", "claude", "codex"];
@@ -175,6 +176,7 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/infrastructure", get(infra_api::get_infrastructure))
         .route("/v1/documents", get(documents_api::get_documents))
         .route("/v1/documents/seen", post(documents_api::mark_seen))
+        .route("/v1/recap", get(recap::get_recap))
         .route("/v1/models", get(models_list))
         .route("/v1/models/{name}", put(model_update).delete(model_remove))
         .route("/v1/connectors", get(connectors_list))

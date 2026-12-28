@@ -45,6 +45,18 @@ struct DailyView: View {
                     .listRowInsets(EdgeInsets())
                     .listRowBackground(Color.clear)
                 }
+                Section {
+                    Button { section = .recap } label: {
+                        HStack {
+                            Label("Month and year recap", systemImage: "calendar.badge.clock")
+                                .foregroundStyle(Color.primary)
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.footnote.weight(.semibold))
+                                .foregroundStyle(Color(.tertiaryLabel))
+                        }
+                    }
+                }
                 mailSection
             }
             .navigationTitle("Daily")
@@ -68,6 +80,7 @@ struct DailyView: View {
                 case .calendar: CalendarView(model: calendar)
                 case .documents: DocumentsView(model: documents)
                 case .infrastructure: InfrastructureView(model: infra)
+                case .recap: RecapView()
                 }
             }
             .navigationDestination(for: String.self) { id in
@@ -116,7 +129,7 @@ struct DailyView: View {
 
     private static func initialSection() -> HomeSection? {
         #if DEBUG
-        // Lets simulator runs open a detail screen: -liosSection car|solar|calendar|documents|infrastructure.
+        // Lets simulator runs open a detail screen: -liosSection car|solar|calendar|documents|infrastructure|recap.
         return UserDefaults.standard.string(forKey: "liosSection").flatMap(HomeSection.init)
         #else
         return nil
@@ -476,6 +489,7 @@ enum HomeSection: String, Identifiable {
     case calendar
     case documents
     case infrastructure
+    case recap
 
     var id: String { rawValue }
 }

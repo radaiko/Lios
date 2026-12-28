@@ -116,6 +116,12 @@ Endpoints (all except `/healthz` require `Authorization: Bearer <LIOS_...>`):
   window) or `stale` (last upload older than the stale window). Missing values stay
   `null`; the API never reports a missing measurement as 0.
 
+- `GET /v1/recap?period=month|year&value=2026-12|2026` — how a month or year was, computed from
+  the stored history (bearer token like the rest): `money`, `health`, `car` and `activity`
+  (counts only), each item with `state` (`ok`, `partial`, `no_data`) and `reason`; missing
+  values are `null`, never 0. Without `value`, the current period; `previous`, `next` and
+  `history.earliest` say how far one can go. Rules in [docs/design.md](docs/design.md).
+
 - `GET /v1/car` and `GET /v1/solar` — per source `status` (`ok`, `stale`, `failed`,
   `not_connected`, `pending`), `error`, `fetched_at` and `values`. Every value has its own
   `state` (`ok`, `stale`, `failed`, `not_configured`), `value`, `unit` and `reason`; a missing
@@ -373,7 +379,9 @@ There is no Ingress: the service is reachable on the LAN/VPN only.
 
 SwiftUI app in `app/ios` (xcodegen `project.yml`, bundle id `dev.radaiko.lios`).
 The app is organized as tabs: Daily, Mail, News, Health and AI Usage. Daily has a tile
-per indicator; the Car, Solar and Infrastructure tiles open their detail screens. Set the server base URL and
+per indicator; the Car, Solar and Infrastructure tiles open their detail screens. Below them, "Month
+and year recap" shows one period at a time: money, health and energy, car and activity, with
+what is missing or partial marked. Set the server base URL and
 bearer token in Settings, behind the gear on Daily (saved automatically on the device).
 
 The Health tab reads body weight, steps and sleep from Apple Health (HealthKit,
