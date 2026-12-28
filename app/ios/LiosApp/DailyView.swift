@@ -204,7 +204,7 @@ struct DailyView: View {
         } else {
             // Never a zero while something was not looked at.
             tile.note = infra.errorText != nil ? "Not up to date"
-                : unreached.count == 1 ? "\(unreached[0].name) not reached"
+                : unreached.count == 1 ? "Not reached: \(unreached[0].name)"
                 : "\(unreached.count) not reached"
             tile.dimmed = true
         }
@@ -258,7 +258,7 @@ struct DailyView: View {
             }
             tile.note = notes.isEmpty ? "No data" : notes.prefix(2).joined(separator: " · ")
             if car.batteryPercent.state == "stale" {
-                tile.note = "Battery not up to date"
+                tile.note = "Battery stale"
                 tile.dimmed = true
             }
         }
@@ -525,7 +525,9 @@ private struct TileView: View {
             // Not a Label: in a list it keeps a wide column for the icon.
             HStack(spacing: 3) {
                 Image(systemName: tile.symbol)
+                // The end tells two installations apart.
                 Text(tile.title)
+                    .truncationMode(.middle)
             }
                 .font(.caption2.weight(.semibold))
                 .foregroundStyle(tile.color)
@@ -538,7 +540,7 @@ private struct TileView: View {
                 .font(.caption2)
                 .foregroundStyle(Color.secondary)
                 // A long name is cut off rather than shrunk until it is hard to read.
-                .minimumScaleFactor(0.85)
+                .minimumScaleFactor(0.8)
         }
         // At accessibility sizes a tile has the whole width and may wrap.
         .lineLimit(typeSize.isAccessibilitySize ? nil : 1)
