@@ -150,6 +150,9 @@ impl Config {
             ai_key: env_nonempty("LIOS_AI_KEY"),
             ai_model: env_nonempty("LIOS_AI_MODEL"),
             ha_instances: parse_ha_instances(env_nonempty("LIOS_HA_INSTANCES"), env_nonempty)?,
+            caldav_url: env_nonempty("LIOS_CALDAV_URL"),
+            caldav_username: env_nonempty("LIOS_CALDAV_USERNAME"),
+            caldav_password: env_nonempty("LIOS_CALDAV_PASSWORD"),
             news_prompt: env_nonempty("LIOS_NEWS_PROMPT"),
             news_feeds: DEFAULT_NEWS_FEEDS
                 .iter()

@@ -10,6 +10,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use lios_connector_sdk::Connector;
+use lios_connectors::caldav::CalDavEndpoint;
 use lios_connectors::ha::{self, HaEndpoint};
 use lios_connectors::{
     ClaudeConnector, CodexAuthStore, CodexConnector, CodexEndpoints, LiteLlmCodexConnector,
@@ -99,6 +100,10 @@ pub const LITELLM: &str = "litellm";
 pub const MAIL: &str = "mail";
 /// Home Assistant is read per instance by its own service and feeds Car and Solar.
 pub const HOME_ASSISTANT: &str = "homeassistant";
+/// The iPhone's calendars, uploaded by the app.
+pub const CALENDAR_IPHONE: &str = "calendar_iphone";
+/// Read by the calendar service.
+pub const CALENDAR_CALDAV: &str = "calendar_caldav";
 /// News feeds are read by their own service.
 pub const NEWS: &str = "news";
 
@@ -119,7 +124,7 @@ pub const DEFAULT_NEWS_FEEDS: [(&str, &str); 5] = [
 
 /// Every connector the app can configure, whatever it feeds. For the fetched ones the id
 /// is also the history provider key.
-pub const CONNECTORS: [Descriptor; 8] = [
+pub const CONNECTORS: [Descriptor; 10] = [
     Descriptor {
         id: "openrouter",
         name: "OpenRouter",
@@ -205,6 +210,36 @@ pub const CONNECTORS: [Descriptor; 8] = [
                 key: "model",
                 label: "Local model",
                 kind: FieldKind::Model,
+            },
+        ],
+    },
+    Descriptor {
+        id: CALENDAR_IPHONE,
+        name: "iPhone calendars",
+        group: "Calendar",
+        login: false,
+        fields: &[],
+    },
+    Descriptor {
+        id: CALENDAR_CALDAV,
+        name: "CalDAV",
+        group: "Calendar",
+        login: false,
+        fields: &[
+            Field {
+                key: "url",
+                label: "CalDAV server URL",
+                kind: FieldKind::Url,
+            },
+            Field {
+                key: "username",
+                label: "User name",
+                kind: FieldKind::Text,
+            },
+            Field {
+                key: "password",
+                label: "App password",
+                kind: FieldKind::Secret,
             },
         ],
     },
@@ -335,6 +370,9 @@ pub struct ConnectorDefaults {
     pub ai_model: Option<String>,
     /// `LIOS_HA_INSTANCES`, in order.
     pub ha_instances: Vec<InstanceDefault>,
+    pub caldav_url: Option<String>,
+    pub caldav_username: Option<String>,
+    pub caldav_password: Option<String>,
     pub news_prompt: Option<String>,
     pub news_feeds: Vec<FeedDefault>,
 }
@@ -349,6 +387,9 @@ impl ConnectorDefaults {
             ("mail", "url") => self.mail_url.as_deref(),
             ("mail", "token") => self.mail_token.as_deref(),
             ("news", "prompt") => self.news_prompt.as_deref(),
+            ("calendar_caldav", "url") => self.caldav_url.as_deref(),
+            ("calendar_caldav", "username") => self.caldav_username.as_deref(),
+            ("calendar_caldav", "password") => self.caldav_password.as_deref(),
             _ => None,
         }
     }
@@ -626,6 +667,18 @@ impl Registry {
         }
     }
 
+    /// `None` when CalDAV is off or incomplete, or a server password would go to an
+    /// address chosen in the app.
+    pub fn caldav(&self) -> Option<CalDavEndpoint> {
+        let settings = self.settings(CALENDAR_CALDAV);
+        let value = |key| effective(&self.defaults, &settings, CALENDAR_CALDAV, key);
+        let ((url, url_from), (password, password_from)) = (value("url"), value("password"));
+        if !settings.enabled || (url_from == Source::App && password_from == Source::Server) {
+            return None;
+        }
+        CalDavEndpoint::new(url, value("username").0, password)
+    }
+
     /// The default model, then those added in the app.
     pub fn models(&self) -> Vec<ModelEntry> {
         models_from(&self.defaults, &self.settings(MODELS))
@@ -882,6 +935,11 @@ impl Registry {
                 "url",
                 "token",
                 "enter the mail server token together with a new mail server URL",
+            )),
+            CALENDAR_CALDAV => Some((
+                "url",
+                "password",
+                "enter the password together with a new CalDAV URL",
             )),
             _ => None,
         };

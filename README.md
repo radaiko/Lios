@@ -21,7 +21,7 @@ Requirements and design live in [docs/requirements.md](docs/requirements.md) and
 
 Workspace: `crates/connector-sdk` (connector trait), `crates/connectors` (OpenRouter,
 Claude through Claude Code, Codex with its own OAuth login and optional LiteLLM traffic counts,
-the mail MCP client, Home Assistant and RSS/Atom feeds),
+the mail MCP client, Home Assistant, RSS/Atom feeds and CalDAV),
 `crates/server` (append-only SQLite history, 15-minute scheduler, bearer-token JSON
 API, mail sync, news feeds, phone uploads and health endpoints).
 
@@ -57,6 +57,9 @@ Environment variables:
 | `LIOS_AI_KEY` | no | — | LiteLLM key of the default local model, used by Mail and News (with the server's `LITELLM_BASE_URL`); limit it to local models |
 | `LIOS_AI_MODEL` | no | `jarvis` | name of the default local model |
 | `LIOS_NEWS_PROMPT` | no | — | what the owner wants to read; empty means no prefilter |
+| `LIOS_CALDAV_URL` | no | — | CalDAV server for the calendar |
+| `LIOS_CALDAV_USERNAME` | no | — | user name for it |
+| `LIOS_CALDAV_PASSWORD` | no | — | app password for it |
 | `LIOS_HA_INSTANCES` | no | — | comma list of Home Assistant instance names; more can be added in the app |
 | `LIOS_HA_<NAME>_URL` | no | — | address of that instance (`<NAME>` in capitals, `_` for spaces and `-`) |
 | `LIOS_HA_<NAME>_TOKEN` | no | — | long-lived access token for it |
@@ -101,6 +104,11 @@ Endpoints (all except `/healthz` require `Authorization: Bearer <LIOS_...>`):
   `state` (`ok`, `stale`, `failed`, `not_configured`), `value`, `unit` and `reason`; a missing
   value is `null`, never 0. Daily history of the last 30 days: `daily` (solar),
   `odometer_daily` and `charged_daily` (car)
+- `GET /v1/calendar[?tz=]` — `days` (today and tomorrow, `null` until a source was read), per
+  source `status` and `complete`
+- `POST /v1/uploads/calendar` — the iPhone's events from yesterday on,
+  `{"events": [{"title", "location", "calendar", "all_day", "start", "end"}]}`; replaces the
+  upload before; refused while iPhone calendars are off
 - `GET /v1/models` — the local models with `model`, where it and the key come from, and
   `used_by`; keys are never returned
 - `PUT /v1/models/{name}` — body `{"values": {"model": "...", "key": "..."}}` adds or changes
@@ -153,6 +161,24 @@ Settings → Local models in the app lists the models behind LiteLLM, each with 
 the model name and its key. `default` comes from `LIOS_AI_MODEL` and `LIOS_AI_KEY`; a value from
 the app wins. Mail and News each choose one. All must be local: mail text goes to them. A model
 or key saved for Mail by an earlier version becomes `default`.
+
+### Calendar
+
+Settings → Connectors → Calendar has one connector per source; turn off what you do not use.
+Today and tomorrow are shown behind the Calendar tile on Daily. An event that two sources hold
+with the same title and time is listed once.
+
+- **iPhone calendars:** the app reads Apple's calendar store (it asks for full access) and sends
+  the events from yesterday to a week ahead each time it loads Daily, so this source is as
+  current as the last time the app was open. Declined and cancelled events are left out.
+- **CalDAV:** server URL, user name and app password (for iCloud `https://caldav.icloud.com/`
+  and an app-specific password; for Nextcloud `https://<host>/remote.php/dav/`). Lios only
+  reads, every snapshot interval, all of the account's event calendars. Recurring events are
+  written out by Lios. The password is sent to the entered server only, and over HTTPS to
+  sibling hosts of it.
+
+The database keeps title, time, location and calendar name of the current view only, and per day
+the number of events.
 
 ### News
 
@@ -219,7 +245,7 @@ tables are present and restore by replacing the database file while the server i
 ### Connector settings
 
 Settings → Connectors in the app lists every data source, grouped by area (AI usage,
-Health, Car and Solar, Mail, News), and can turn each on or off and change its credentials. While Apple Health is
+Health, Car and Solar, Mail, Calendar, News), and can turn each on or off and change its credentials. While Apple Health is
 off, uploads are refused and the phone catches up when it is on again. The variables
 above are the defaults; a value set in the app wins until it is removed there. A
 connector that is off is not fetched and is left out of `/v1/ai-usage/latest`; its

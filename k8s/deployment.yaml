@@ -100,6 +100,24 @@ spec:
                   name: lios-secret
                   key: LIOS_AI_KEY
                   optional: true
+            - name: LIOS_CALDAV_URL
+              valueFrom:
+                secretKeyRef:
+                  name: lios-secret
+                  key: LIOS_CALDAV_URL
+                  optional: true
+            - name: LIOS_CALDAV_USERNAME
+              valueFrom:
+                secretKeyRef:
+                  name: lios-secret
+                  key: LIOS_CALDAV_USERNAME
+                  optional: true
+            - name: LIOS_CALDAV_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: lios-secret
+                  key: LIOS_CALDAV_PASSWORD
+                  optional: true
             - name: LIOS_NEWS_PROMPT
               valueFrom:
                 secretKeyRef:

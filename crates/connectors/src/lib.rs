@@ -1,5 +1,7 @@
 //! First-party connectors for Lios.
 
+pub mod caldav;
+pub mod calendar;
 pub mod claude;
 pub mod codex;
 pub mod ha;

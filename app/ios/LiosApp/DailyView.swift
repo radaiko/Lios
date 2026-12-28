@@ -8,6 +8,7 @@ struct DailyView: View {
     @StateObject private var usage = UsageModel()
     @StateObject private var home = HomeModel()
     @StateObject private var news = NewsModel()
+    @StateObject private var calendar = CalendarModel()
     @State private var showSettings = Self.initialSettings()
     @State private var section = Self.initialSection()
     // Looking here does not count as having seen the mail; only the Mail tab does.
@@ -20,7 +21,7 @@ struct DailyView: View {
     var body: some View {
         NavigationStack(path: $path) {
             List {
-                let errors = [health.errorText, usage.errorText, mail.errorText, home.errorText, news.errorText].compactMap { $0 }
+                let errors = [health.errorText, usage.errorText, mail.errorText, home.errorText, news.errorText, calendar.errorText].compactMap { $0 }
                 if let error = errors.first {
                     Section { warning("Could not refresh: \(error)") }
                 }
@@ -62,6 +63,7 @@ struct DailyView: View {
                 switch section {
                 case .car: CarView(model: home)
                 case .solar: SolarView(model: home)
+                case .calendar: CalendarView(model: calendar)
                 }
             }
             .navigationDestination(for: String.self) { id in
@@ -89,7 +91,8 @@ struct DailyView: View {
         async let mailLoad: Void = mail.load()
         async let homeLoad: Void = home.load()
         async let newsLoad: Void = news.load()
-        _ = await (healthLoad, usageLoad, mailLoad, homeLoad, newsLoad)
+        async let calendarLoad: Void = calendar.load()
+        _ = await (healthLoad, usageLoad, mailLoad, homeLoad, newsLoad, calendarLoad)
     }
 
     private func tileButton(_ tile: Tile) -> some View {
@@ -107,7 +110,7 @@ struct DailyView: View {
 
     private static func initialSection() -> HomeSection? {
         #if DEBUG
-        // Lets simulator runs open a detail screen: -liosSection car|solar.
+        // Lets simulator runs open a detail screen: -liosSection car|solar|calendar.
         return UserDefaults.standard.string(forKey: "liosSection").flatMap(HomeSection.init)
         #else
         return nil
@@ -126,7 +129,29 @@ struct DailyView: View {
     // MARK: - Tiles
 
     private var tiles: [Tile] {
-        carTiles + solarTiles + healthTiles + newsTiles + usageTiles
+        calendarTiles + carTiles + solarTiles + healthTiles + newsTiles + usageTiles
+    }
+
+    private var calendarTiles: [Tile] {
+        // Every calendar turned off: no tile.
+        guard let response = calendar.response, response.enabled else { return [] }
+        var tile = Tile(title: "Calendar", symbol: "calendar", color: .red, target: .section(.calendar))
+        if response.sources.allSatisfy({ $0.status == "not_configured" }) {
+            tile.note = "Not set up"
+        }
+        if let today = response.days?.first {
+            // What is still ahead; whole-day events count all day.
+            let left = today.events.filter { $0.allDay || ($0.endDate ?? .distantPast) > clock }
+            tile.value = "\(left.count)"
+            let next = left.first { !$0.allDay } ?? left.first
+            tile.note = next.map { "\($0.startTime ?? "All day") \($0.title)" } ?? "Nothing more today"
+            // A count from yesterday's answer or with a source missing is not today's.
+            if !response.complete || calendar.errorText != nil || !today.isToday(at: clock) {
+                tile.note = "Not up to date"
+                tile.dimmed = true
+            }
+        }
+        return [tile]
     }
 
     private var carTiles: [Tile] {
@@ -383,6 +408,7 @@ struct DailyView: View {
 enum HomeSection: String, Identifiable {
     case car
     case solar
+    case calendar
 
     var id: String { rawValue }
 }

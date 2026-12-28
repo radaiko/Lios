@@ -219,6 +219,9 @@ fn defaults(dir: &std::path::Path, url: &str, key: Option<&str>) -> ConnectorDef
         ai_key: key.map(str::to_string),
         ai_model: None,
         ha_instances: Vec::new(),
+        caldav_url: None,
+        caldav_username: None,
+        caldav_password: None,
         news_prompt: Some("server prompt".to_string()),
         news_feeds: ["alpha", "beta"]
             .iter()

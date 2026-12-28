@@ -336,6 +336,19 @@ with fallbacks disabled; there is no `AiBackend` trait yet.
   classification address comes from the server environment only. A settings change syncs at once.
 - A correction is stored per sender address and added to the prompt for later mail.
 
+## Calendar
+
+Requirements show today and tomorrow; the owner chose three first-party connectors: the
+iPhone's calendars (uploaded, like Apple Health), CalDAV (native Rust, `caldav.rs`) and a
+calendar MCP server. The first two are built; the MCP one follows once its server is known.
+
+- All sources deliver `CalendarEvent` and replace their own rows as a whole. A failed read
+  keeps the last events and says so. One unreadable CalDAV calendar is named; the others are
+  still shown.
+- Recurrence is expanded by Lios (`calendar.rs`), not by the CalDAV server.
+- Times without a zone, and zone names that are not IANA names, are read in `LIOS_TZ`.
+- `calendar_daily` keeps counts per day for the recap, never content.
+
 ## News
 
 Own tables like mail: `news_items` (what is listed, with verdict, score, reason, prompt version

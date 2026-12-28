@@ -204,6 +204,9 @@ fn lios(tag: &str, instances: &[(&str, &str)]) -> Lios {
                 token: Some(HA_TOKEN.to_string()),
             })
             .collect(),
+        caldav_url: None,
+        caldav_username: None,
+        caldav_password: None,
         news_prompt: None,
         news_feeds: Vec::new(),
     };
