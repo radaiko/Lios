@@ -102,6 +102,7 @@ impl Store {
         conn.execute_batch(SCHEMA)?;
         conn.execute_batch(crate::mail_store::SCHEMA)?;
         conn.execute_batch(crate::home_store::SCHEMA)?;
+        conn.execute_batch(crate::news_store::SCHEMA)?;
         Ok(Self {
             conn: Mutex::new(conn),
         })

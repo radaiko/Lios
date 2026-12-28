@@ -7,6 +7,8 @@ struct DailyView: View {
     @Binding var tab: AppTab
     @StateObject private var usage = UsageModel()
     @StateObject private var home = HomeModel()
+    @StateObject private var news = NewsModel()
+    @State private var showSettings = Self.initialSettings()
     @State private var section = Self.initialSection()
     // Looking here does not count as having seen the mail; only the Mail tab does.
     @StateObject private var mail = MailModel(marksOpened: false)
@@ -18,7 +20,7 @@ struct DailyView: View {
     var body: some View {
         NavigationStack(path: $path) {
             List {
-                let errors = [health.errorText, usage.errorText, mail.errorText, home.errorText].compactMap { $0 }
+                let errors = [health.errorText, usage.errorText, mail.errorText, home.errorText, news.errorText].compactMap { $0 }
                 if let error = errors.first {
                     Section { warning("Could not refresh: \(error)") }
                 }
@@ -42,7 +44,16 @@ struct DailyView: View {
                 }
                 mailSection
             }
-            .toolbar(.hidden, for: .navigationBar)
+            .navigationTitle("Daily")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Settings", systemImage: "gearshape") { showSettings = true }
+                }
+            }
+            .sheet(isPresented: $showSettings, onDismiss: { Task { await load() } }) {
+                SettingsView()
+            }
             .refreshable {
                 await health.syncAndLoad()
                 await load()
@@ -77,7 +88,8 @@ struct DailyView: View {
         async let usageLoad: Void = usage.load()
         async let mailLoad: Void = mail.load()
         async let homeLoad: Void = home.load()
-        _ = await (healthLoad, usageLoad, mailLoad, homeLoad)
+        async let newsLoad: Void = news.load()
+        _ = await (healthLoad, usageLoad, mailLoad, homeLoad, newsLoad)
     }
 
     private func tileButton(_ tile: Tile) -> some View {
@@ -102,10 +114,19 @@ struct DailyView: View {
         #endif
     }
 
+    private static func initialSettings() -> Bool {
+        #if DEBUG
+        // Lets simulator runs open Settings: -liosSettings 1.
+        return UserDefaults.standard.bool(forKey: "liosSettings")
+        #else
+        return false
+        #endif
+    }
+
     // MARK: - Tiles
 
     private var tiles: [Tile] {
-        carTiles + solarTiles + healthTiles + usageTiles
+        carTiles + solarTiles + healthTiles + newsTiles + usageTiles
     }
 
     private var carTiles: [Tile] {
@@ -233,6 +254,28 @@ struct DailyView: View {
             }
             return tile
         }
+    }
+
+    private var newsTiles: [Tile] {
+        // Turned off in Settings: no tile.
+        guard let response = news.response, response.enabled else { return [] }
+        var tile = Tile(title: "News", symbol: "newspaper", color: .brown, target: .tab(.news))
+        tile.value = response.unreadRelevant.map { "\($0)" }
+        if response.feeds.isEmpty {
+            tile.note = "Not set up"
+        } else if news.errorText != nil || !response.feeds.contains(where: { $0.status == "ok" }) {
+            tile.note = "Not up to date"
+            tile.dimmed = true
+        } else if response.ai.status == "needs_key" {
+            tile.note = "Needs model key"
+        } else if response.ai.status == "failing" {
+            tile.note = "Ranking fails"
+        } else if response.feeds.contains(where: { $0.status == "failed" }) {
+            tile.note = "A feed failed"
+        } else {
+            tile.note = "Unread"
+        }
+        return [tile]
     }
 
     private var usageTiles: [Tile] {

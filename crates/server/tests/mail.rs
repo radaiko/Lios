@@ -248,10 +248,14 @@ fn environment(url: &str, accounts: &[&str]) -> ConnectorDefaults {
         mail_url: value(url),
         mail_token: value(MCP_TOKEN),
         mail_accounts: accounts.iter().map(|a| a.to_string()).collect(),
-        mail_ai_base_url: value(url),
+        ai_base_url: value(url),
         mail_ai_key: value("ai-key"),
         mail_ai_model: None,
         ha_instances: Vec::new(),
+        news_prompt: None,
+        news_ai_key: None,
+        news_ai_model: None,
+        news_feeds: Vec::new(),
     }
 }
 

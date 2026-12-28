@@ -7,6 +7,7 @@ use lios_server::config::Config;
 use lios_server::connectors::{Registry, CONNECTORS};
 use lios_server::home::HomeService;
 use lios_server::mail::MailService;
+use lios_server::news::NewsService;
 use lios_server::scheduler;
 use lios_server::store::Store;
 use tracing::{error, info, warn};
@@ -118,12 +119,24 @@ async fn main() {
     ));
     tokio::spawn(home.clone().run_loop(config.snapshot_interval));
 
+    let news_settings = registry.news();
+    if !news_settings.prompt.is_empty() && news_settings.ranker.is_none() {
+        warn!("News stays unranked: LITELLM_BASE_URL or the model key is not set");
+    }
+    let news = Arc::new(NewsService::new(
+        registry.clone(),
+        store.clone(),
+        http.clone(),
+    ));
+    tokio::spawn(news.clone().run_loop(config.snapshot_interval));
+
     let state = AppState::new(store, config.app_token, config.stale_after, config.tz)
         .with_codex_connect(codex_connect, http)
         .with_claude(claude_connect, Arc::new(defaults.claude.clone()))
         .with_registry(registry)
         .with_mail(mail)
-        .with_home(home);
+        .with_home(home)
+        .with_news(news);
     let app = router(state);
     let listener = match tokio::net::TcpListener::bind(&config.bind).await {
         Ok(l) => l,

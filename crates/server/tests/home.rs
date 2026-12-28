@@ -193,7 +193,7 @@ fn lios(tag: &str, instances: &[(&str, &str)]) -> Lios {
         mail_url: None,
         mail_token: None,
         mail_accounts: Vec::new(),
-        mail_ai_base_url: None,
+        ai_base_url: None,
         mail_ai_key: None,
         mail_ai_model: None,
         ha_instances: instances
@@ -204,6 +204,10 @@ fn lios(tag: &str, instances: &[(&str, &str)]) -> Lios {
                 token: Some(HA_TOKEN.to_string()),
             })
             .collect(),
+        news_prompt: None,
+        news_ai_key: None,
+        news_ai_model: None,
+        news_feeds: Vec::new(),
     };
     let registry = Arc::new(Registry::load(dir.join("settings.json"), defaults).unwrap());
     let store = Arc::new(Store::open_in_memory().unwrap());

@@ -3,7 +3,9 @@ use std::time::Duration;
 use chrono_tz::Tz;
 use lios_connectors::{ClaudeCli, ClaudeConnector, CodexAuthStore, CodexEndpoints};
 
-use crate::connectors::{validate_instance, ConnectorDefaults, InstanceDefault};
+use crate::connectors::{
+    validate_instance, ConnectorDefaults, FeedDefault, InstanceDefault, DEFAULT_NEWS_FEEDS,
+};
 
 pub const DEFAULT_BIND: &str = "0.0.0.0:8080";
 pub const DEFAULT_DB_PATH: &str = "/data/lios.db";
@@ -144,10 +146,20 @@ impl Config {
             mail_url: env_nonempty("MAIL_MCP_URL"),
             mail_token: env_nonempty("MAIL_MCP_TOKEN"),
             mail_accounts: parse_mail_accounts(env_nonempty("LIOS_MAIL_ACCOUNTS")),
-            mail_ai_base_url: env_nonempty("LITELLM_BASE_URL"),
+            ai_base_url: env_nonempty("LITELLM_BASE_URL"),
             mail_ai_key: env_nonempty("LIOS_AI_KEY"),
             mail_ai_model: env_nonempty("LIOS_AI_MODEL"),
             ha_instances: parse_ha_instances(env_nonempty("LIOS_HA_INSTANCES"), env_nonempty)?,
+            news_prompt: env_nonempty("LIOS_NEWS_PROMPT"),
+            news_ai_key: env_nonempty("LIOS_NEWS_AI_KEY"),
+            news_ai_model: env_nonempty("LIOS_NEWS_AI_MODEL"),
+            news_feeds: DEFAULT_NEWS_FEEDS
+                .iter()
+                .map(|(name, url)| FeedDefault {
+                    name: name.to_string(),
+                    url: url.to_string(),
+                })
+                .collect(),
         };
         let ha_sensor_stale_secs =
             env_u64("LIOS_HA_SENSOR_STALE_SECS", DEFAULT_HA_SENSOR_STALE_SECS)?;
