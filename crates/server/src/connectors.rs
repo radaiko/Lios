@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 use lios_connector_sdk::Connector;
 use lios_connectors::caldav::CalDavEndpoint;
 use lios_connectors::ha::{self, HaEndpoint};
+use lios_connectors::infra::checks::Expected;
 use lios_connectors::paperless::PaperlessEndpoint;
 use lios_connectors::{
     ClaudeConnector, CodexAuthStore, CodexConnector, CodexEndpoints, LiteLlmCodexConnector,
@@ -21,6 +22,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::documents::DocumentSettings;
 use crate::documents_judge::Judge;
+use crate::infra_config::{
+    InfraDefaults, CHECKS, CHECK_FIELDS, K3S, K3S_FIELDS, PBS, PBS_FIELDS, PROXMOX, PROXMOX_FIELDS,
+    TRUENAS, TRUENAS_FIELDS,
+};
 use crate::mail::MailSettings;
 use crate::mail_classify::{Classifier, DEFAULT_MODEL};
 use crate::news::NewsSettings;
@@ -30,6 +35,7 @@ const MAX_VALUE_LEN: usize = 4096;
 const MAX_ACCOUNT_LEN: usize = 128;
 const MAX_ACCOUNTS: usize = 50;
 const MAX_INSTANCES: usize = 10;
+const MAX_CHECKS: usize = 50;
 const MAX_INSTANCE_LEN: usize = 32;
 const MAX_ENTITIES: usize = 20;
 const MAX_PROMPT_CHARS: usize = 8000;
@@ -65,6 +71,12 @@ pub enum FieldKind {
     Multiline,
     /// The name of one of the local models.
     Model,
+    /// A whole number from 1 to `max`.
+    Number {
+        max: u32,
+    },
+    /// "true" or "false".
+    Switch,
 }
 
 impl FieldKind {
@@ -75,6 +87,8 @@ impl FieldKind {
             FieldKind::Text => "text",
             FieldKind::Multiline => "multiline",
             FieldKind::Model => "model",
+            FieldKind::Number { .. } => "number",
+            FieldKind::Switch => "switch",
         }
     }
 }
@@ -129,7 +143,7 @@ pub const DEFAULT_NEWS_FEEDS: [(&str, &str); 5] = [
 
 /// Every connector the app can configure, whatever it feeds. For the fetched ones the id
 /// is also the history provider key.
-pub const CONNECTORS: [Descriptor; 11] = [
+pub const CONNECTORS: [Descriptor; 16] = [
     Descriptor {
         id: "openrouter",
         name: "OpenRouter",
@@ -299,6 +313,41 @@ pub const CONNECTORS: [Descriptor; 11] = [
             },
         ],
     },
+    Descriptor {
+        id: CHECKS,
+        name: "Service checks",
+        group: "Infrastructure",
+        login: false,
+        fields: &[],
+    },
+    Descriptor {
+        id: PROXMOX,
+        name: "Proxmox VE",
+        group: "Infrastructure",
+        login: false,
+        fields: PROXMOX_FIELDS,
+    },
+    Descriptor {
+        id: PBS,
+        name: "Proxmox Backup Server",
+        group: "Infrastructure",
+        login: false,
+        fields: PBS_FIELDS,
+    },
+    Descriptor {
+        id: K3S,
+        name: "Kubernetes (k3s)",
+        group: "Infrastructure",
+        login: false,
+        fields: K3S_FIELDS,
+    },
+    Descriptor {
+        id: TRUENAS,
+        name: "TrueNAS",
+        group: "Infrastructure",
+        login: false,
+        fields: TRUENAS_FIELDS,
+    },
 ];
 
 /// What every Home Assistant instance is configured with.
@@ -418,6 +467,7 @@ pub struct ConnectorDefaults {
     pub paperless_web_url: Option<String>,
     /// What needs action; the server's own or the built-in one.
     pub documents_prompt: Option<String>,
+    pub infra: InfraDefaults,
 }
 
 impl ConnectorDefaults {
@@ -437,7 +487,12 @@ impl ConnectorDefaults {
             ("calendar_caldav", "url") => self.caldav_url.as_deref(),
             ("calendar_caldav", "username") => self.caldav_username.as_deref(),
             ("calendar_caldav", "password") => self.caldav_password.as_deref(),
-            _ => None,
+            _ => self
+                .infra
+                .values
+                .iter()
+                .find(|((i, k), _)| *i == id && *k == key)
+                .map(|(_, v)| v.as_str()),
         }
     }
 }
@@ -502,6 +557,23 @@ impl Instance {
     }
 }
 
+/// One configured service check.
+pub struct CheckEntry {
+    pub name: String,
+    pub enabled: bool,
+    pub source: Source,
+    values: Vec<(&'static str, Option<String>, Source)>,
+}
+
+impl CheckEntry {
+    pub fn value(&self, key: &str) -> (Option<&str>, Source) {
+        self.values
+            .iter()
+            .find(|(k, ..)| *k == key)
+            .map_or((None, Source::Unset), |(_, v, from)| (v.as_deref(), *from))
+    }
+}
+
 /// A change to one instance from the app.
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -552,7 +624,8 @@ pub struct Change {
     /// Mail only: `true` adds or switches on, `false` switches off, `null` removes.
     #[serde(default)]
     pub accounts: BTreeMap<String, Option<bool>>,
-    /// Home Assistant only: an object adds or changes an instance, `null` removes it.
+    /// Home Assistant instances and service checks: an object adds or changes one,
+    /// `null` removes it.
     #[serde(default)]
     pub instances: BTreeMap<String, Option<InstanceChange>>,
     /// News only, by address: an object adds or changes a feed, `null` removes it.
@@ -922,6 +995,47 @@ impl Registry {
             .collect()
     }
 
+    /// The server's service checks in their order, then those added in the app.
+    pub fn checks(&self) -> Vec<CheckEntry> {
+        let changed = self.settings(CHECKS).instances;
+        let server = &self.defaults.infra.checks;
+        let added = changed
+            .keys()
+            .filter(|name| !server.iter().any(|d| d.name == **name));
+        server
+            .iter()
+            .map(|d| (&d.name, Some(d)))
+            .chain(added.map(|name| (name, None)))
+            .filter_map(|(name, default)| {
+                let setting = changed.get(name).cloned().unwrap_or_default();
+                if setting.removed {
+                    return None;
+                }
+                let values = CHECK_FIELDS
+                    .iter()
+                    .map(|field| {
+                        let server = default.and_then(|d| d.values.get(field.key));
+                        match (setting.values.get(field.key), server) {
+                            (Some(v), _) => (field.key, Some(v.clone()), Source::App),
+                            (None, Some(v)) => (field.key, Some(v.clone()), Source::Server),
+                            (None, None) => (field.key, None, Source::Unset),
+                        }
+                    })
+                    .collect();
+                Some(CheckEntry {
+                    name: name.clone(),
+                    enabled: setting.enabled,
+                    source: if default.is_some() {
+                        Source::Server
+                    } else {
+                        Source::App
+                    },
+                    values,
+                })
+            })
+            .collect()
+    }
+
     /// All enabled connectors.
     pub fn active(&self) -> Vec<Arc<dyn Connector>> {
         CONNECTORS.iter().filter_map(|c| self.build(c.id)).collect()
@@ -977,14 +1091,14 @@ impl Registry {
         if entry.accounts.len() > MAX_ACCOUNTS {
             return Err(UpdateError::Invalid("too many mail accounts".to_string()));
         }
-        if !change.instances.is_empty() && connector.id != HOME_ASSISTANT {
+        if !change.instances.is_empty() && ![HOME_ASSISTANT, CHECKS].contains(&connector.id) {
             return Err(UpdateError::Invalid(
                 "this connector has no instances".to_string(),
             ));
         }
         for (name, change) in change.instances {
             let name = validate_instance(&name).map_err(UpdateError::Invalid)?;
-            self.change_instance(entry, name, change)
+            self.change_instance(connector.id, entry, name, change)
                 .map_err(UpdateError::Invalid)?;
         }
         if !change.feeds.is_empty() && connector.id != NEWS {
@@ -1018,6 +1132,14 @@ impl Registry {
                 "token",
                 "enter the Paperless MCP token together with a new Paperless MCP URL",
             )),
+            PROXMOX | PBS | K3S => {
+                Some(("url", "token", "enter the token together with a new URL"))
+            }
+            TRUENAS => Some((
+                "url",
+                "api_key",
+                "enter the API key together with a new TrueNAS URL",
+            )),
             _ => None,
         };
         if let Some((url, secret, message)) = paired {
@@ -1033,13 +1155,25 @@ impl Registry {
 
     fn change_instance(
         &self,
+        connector: &str,
         entry: &mut Settings,
         name: String,
         change: Option<InstanceChange>,
     ) -> Result<(), String> {
-        let server = self.defaults.ha_instances.iter().find(|d| d.name == name);
+        let checks = connector == CHECKS;
+        let server_names: Vec<&String> = if checks {
+            self.defaults.infra.checks.iter().map(|d| &d.name).collect()
+        } else {
+            self.defaults.ha_instances.iter().map(|d| &d.name).collect()
+        };
+        let fields: &[Field] = if checks {
+            &CHECK_FIELDS
+        } else {
+            &INSTANCE_FIELDS
+        };
+        let server = server_names.contains(&&name);
         let Some(change) = change else {
-            if server.is_some() {
+            if server {
                 // The app's values and mapping go with it.
                 let removed = InstanceSetting {
                     removed: true,
@@ -1051,24 +1185,24 @@ impl Registry {
             }
             return Ok(());
         };
-        if server.is_none() && !entry.instances.contains_key(&name) {
+        if !server && !entry.instances.contains_key(&name) {
             // Names that only differ in case would be confused with each other.
             let taken = entry
                 .instances
                 .keys()
-                .chain(self.defaults.ha_instances.iter().map(|d| &d.name))
+                .chain(server_names.iter().copied())
                 .any(|other| other.eq_ignore_ascii_case(&name));
             if taken {
                 return Err("an instance with this name exists already".to_string());
             }
         }
-        let instance = entry.instances.entry(name).or_default();
+        let instance = entry.instances.entry(name.clone()).or_default();
         instance.removed = false;
         if let Some(enabled) = change.enabled {
             instance.enabled = enabled;
         }
         for (key, value) in change.values {
-            let field = INSTANCE_FIELDS
+            let field = fields
                 .iter()
                 .find(|f| f.key == key)
                 .ok_or_else(|| format!("unknown setting: {key}"))?;
@@ -1078,9 +1212,15 @@ impl Registry {
                 }
                 Some(value) => {
                     let value = validate(field, &value)?;
+                    if key == "status" && Expected::parse(&value).is_none() {
+                        return Err(format!("{} looks like 200 or 200-299", field.label));
+                    }
                     instance.values.insert(key, value);
                 }
             }
+        }
+        if checks && !change.roles.is_empty() {
+            return Err("a service check has no roles".to_string());
         }
         for (key, ids) in change.roles {
             let role = ha::role(&key).ok_or_else(|| format!("unknown role: {key}"))?;
@@ -1092,15 +1232,24 @@ impl Registry {
             }
         }
         let has_app_url = instance.values.contains_key("url");
-        let server_token =
-            !instance.values.contains_key("token") && server.is_some_and(|d| d.token.is_some());
-        if has_app_url && server_token {
+        let server_token = !instance.values.contains_key("token")
+            && self
+                .defaults
+                .ha_instances
+                .iter()
+                .any(|d| d.name == name && d.token.is_some());
+        if !checks && has_app_url && server_token {
             return Err(
                 "enter the Home Assistant token together with a new Home Assistant URL".to_string(),
             );
         }
-        if entry.instances.len() > MAX_INSTANCES {
-            return Err("too many Home Assistant instances".to_string());
+        let limit = if checks { MAX_CHECKS } else { MAX_INSTANCES };
+        if entry.instances.len() > limit {
+            return Err(if checks {
+                "too many service checks".to_string()
+            } else {
+                "too many Home Assistant instances".to_string()
+            });
         }
         Ok(())
     }
@@ -1321,6 +1470,14 @@ fn validate(field: &Field, value: &str) -> Result<String, String> {
     }
     if value.is_empty() || value.len() > MAX_VALUE_LEN || value.chars().any(char::is_control) {
         return Err(format!("{label} must be a single non-empty line"));
+    }
+    if let FieldKind::Number { max } = field.kind {
+        if !value.parse().is_ok_and(|n: u32| (1..=max).contains(&n)) {
+            return Err(format!("{label}: a whole number from 1 to {max}"));
+        }
+    }
+    if field.kind == FieldKind::Switch && !matches!(value, "true" | "false") {
+        return Err(format!("{label} is true or false"));
     }
     if field.kind == FieldKind::Url {
         let url = reqwest::Url::parse(value).ok().filter(|url| {

@@ -21,7 +21,8 @@ Requirements and design live in [docs/requirements.md](docs/requirements.md) and
 
 Workspace: `crates/connector-sdk` (connector trait), `crates/connectors` (OpenRouter,
 Claude through Claude Code, Codex with its own OAuth login and optional LiteLLM traffic counts,
-the mail and Paperless MCP clients, Home Assistant, RSS/Atom feeds and CalDAV),
+the mail and Paperless MCP clients, Home Assistant, RSS/Atom feeds, CalDAV and the infrastructure
+sources),
 `crates/server` (append-only SQLite history, 15-minute scheduler, bearer-token JSON
 API, mail sync, news feeds, documents, phone uploads and health endpoints).
 
@@ -68,6 +69,16 @@ Environment variables:
 | `LIOS_HA_<NAME>_URL` | no | — | address of that instance (`<NAME>` in capitals, `_` for spaces and `-`) |
 | `LIOS_HA_<NAME>_TOKEN` | no | — | long-lived access token for it |
 | `LIOS_HA_SENSOR_STALE_SECS` | no | `86400` | a sensor not reported for longer than this is stale |
+| `LIOS_CHECKS` | no | — | comma list of service check names; more can be added in the app |
+| `LIOS_CHECK_<NAME>_URL`, `_STATUS`, `_KEYWORD`, `_TIMEOUT_SECS`, `_INSECURE` | no | — | that check: address, expected status (`200` or `200-299`), text the body must hold, timeout (1–30 s, default 10), accept a self-signed certificate |
+| `LIOS_PROXMOX_URL`, `_TOKEN` | no | — | Proxmox VE, e.g. `https://pve.example:8006`; token `user@realm!name=secret` |
+| `LIOS_PBS_URL`, `_TOKEN` | no | — | Proxmox Backup Server, e.g. `https://pbs.example:8007`; token `user@realm!name:secret` |
+| `LIOS_PBS_MAX_AGE_DAYS`, `_TASK_WINDOW_DAYS` | no | `8`, `3` | when a backup is overdue; how far back failed tasks count |
+| `LIOS_K3S_URL`, `_TOKEN`, `_CA_CERT` | no | in cluster | Kubernetes API for a remote cluster; `_CA_CERT` is the PEM text |
+| `LIOS_K3S_EXCLUDE_NAMESPACES`, `_PENDING_MINUTES` | no | —, `10` | namespaces left out; how long a pod may be `Pending` |
+| `LIOS_TRUENAS_URL`, `_API_KEY` | no | — | TrueNAS, `https` only |
+| `LIOS_PROXMOX_THRESHOLD_PERCENT`, `LIOS_PBS_…`, `LIOS_TRUENAS_…` | no | `90` | usage above this is a warning |
+| `LIOS_PROXMOX_INSECURE`, `LIOS_PBS_…`, `LIOS_K3S_…`, `LIOS_TRUENAS_…` | no | `false` | `true` accepts a self-signed certificate |
 
 Endpoints (all except `/healthz` require `Authorization: Bearer <LIOS_...>`):
 
@@ -108,6 +119,10 @@ Endpoints (all except `/healthz` require `Authorization: Bearer <LIOS_...>`):
   `state` (`ok`, `stale`, `failed`, `not_configured`), `value`, `unit` and `reason`; a missing
   value is `null`, never 0. Daily history of the last 30 days: `daily` (solar),
   `odometer_daily` and `charged_daily` (car)
+- `GET /v1/infrastructure` — per source `status` (`ok`, `stale`, `failed`, `not_connected`,
+  `not_configured`, `pending`, `disabled`), `error` and `counts`; `problems` (failed first, then
+  warning; `outdated` when its source was not reached since), `healthy` (only of sources that
+  are `ok`), total `counts` with `unreached`, and `daily` problem counts per source
 - `GET /v1/calendar[?tz=]` — `days` (today and tomorrow, `null` until a source was read), per
   source `status` and `complete`
 - `POST /v1/uploads/calendar` — the iPhone's events from yesterday on,
@@ -263,6 +278,34 @@ later syncs add the finished days, also after a downtime. The odometer is kept p
 the first sync on. A day without data has no entry. The database also keeps every snapshot,
 **including the car's location**, so its backups hold a location history.
 
+### Infrastructure
+
+Settings → Connectors → Infrastructure has five connectors, each with its own settings, status
+and poll, so that a slow or failing one holds no other back. All of them only send `GET`
+requests: Lios never restarts, changes or acknowledges anything. A value set in the app wins
+over the variables above, secrets are never returned, and a URL entered in the app needs the
+token entered in the app. A source that is not reached, or only in part, is reported as such and
+never counts as "no problems".
+
+| Connector | Reports | Read-only access to give it |
+|---|---|---|
+| Service checks | per configured address: HTTP status, optional text, latency | none; this is how "service unreachable" is checked |
+| Proxmox VE | nodes online, CPU/RAM/root disk; VMs and containers with "start at boot" that are not running | API token with role `PVEAuditor` on `/` |
+| Proxmox Backup Server | age of each group's last backup, failed tasks, datastore usage | API token with role `Audit` on `/` (user and token) |
+| Kubernetes (k3s) | nodes, failing and long-pending pods, workloads short of replicas, Longhorn volumes | `k8s/rbac.yaml`: the `view` role plus nodes and Longhorn volumes |
+| TrueNAS | pool health and usage, disks, active alerts, failed SMART tests | API key of a user with the read-only admin role |
+
+"Accept a self-signed certificate" switches certificate checking off for that source, so
+whoever can intercept the connection can read the token; for k3s prefer the CA certificate.
+
+TrueNAS is read over its REST API (`/api/v2.0`), which is deprecated since 25.04 and **removed
+in TrueNAS 26**; there the connector shows "failed". TrueNAS 25.10 dropped the SMART results
+endpoint, so failing disks show through its alerts only. TrueNAS revokes an API key that arrives
+over plain HTTP, so Lios refuses to send it that way.
+
+The database keeps the last findings per source and, per day, the number of failed and warning
+findings.
+
 ### Health data and backup
 
 Phone-only weight, steps and sleep arrive through `POST /v1/uploads/health`. Two tables hold it in
@@ -281,7 +324,7 @@ tables are present and restore by replacing the database file while the server i
 ### Connector settings
 
 Settings → Connectors in the app lists every data source, grouped by area (AI usage,
-Health, Car and Solar, Mail, Calendar, News, Documents), and can turn each on or off and change its credentials. While Apple Health is
+Health, Car and Solar, Mail, Calendar, News, Documents, Infrastructure), and can turn each on or off and change its credentials. While Apple Health is
 off, uploads are refused and the phone catches up when it is on again. The variables
 above are the defaults; a value set in the app wins until it is removed there. A
 connector that is off is not fetched and is left out of `/v1/ai-usage/latest`; its
@@ -328,7 +371,7 @@ There is no Ingress: the service is reachable on the LAN/VPN only.
 
 SwiftUI app in `app/ios` (xcodegen `project.yml`, bundle id `dev.radaiko.lios`).
 The app is organized as tabs: Daily, Mail, News, Health and AI Usage. Daily has a tile
-per indicator; the Car and Solar tiles open their detail screens. Set the server base URL and
+per indicator; the Car, Solar and Infrastructure tiles open their detail screens. Set the server base URL and
 bearer token in Settings, behind the gear on Daily (saved automatically on the device).
 
 The Health tab reads body weight, steps and sleep from Apple Health (HealthKit,

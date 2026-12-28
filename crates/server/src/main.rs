@@ -8,6 +8,7 @@ use lios_server::config::Config;
 use lios_server::connectors::{Registry, CONNECTORS};
 use lios_server::documents::DocumentService;
 use lios_server::home::HomeService;
+use lios_server::infra::InfraService;
 use lios_server::mail::MailService;
 use lios_server::news::NewsService;
 use lios_server::scheduler;
@@ -153,6 +154,13 @@ async fn main() {
     };
     tokio::spawn(calendar.clone().run_loop(config.snapshot_interval));
 
+    let infra = Arc::new(InfraService::new(
+        registry.clone(),
+        store.clone(),
+        config.tz,
+    ));
+    infra.spawn(config.snapshot_interval);
+
     let state = AppState::new(store, config.app_token, config.stale_after, config.tz)
         .with_codex_connect(codex_connect, http)
         .with_claude(claude_connect, Arc::new(defaults.claude.clone()))
@@ -161,7 +169,8 @@ async fn main() {
         .with_home(home)
         .with_news(news)
         .with_documents(documents)
-        .with_calendar(calendar);
+        .with_calendar(calendar)
+        .with_infra(infra);
     let app = router(state);
     let listener = match tokio::net::TcpListener::bind(&config.bind).await {
         Ok(l) => l,

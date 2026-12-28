@@ -5,6 +5,7 @@ pub mod calendar;
 pub mod claude;
 pub mod codex;
 pub mod ha;
+pub mod infra;
 pub mod litellm_codex;
 pub mod mail;
 pub mod mcp;

@@ -59,6 +59,7 @@ fn defaults(dir: &Path, openrouter_url: &str) -> ConnectorDefaults {
         paperless_token: None,
         paperless_web_url: None,
         documents_prompt: None,
+        infra: Default::default(),
     }
 }
 

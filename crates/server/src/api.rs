@@ -27,6 +27,9 @@ use crate::documents::DocumentService;
 use crate::documents_api;
 use crate::home::HomeService;
 use crate::home_api;
+use crate::infra::InfraService;
+use crate::infra_api;
+use crate::infra_config::{CHECKS, INFRA};
 use crate::mail::MailService;
 use crate::mail_api;
 use crate::news::NewsService;
@@ -53,6 +56,7 @@ pub struct AppState {
     pub news: Option<Arc<NewsService>>,
     pub calendar: Option<Arc<CalendarService>>,
     pub documents: Option<Arc<DocumentService>>,
+    pub(crate) infra: Option<Arc<InfraService>>,
     pub registry: Option<Arc<Registry>>,
 }
 
@@ -73,6 +77,7 @@ impl AppState {
             news: None,
             calendar: None,
             documents: None,
+            infra: None,
             registry: None,
         }
     }
@@ -114,6 +119,11 @@ impl AppState {
 
     pub fn with_calendar(mut self, calendar: Arc<CalendarService>) -> Self {
         self.calendar = Some(calendar);
+        self
+    }
+
+    pub fn with_infra(mut self, infra: Arc<InfraService>) -> Self {
+        self.infra = Some(infra);
         self
     }
 
@@ -162,6 +172,7 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/news", get(news_api::get_news))
         .route("/v1/news/seen", post(news_api::mark_seen))
         .route("/v1/news/rerank", post(news_api::rerank))
+        .route("/v1/infrastructure", get(infra_api::get_infrastructure))
         .route("/v1/documents", get(documents_api::get_documents))
         .route("/v1/documents/seen", post(documents_api::mark_seen))
         .route("/v1/models", get(models_list))
@@ -486,6 +497,9 @@ async fn connector_json(
         let (status, reason, _) =
             calendar_api::source_status(state, connector.id, state.stale_after, Utc::now())?;
         (json!(status), json!(reason))
+    } else if INFRA.contains(&connector.id) {
+        let source = infra_api::source_state(state, registry, connector.id, Utc::now())?;
+        (json!(source.status), json!(source.error))
     } else {
         let source = build_source(state, connector.id, Utc::now())?;
         (source["status"].clone(), source["error"].clone())
@@ -531,9 +545,11 @@ async fn connector_json(
         // Why the model is not running, if it should.
         "notice": ai_notice(state, connector.id).filter(|_| enabled),
         "accounts": accounts,
-        "instances": (connector.id == HOME_ASSISTANT)
-            .then(|| instances_json(state, registry))
-            .transpose()?,
+        "instances": match connector.id {
+            HOME_ASSISTANT => Some(instances_json(state, registry)?),
+            CHECKS => Some(infra_api::checks_json(state, registry)?),
+            _ => None,
+        },
         "id": connector.id,
         "name": connector.name,
         "group": connector.group,
@@ -933,6 +949,10 @@ async fn connector_update(
     } else if connector.id == DOCUMENTS {
         if let Some(documents) = &state.documents {
             documents.clone().recheck().await;
+        }
+    } else if let Some(id) = INFRA.iter().find(|id| **id == connector.id) {
+        if let Some(infra) = &state.infra {
+            infra.clone().recheck(id).await;
         }
     } else {
         refresh(&state, fetched_with).await;

@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// The Home Assistant instances: one row each, and adding another.
+/// Home Assistant instances or service checks: one row each, and adding another.
 struct InstanceSections: View {
     @Binding var connector: ConnectorInfo
     let instances: [ConnectorInstance]
@@ -8,6 +8,8 @@ struct InstanceSections: View {
     @State private var errorText: String?
 
     private let client = ApiClient()
+
+    private var isChecks: Bool { connector.id == "checks" }
 
     var body: some View {
         Section {
@@ -22,19 +24,21 @@ struct InstanceSections: View {
                     }
                 }
             }
-            TextField("Name of a new instance", text: $newName)
+            TextField(isChecks ? "Name of a new check" : "Name of a new instance", text: $newName)
                 .autocorrectionDisabled()
                 .submitLabel(.done)
                 .onSubmit { add() }
-            Button("Add instance") { add() }
+            Button(isChecks ? "Add check" : "Add instance") { add() }
                 .disabled(trimmed.isEmpty)
             if let errorText {
                 Text(errorText).foregroundStyle(.red)
             }
         } header: {
-            Text("Instances")
+            Text(isChecks ? "Checks" : "Instances")
         } footer: {
-            Text("Each instance has its own address, token and entities. Lios only reads from them.")
+            Text(isChecks
+                ? "Each check asks one address and reports whether it answers as expected."
+                : "Each instance has its own address, token and entities. Lios only reads from them.")
         }
     }
 
@@ -88,7 +92,7 @@ struct InstanceView: View {
         .navigationTitle(name)
         .navigationBarTitleDisplayMode(.inline)
         .confirmationDialog(
-            "Remove \(name)? Its history is kept.",
+            connector.id == "checks" ? "Remove \(name)?" : "Remove \(name)? Its history is kept.",
             isPresented: $confirmRemove,
             titleVisibility: .visible
         ) {
@@ -128,14 +132,17 @@ struct InstanceView: View {
                     }
                 }
             } header: {
-                Text(field.label)
+                // A switch carries its own label.
+                if field.kind != "switch" { Text(field.label) }
             } footer: {
                 Text(sourceText(field.source))
             }
         }
 
-        roles(instance, section: "car", title: "Car entities")
-        roles(instance, section: "solar", title: "Solar entities")
+        if !instance.roles.isEmpty {
+            roles(instance, section: "car", title: "Car entities")
+            roles(instance, section: "solar", title: "Solar entities")
+        }
 
         Section {
             Button("Save") {
@@ -146,7 +153,7 @@ struct InstanceView: View {
             if let errorText {
                 Text(errorText).foregroundStyle(.red)
             }
-            Button("Remove instance", role: .destructive) {
+            Button(connector.id == "checks" ? "Remove check" : "Remove instance", role: .destructive) {
                 confirmRemove = true
             }
         }
@@ -155,11 +162,16 @@ struct InstanceView: View {
     private func input(_ field: ConnectorField) -> some View {
         let text = draft(field.key, saved: field.value ?? "")
         return Group {
-            if field.kind == "secret" {
+            if field.kind == "switch" {
+                Toggle(field.label, isOn: Binding(
+                    get: { text.wrappedValue == "true" || text.wrappedValue == "1" },
+                    set: { text.wrappedValue = $0 ? "true" : "false" }
+                ))
+            } else if field.kind == "secret" {
                 SecureField(field.source == "unset" ? "Enter value" : "Enter a new value to replace", text: text)
             } else {
-                TextField("http://…", text: text)
-                    .keyboardType(.URL)
+                TextField(field.kind == "url" ? "http://…" : "Default", text: text)
+                    .keyboardType(field.kind == "url" ? .URL : field.kind == "number" ? .numberPad : .default)
             }
         }
         .textInputAutocapitalization(.never)

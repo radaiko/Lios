@@ -213,6 +213,7 @@ fn lios(tag: &str, instances: &[(&str, &str)]) -> Lios {
         paperless_token: None,
         paperless_web_url: None,
         documents_prompt: None,
+        infra: Default::default(),
     };
     let registry = Arc::new(Registry::load(dir.join("settings.json"), defaults).unwrap());
     let store = Arc::new(Store::open_in_memory().unwrap());
