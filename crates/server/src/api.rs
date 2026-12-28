@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::extract::{Path, Query, State};
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
@@ -171,7 +171,11 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/health/latest", get(health_latest))
         .route(
             "/v1/t3-usage",
-            get(crate::t3_usage_api::get).post(crate::t3_usage_api::upload),
+            get(crate::t3_usage_api::get)
+                .post(crate::t3_usage_api::upload)
+                .layer(DefaultBodyLimit::max(
+                    crate::t3_usage::MAX_UPLOAD_BODY_BYTES,
+                )),
         )
         .route("/v1/car", get(home_api::car))
         .route("/v1/solar", get(home_api::solar))

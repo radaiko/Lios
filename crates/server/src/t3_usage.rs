@@ -13,6 +13,8 @@ use crate::t3_usage_store::T3UsageRow;
 pub const MAX_BUCKETS: usize = 5000;
 pub const MAX_NAME_LEN: usize = 200;
 pub const MAX_RANGE_DAYS: i64 = 400;
+/// Large enough for MAX_BUCKETS buckets with maximum-length, JSON-escaped names.
+pub const MAX_UPLOAD_BODY_BYTES: usize = 32 * 1024 * 1024;
 /// A machine is stale when its last upload is older than one hour.
 pub const STALE_AFTER_SECS: i64 = 3600;
 
@@ -106,9 +108,9 @@ pub fn validate_upload(body: &Value) -> Result<ValidatedT3Upload, String> {
     if since > until {
         return Err("since_day must not be after until_day".to_string());
     }
-    if until.signed_duration_since(since).num_days() > MAX_RANGE_DAYS {
+    if until.signed_duration_since(since).num_days() >= MAX_RANGE_DAYS {
         return Err(format!(
-            "T3 usage day range must not exceed {MAX_RANGE_DAYS} days"
+            "T3 usage day range must not exceed {MAX_RANGE_DAYS} days inclusive"
         ));
     }
     let mut buckets = Vec::with_capacity(request.buckets.len());
@@ -326,6 +328,15 @@ mod tests {
         bad["since_day"] = json!("2030-01-02");
         bad["until_day"] = json!("2031-03-01");
         assert!(validate_upload(&bad).is_err());
+
+        // 400 days inclusive is allowed; 401 is not.
+        let mut at_max = body(vec![bucket("2029-01-01", "claude", "claude-x", 0.5, 10)]);
+        at_max["since_day"] = json!("2029-01-01");
+        at_max["until_day"] = json!("2030-02-04");
+        assert!(validate_upload(&at_max).is_ok());
+        let mut too_long = at_max.clone();
+        too_long["until_day"] = json!("2030-02-05");
+        assert!(validate_upload(&too_long).is_err());
     }
 
     #[test]

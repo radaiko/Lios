@@ -362,10 +362,12 @@ machine pushes its own numbers.
    ```
 
    `LIOS_T3_UPLOAD_TOKEN_FILE` can point to a file containing the token instead of
-   putting it in the environment; `LIOS_T3_MACHINE` defaults to the hostname. The
-   unit's `PATH` includes `~/.local/bin`, `/usr/local/bin`, `/usr/bin` and `/bin`; if
-   `t3` is installed elsewhere (for example under nvm), override `PATH` in the env
-   file. The token is never printed.
+   putting it in the environment. `LIOS_T3_MACHINE` is required for both uploads and
+   `--dry-run`; there is no hostname fallback, so two T3 data sets on one host can use
+   different names and never overwrite each other. The unit's `PATH` includes
+   `~/.local/bin`, `/usr/local/bin`, `/usr/bin` and `/bin`; if `t3` is installed
+   elsewhere (for example under nvm), override `PATH` in the env file. The token is
+   never printed.
 4. Enable the timer:
 
    ```sh
@@ -375,13 +377,20 @@ machine pushes its own numbers.
    journalctl --user -u lios-t3-usage.service
    ```
 
-Every 15 minutes the collector runs `t3 usage tokens` for the last 35 UTC days
-including today (`--days N` changes the range) and keeps only the fields the server
-needs. Buckets that share day, provider and model are summed. `--input FILE` reads
-saved command output instead of running `t3`, and `--dry-run` prints the payload
-without sending it. Cost is an estimate at API list prices, not a subscription
-charge; periods with unpriced tokens are marked incomplete. A machine whose last
-upload is older than an hour is shown as stale.
+Every 15 minutes the collector runs `t3 usage tokens` for the last 7 UTC days
+including today (`--days 1..400` changes the range) and keeps only the fields the
+server needs. The default is short because T3 reads Claude logs, which are pruned
+after about 30 days: re-uploading a longer range would replace server history for days
+whose logs are already gone. For the first run, backfill once with `--days 30`. Buckets
+that share day, provider and model are summed. `--input FILE` reads saved command
+output instead of running `t3` (it must carry valid `sinceDay`/`untilDay`), and
+`--dry-run` prints the payload without sending it. A partial scan is refused: unresolved
+`accessRequests`, skipped files or a source status other than `ok`/`missing` fail with
+a short message, while malformed records only print a warning. Uploads refuse HTTP
+redirects (so the bearer token is never forwarded) and require HTTP 200 with an
+`accepted` count matching the buckets sent. Cost is an estimate at API list prices, not
+a subscription charge; periods with unpriced tokens are marked incomplete. A machine
+whose last upload is older than an hour is shown as stale.
 
 The database tables are `t3_usage_buckets` and `t3_usage_machines`; like the rest of
 the SQLite file they are covered by a whole-file backup. The append-only snapshot

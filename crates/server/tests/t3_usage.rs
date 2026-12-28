@@ -376,6 +376,45 @@ fn machine_without_uploads_has_empty_machines_and_incomplete_marks_only_its_peri
 }
 
 #[tokio::test]
+async fn upload_accepts_max_buckets_with_max_length_names() {
+    let store = Arc::new(Store::open_in_memory().unwrap());
+    let app = upload_app(store);
+    let day = "2030-01-02";
+    let long_name = "m".repeat(200);
+    let buckets: Vec<Value> = (0..5000)
+        .map(|_| bucket(day, &long_name, &long_name, 1, 0.0))
+        .collect();
+    let payload = upload_body("laptop", day, day, buckets);
+    let text = payload.to_string();
+    assert!(
+        text.len() > 2 * 1024 * 1024,
+        "fixture must exceed axum's default 2 MiB limit, got {} bytes",
+        text.len()
+    );
+    let (status, body) = send_json(
+        &app,
+        "POST",
+        "/v1/t3-usage",
+        Some(UPLOAD_TOKEN),
+        Some(payload),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["accepted"], 5000);
+
+    // Unauthorized requests are rejected before the large body is processed.
+    let (status, _) = send_json(
+        &app,
+        "POST",
+        "/v1/t3-usage",
+        Some(APP_TOKEN),
+        Some(json!({ "pad": "x".repeat(100) })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
 async fn upload_validation_rejects_bad_bodies() {
     let store = Arc::new(Store::open_in_memory().unwrap());
     let app = upload_app(store);

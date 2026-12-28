@@ -55,11 +55,21 @@ struct T3UsageSection: View {
             .pickerStyle(.segmented)
 
             let selected = selectedPeriod
+            let incomplete =
+                selected?.costIncomplete == true
+                || (selected?.unpricedTokens ?? 0) > 0
             row("Tokens", compactTokens(selected?.displayTokens))
             row("Output tokens", compactTokens(selected?.outputTokens))
-            row("Estimated cost", costText(selected?.costUsd))
+            row(
+                "Estimated cost",
+                costText(
+                    cost: selected?.costUsd,
+                    unpricedTokens: selected?.unpricedTokens,
+                    incomplete: incomplete
+                )
+            )
 
-            if selected?.costIncomplete == true {
+            if incomplete {
                 Label(
                     "Cost is incomplete: some usage has no API price.",
                     systemImage: "exclamationmark.triangle.fill"
@@ -86,10 +96,16 @@ struct T3UsageSection: View {
                         VStack(alignment: .trailing, spacing: 2) {
                             Text(compactTokens(model.tokens))
                                 .monospacedDigit()
-                            Text(costText(model.costUsd))
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .monospacedDigit()
+                            Text(
+                                costText(
+                                    cost: model.costUsd,
+                                    unpricedTokens: model.unpricedTokens,
+                                    incomplete: (model.unpricedTokens ?? 0) > 0
+                                )
+                            )
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
                         }
                     }
                 }
@@ -136,11 +152,22 @@ struct T3UsageSection: View {
         return trimmed + suffix
     }
 
-    private func costText(_ value: Double?) -> String {
-        guard let value, value.isFinite else { return "—" }
-        if value > 0 && value < 0.01 {
-            return String(format: "$%.4f", value)
+    private func costText(
+        cost: Double?,
+        unpricedTokens: Int?,
+        incomplete: Bool
+    ) -> String {
+        guard let cost, cost.isFinite else { return "—" }
+        let hasUnpriced = (unpricedTokens ?? 0) > 0 || incomplete
+        if cost <= 0 && hasUnpriced {
+            return "—"
         }
-        return String(format: "$%.2f", value)
+        let base: String
+        if cost > 0 && cost < 0.01 {
+            base = String(format: "$%.4f", cost)
+        } else {
+            base = String(format: "$%.2f", cost)
+        }
+        return hasUnpriced ? "\(base) (incomplete)" : base
     }
 }

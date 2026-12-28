@@ -10,7 +10,6 @@ import argparse
 import json
 import math
 import os
-import socket
 import subprocess
 import sys
 import urllib.error
@@ -18,7 +17,8 @@ import urllib.request
 from datetime import date, datetime, timedelta, timezone
 
 CONTRACT_VERSION = 6
-DEFAULT_DAYS = 35
+DEFAULT_DAYS = 7
+MAX_DAYS = 400
 MAX_NAME_LEN = 200
 
 
@@ -46,6 +46,45 @@ def check_contract(data):
         raise CollectorError(
             f"unsupported t3 usage contractVersion {version!r} (expected {CONTRACT_VERSION})"
         )
+
+
+def check_scan(data):
+    """Refuse a partial scan; a half-written log only warns."""
+    access_requests = data.get("accessRequests")
+    if not isinstance(access_requests, list):
+        raise CollectorError("t3 usage output has missing or invalid accessRequests")
+    if access_requests:
+        raise CollectorError(
+            f"t3 usage scan has {len(access_requests)} unresolved access request(s); refusing partial upload"
+        )
+    sources = data.get("sources")
+    if not isinstance(sources, list):
+        raise CollectorError("t3 usage output has missing or invalid sources")
+    for index, source in enumerate(sources):
+        if not isinstance(source, dict):
+            raise CollectorError(f"t3 usage source {index} is not an object")
+        status = source.get("status")
+        if not isinstance(status, str):
+            raise CollectorError(f"t3 usage source {index} has missing or invalid status")
+        skipped = source.get("skippedFiles", 0)
+        if isinstance(skipped, bool) or not isinstance(skipped, int) or skipped < 0:
+            raise CollectorError(f"t3 usage source {index} has invalid skippedFiles")
+        malformed = source.get("malformedRecords", 0)
+        if isinstance(malformed, bool) or not isinstance(malformed, int) or malformed < 0:
+            raise CollectorError(f"t3 usage source {index} has invalid malformedRecords")
+        if status not in ("ok", "missing"):
+            raise CollectorError(
+                f"t3 usage source {index} has status {status!r}; refusing partial upload"
+            )
+        if skipped > 0:
+            raise CollectorError(
+                f"t3 usage source {index} skipped {skipped} file(s); refusing partial upload"
+            )
+        if malformed > 0:
+            print(
+                f"lios-t3-usage: warning: source {index} had {malformed} malformed record(s)",
+                file=sys.stderr,
+            )
 
 
 def parse_usage_json(text, source):
@@ -91,10 +130,19 @@ def nonneg_number(value, field):
 def build_payload(data, machine, since_day, until_day):
     """Validate one `t3 usage tokens` JSON document and build the upload payload."""
     check_contract(data)
+    check_scan(data)
+    doc_since = parse_day("sinceDay", data.get("sinceDay"))
+    doc_until = parse_day("untilDay", data.get("untilDay"))
+    if doc_since > doc_until:
+        raise CollectorError("sinceDay must not be after untilDay")
+    if (doc_until - doc_since).days >= MAX_DAYS:
+        raise CollectorError(f"day range must not exceed {MAX_DAYS} days inclusive")
     since = parse_day("since_day", since_day)
     until = parse_day("until_day", until_day)
     if since > until:
         raise CollectorError("since_day must not be after until_day")
+    if (until - since).days >= MAX_DAYS:
+        raise CollectorError(f"day range must not exceed {MAX_DAYS} days inclusive")
     machine = clean_name("machine", machine)
 
     raw_buckets = data.get("buckets")
@@ -246,16 +294,20 @@ def upload_url():
 
 def machine_name():
     configured = os.environ.get("LIOS_T3_MACHINE", "").strip()
-    if configured:
-        return configured
-    try:
-        hostname = socket.gethostname().strip()
-    except OSError:
-        hostname = ""
-    return hostname or "unknown"
+    if not configured:
+        raise CollectorError("LIOS_T3_MACHINE is required")
+    return configured
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse redirects so the bearer token is never forwarded to another URL."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
 
 
 def send_payload(payload, url, token):
+    expected = len(payload.get("buckets", []))
     data = json.dumps(payload, separators=(",", ":")).encode("utf-8")
     request = urllib.request.Request(
         url,
@@ -267,29 +319,50 @@ def send_payload(payload, url, token):
             "Accept": "application/json",
         },
     )
+    opener = urllib.request.build_opener(_NoRedirectHandler())
     try:
-        with urllib.request.urlopen(request, timeout=30) as response:
-            response.read()
+        with opener.open(request, timeout=30) as response:
+            status = response.status
+            raw = response.read()
     except urllib.error.HTTPError as e:
         detail = ""
         try:
-            raw = e.read().decode("utf-8", "replace").strip()
-            if raw:
+            text = e.read().decode("utf-8", "replace").strip()
+            if text:
                 try:
-                    parsed = json.loads(raw)
+                    parsed = json.loads(text)
                     if isinstance(parsed, dict) and isinstance(parsed.get("error"), str):
                         detail = f": {parsed['error'][:200]}"
                     else:
-                        detail = f": {raw[:200]}"
+                        detail = f": {text[:200]}"
                 except json.JSONDecodeError:
-                    detail = f": {raw[:200]}"
+                    detail = f": {text[:200]}"
         except OSError:
             pass
+        finally:
+            e.close()
         raise CollectorError(f"upload failed: HTTP {e.code}{detail}") from None
     except urllib.error.URLError as e:
         raise CollectorError(f"upload failed: {e.reason}") from None
     except OSError as e:
         raise CollectorError(f"upload failed: {e.strerror or e}") from None
+    if status != 200:
+        raise CollectorError(f"upload failed: HTTP {status}")
+    try:
+        body = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        raise CollectorError("upload failed: invalid JSON response from server") from None
+    if not isinstance(body, dict):
+        raise CollectorError("upload failed: invalid JSON response from server")
+    accepted = body.get("accepted")
+    if (
+        isinstance(accepted, bool)
+        or not isinstance(accepted, int)
+        or accepted != expected
+    ):
+        raise CollectorError(
+            f"upload failed: server accepted {accepted!r} of {expected} bucket(s)"
+        )
 
 
 def parse_args(argv):
@@ -300,7 +373,7 @@ def parse_args(argv):
         "--days",
         type=int,
         default=DEFAULT_DAYS,
-        help=f"number of UTC days ending today (default {DEFAULT_DAYS})",
+        help=f"number of UTC days ending today, 1..{MAX_DAYS} (default {DEFAULT_DAYS})",
     )
     parser.add_argument(
         "--input",
@@ -319,8 +392,8 @@ def parse_args(argv):
 def main(argv=None):
     args = parse_args(argv)
     try:
-        if args.days < 1:
-            raise CollectorError("--days must be at least 1")
+        if args.days < 1 or args.days > MAX_DAYS:
+            raise CollectorError(f"--days must be between 1 and {MAX_DAYS}")
         today = datetime.now(timezone.utc).date()
         default_since = (today - timedelta(days=args.days - 1)).isoformat()
         default_until = today.isoformat()
@@ -339,15 +412,8 @@ def main(argv=None):
             data = parse_usage_json(stdout, "t3 usage")
 
         check_contract(data)
-        # A saved or returned document carries the range it actually covers; fall
-        # back to the requested range when those fields are absent.
         since_day = data.get("sinceDay")
         until_day = data.get("untilDay")
-        if not isinstance(since_day, str) or not since_day:
-            since_day = default_since
-        if not isinstance(until_day, str) or not until_day:
-            until_day = default_until
-
         payload = build_payload(data, machine_name(), since_day, until_day)
         if args.dry_run:
             print(json.dumps(payload, indent=2, sort_keys=True))

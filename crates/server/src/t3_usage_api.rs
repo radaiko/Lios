@@ -1,6 +1,6 @@
 //! `/v1/t3-usage`: machines push their T3 Code usage; the app reads the estimate.
 
-use axum::extract::State;
+use axum::extract::{Request, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -28,7 +28,7 @@ fn upload_not_found() -> Response {
 pub async fn upload(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(body): Json<Value>,
+    request: Request,
 ) -> Response {
     let Some(expected) = state.t3_upload_token.as_deref() else {
         return upload_not_found();
@@ -43,6 +43,30 @@ pub async fn upload(
                 .into_response()
         }
     }
+    // Authentication is done before reading or parsing a potentially large body.
+    let bytes =
+        match axum::body::to_bytes(request.into_body(), crate::t3_usage::MAX_UPLOAD_BODY_BYTES)
+            .await
+        {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                return (
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    Json(json!({ "error": "request body is too large" })),
+                )
+                    .into_response()
+            }
+        };
+    let body: Value = match serde_json::from_slice(&bytes) {
+        Ok(body) => body,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": format!("invalid T3 usage upload body: {e}") })),
+            )
+                .into_response()
+        }
+    };
     let upload = match crate::t3_usage::validate_upload(&body) {
         Ok(upload) => upload,
         Err(message) => {
