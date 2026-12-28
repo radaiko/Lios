@@ -10,8 +10,10 @@ use chrono::{DateTime, Utc};
 use chrono_tz::Tz;
 use http_body_util::BodyExt;
 use lios_connector_sdk::ProviderValues;
+use lios_connectors::{ClaudeCli, ClaudeConnector, CodexAuthStore, CodexEndpoints};
 use lios_server::api::{router, AppState};
-use lios_server::recap::{build, Kind, Period};
+use lios_server::connectors::{ConnectorDefaults, Registry};
+use lios_server::recap::{build, Kind, Period, Sources};
 use lios_server::store::{NewHealthMeasurement, Store};
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
@@ -98,9 +100,21 @@ impl Fixture {
     }
 
     fn recap(&self, kind: Kind, value: &str, now: &str) -> Value {
-        build(&self.store, kind, Some(value), true, at(now), TZ)
+        self.recap_of(&health_only(), kind, value, now)
+    }
+
+    fn recap_of(&self, sources: &Sources, kind: Kind, value: &str, now: &str) -> Value {
+        build(&self.store, kind, Some(value), sources, at(now), TZ)
             .unwrap()
             .unwrap()
+    }
+}
+
+/// Apple Health on, nothing else set up.
+fn health_only() -> Sources {
+    Sources {
+        health: true,
+        ..Sources::default()
     }
 }
 
@@ -283,12 +297,12 @@ fn the_current_period_runs_through_today() {
 
     let now = at("2026-12-28T12:00:00Z");
     for (kind, future) in [(Kind::Month, "2027-01"), (Kind::Year, "2027")] {
-        assert!(build(&f.store, kind, Some(future), true, now, TZ)
+        assert!(build(&f.store, kind, Some(future), &health_only(), now, TZ)
             .unwrap()
             .is_none());
     }
     // Without a value, the current period.
-    let default = build(&f.store, Kind::Year, None, true, now, TZ)
+    let default = build(&f.store, Kind::Year, None, &health_only(), now, TZ)
         .unwrap()
         .unwrap();
     assert_eq!(default["value"], "2026");
@@ -335,7 +349,7 @@ fn days_months_and_years_are_local() {
         &f.store,
         Kind::Year,
         None,
-        true,
+        &health_only(),
         at("2026-12-31T23:30:00Z"),
         TZ,
     )
@@ -421,7 +435,7 @@ fn weight_steps_and_sleep() {
         &f.store,
         Kind::Month,
         Some("2026-11"),
-        false,
+        &Sources::default(),
         at("2026-12-28T12:00:00Z"),
         TZ,
     )
@@ -459,6 +473,8 @@ fn counts_activity() {
     assert_eq!(activity["documents"]["needs_action"], 1);
     // One document was never checked.
     assert_eq!(activity["documents"]["state"], "partial");
+    let reason = activity["documents"]["reason"].as_str().unwrap();
+    assert!(reason.contains("1 not checked for action"), "{reason}");
     assert_eq!(
         activity["calendar"]["sources"],
         json!([
@@ -471,6 +487,107 @@ fn counts_activity() {
     assert_eq!(activity["infrastructure"]["failed_days"], 1);
     assert_eq!(activity["infrastructure"]["recorded_days"], 2);
     assert!(!recap.to_string().contains(SECRET), "{recap}");
+}
+
+#[test]
+fn a_source_that_stopped_is_not_hidden_by_one_that_answers() {
+    let f = fixture("silent");
+    let now = "2026-12-28T12:00:00Z";
+    let both = |a: &str, b: &str| vec![a.to_string(), b.to_string()];
+    let sources = Sources {
+        health: true,
+        mail: both("a", "b"),
+        news: both("one", "two"),
+        solar: both("ha:a", "ha:b"),
+        odometer: both("ha:a", "ha:b"),
+        calendar: both("calendar_iphone", "calendar_caldav"),
+        infra: both("k3s", "pbs"),
+        ..Sources::default()
+    };
+    f.mail("1", "2026-10-01T10:00:00Z", Some("fyi"));
+    f.mail("2", "2026-11-01T10:00:00Z", Some("fyi"));
+    let read = |day: &str| at(&format!("{day}T11:00:00Z")).timestamp_millis();
+    let (now_read, old_read) = (read("2026-12-28"), read("2026-11-03"));
+    f.run(&format!(
+        "INSERT INTO mail_sync (account, last_success_at)
+             VALUES ('a', {now_read}), ('b', {old_read});
+         INSERT INTO news_feeds (url, last_success_at)
+             VALUES ('one', {now_read}), ('two', {old_read});
+         INSERT INTO news_items (feed, title, url, source, snippet, first_seen_at)
+             VALUES ('one', 't', 'u', 's', '', {});",
+        read("2026-11-02")
+    ));
+    for source in ["ha:a", "ha:b"] {
+        f.daily(source, "solar_kwh", "2026-10-31", 1.0, "kWh");
+        f.daily(source, "odometer", "2026-10-31", 1000.0, "km");
+    }
+    for source in ["calendar_iphone", "calendar_caldav"] {
+        f.run(&format!(
+            "INSERT INTO calendar_daily VALUES ('{source}', '2026-10-31', 1)"
+        ));
+    }
+    for source in ["k3s", "pbs"] {
+        f.run(&format!(
+            "INSERT INTO infra_daily VALUES ('{source}', '2026-10-31', 0, 0)"
+        ));
+    }
+    // In November only one of each is recorded, on every day.
+    for day in 1..=30 {
+        let date = format!("2026-11-{day:02}");
+        f.daily("ha:a", "solar_kwh", &date, 1.0, "kWh");
+        f.daily("ha:a", "odometer", &date, 1000.0 + f64::from(day), "km");
+        f.run(&format!(
+            "INSERT INTO calendar_daily VALUES ('calendar_iphone', '{date}', 1);
+             INSERT INTO infra_daily VALUES ('k3s', '{date}', 0, 0)"
+        ));
+    }
+    let recap = f.recap_of(&sources, Kind::Month, "2026-11", now);
+    for (section, item) in [
+        ("health", "solar"),
+        ("car", "distance"),
+        ("activity", "mail"),
+        ("activity", "news"),
+        ("activity", "calendar"),
+        ("activity", "infrastructure"),
+    ] {
+        let found = &recap[section][item];
+        assert_eq!(found["state"], "partial", "{item}: {found}");
+    }
+    // A source that is switched off no longer counts.
+    let one = Sources {
+        health: true,
+        mail: vec!["a".to_string()],
+        news: vec!["one".to_string()],
+        solar: vec!["ha:a".to_string()],
+        odometer: vec!["ha:a".to_string()],
+        calendar: vec!["calendar_iphone".to_string()],
+        infra: vec!["k3s".to_string()],
+        ..Sources::default()
+    };
+    let recap = f.recap_of(&one, Kind::Month, "2026-11", now);
+    for (section, item) in [
+        ("health", "solar"),
+        ("car", "distance"),
+        ("activity", "mail"),
+        ("activity", "calendar"),
+        ("activity", "infrastructure"),
+    ] {
+        let found = &recap[section][item];
+        assert_eq!(found["state"], "ok", "{item}: {found}");
+    }
+}
+
+#[test]
+fn a_night_is_not_cut_at_the_end_of_a_period() {
+    let f = fixture("night");
+    // 22:00 to 23:30, awake over midnight, 00:15 to 05:15 local: the night of 1 December.
+    f.health("sleep_core", "2026-11-30T21:00:00Z", 90.0);
+    f.health("sleep_core", "2026-11-30T23:15:00Z", 300.0);
+    let now = "2026-12-28T12:00:00Z";
+    let november = f.recap(Kind::Month, "2026-11", now);
+    assert_no_data("sleep", &november["health"]["sleep"]);
+    let december = f.recap(Kind::Month, "2026-12", now);
+    assert_eq!(december["health"]["sleep"]["average_minutes"], 390);
 }
 
 async fn get(f: &Fixture, uri: &str, token: Option<&str>) -> (StatusCode, String) {
@@ -527,4 +644,79 @@ async fn the_api_needs_the_token_and_a_valid_period() {
             "{bad}"
         );
     }
+}
+
+/// Which sources count comes from the connector settings.
+#[tokio::test]
+async fn the_api_judges_by_the_accounts_that_are_on() {
+    let f = fixture("registry");
+    f.mail("1", "2026-01-02T10:00:00Z", Some("fyi"));
+    f.run(&format!(
+        "INSERT INTO mail_sync (account, last_success_at) VALUES ('a', {});",
+        Utc::now().timestamp_millis()
+    ));
+    let dir = f.path.with_extension("d");
+    std::fs::create_dir_all(&dir).unwrap();
+    let defaults = ConnectorDefaults {
+        openrouter_api_key: None,
+        openrouter_management_key: None,
+        openrouter_base_url: None,
+        litellm_base_url: None,
+        litellm_api_key: None,
+        claude: ClaudeConnector::new(ClaudeCli::new(dir.join("claude"), dir.join("config"))),
+        codex_store: CodexAuthStore::new(dir.join("codex-auth.json")),
+        codex_endpoints: CodexEndpoints::default(),
+        mail_url: Some("http://127.0.0.1:9".to_string()),
+        mail_token: None,
+        mail_accounts: vec!["a".to_string(), "b".to_string()],
+        ai_base_url: None,
+        ai_key: None,
+        ai_model: None,
+        ha_instances: Vec::new(),
+        caldav_url: None,
+        caldav_username: None,
+        caldav_password: None,
+        news_prompt: None,
+        news_feeds: Vec::new(),
+        paperless_url: None,
+        paperless_token: None,
+        paperless_web_url: None,
+        documents_prompt: None,
+        infra: Default::default(),
+    };
+    let registry = Arc::new(Registry::load(dir.join("settings.json"), defaults).unwrap());
+    let app = router(
+        AppState::new(
+            f.store.clone(),
+            TOKEN.to_string(),
+            Duration::from_secs(1800),
+            TZ,
+        )
+        .with_registry(registry),
+    );
+    let call = |method: &str, uri: &str, body: &str| {
+        let request = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("authorization", format!("Bearer {TOKEN}"))
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let app = app.clone();
+        async move {
+            let response = app.oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            serde_json::from_slice::<Value>(&bytes).unwrap()
+        }
+    };
+    let uri = "/v1/recap?period=year&value=2026";
+    let mail = call("GET", uri, "").await["activity"]["mail"].clone();
+    let reason = mail["reason"].as_str().unwrap();
+    assert!(reason.contains("never read"), "{mail}");
+
+    call("PUT", "/v1/connectors/mail", r#"{"accounts":{"b":false}}"#).await;
+    let mail = call("GET", uri, "").await["activity"]["mail"].clone();
+    assert!(!mail.to_string().contains("never read"), "{mail}");
+    let _ = std::fs::remove_dir_all(dir);
 }

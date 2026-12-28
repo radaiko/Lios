@@ -283,6 +283,12 @@ that was never stored is `null`, never 0.
 | Calendar | `calendar_daily` | events per source; not added up, as sources often share events |
 | News, infrastructure | `news_items`, `infra_daily` | new articles; days with a warning or failure |
 
+An item is also `partial` when a source that is switched on is missing: a mail account or feed
+whose last read is older than the period's end or that was never read, or a Home Assistant
+instance, calendar or infrastructure source that recorded before the period and not in it. A
+source switched off no longer counts. A new mail account's first sync reaches back 7 days; that
+mail counts in the month it was first seen.
+
 Mail, documents and news cannot tell an empty period from one that was not read, so a period
 without rows is `no_data`. They are `partial` when recording began inside the period or the
 last successful read is older than its end; an outage in the middle is not detected. No query

@@ -19,10 +19,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::api::{authorize, AppState};
-use crate::connectors::APPLE_HEALTH;
+use crate::connectors::{
+    Registry, APPLE_HEALTH, CALENDAR_CALDAV, CALENDAR_IPHONE, HOME_ASSISTANT, NEWS,
+};
 use crate::health::{HEALTH_KIND, WEIGHT_METRIC};
 use crate::health_insights::{self as insights, SLEEP_METRICS, STEPS_METRIC};
+use crate::home::source_key;
 use crate::home_store::{CHARGED, ODOMETER, SOLAR};
+use crate::infra_config::{Setup, INFRA};
 use crate::store::{HealthMeasurement, Store};
 
 fn digits(text: &str, len: usize) -> Option<&str> {
@@ -101,6 +105,72 @@ impl Period {
     /// The last day.
     pub fn to(&self) -> NaiveDate {
         self.next().from - Days::new(1)
+    }
+}
+
+/// What is switched on now. A period that misses one of these says so: another source
+/// that did answer must not pass the figure off as complete.
+#[derive(Debug, Default, Clone)]
+pub struct Sources {
+    /// Apple Health; its figures are hidden when off.
+    pub health: bool,
+    /// Mail accounts by name.
+    pub mail: Vec<String>,
+    /// News feeds by address.
+    pub news: Vec<String>,
+    /// Keys in `daily_values`, per mapped value.
+    pub solar: Vec<String>,
+    pub charged: Vec<String>,
+    pub odometer: Vec<String>,
+    pub calendar: Vec<String>,
+    /// Infrastructure connectors that are set up.
+    pub infra: Vec<String>,
+}
+
+impl Sources {
+    fn configured(registry: &Registry, health: bool) -> Self {
+        let instances: Vec<_> = registry
+            .instances()
+            .into_iter()
+            .filter(|i| i.enabled && registry.is_enabled(HOME_ASSISTANT))
+            .collect();
+        let mapped = |roles: &[&str]| {
+            instances
+                .iter()
+                .filter(|i| {
+                    let set = |role: &&str| i.roles.get(*role).is_some_and(|ids| !ids.is_empty());
+                    roles.iter().any(set)
+                })
+                .map(|i| source_key(&i.name))
+                .collect()
+        };
+        let news = if registry.is_enabled(NEWS) {
+            registry.news_feeds()
+        } else {
+            Vec::new()
+        };
+        let calendar = [
+            (CALENDAR_IPHONE, registry.is_enabled(CALENDAR_IPHONE)),
+            (CALENDAR_CALDAV, registry.caldav().is_some()),
+        ];
+        Self {
+            health,
+            mail: registry.mail().accounts,
+            news: news.into_iter().map(|feed| feed.url).collect(),
+            solar: mapped(&["solar_energy_today", "solar_energy_total"]),
+            charged: mapped(&["car_charged_energy"]),
+            odometer: mapped(&["car_odometer"]),
+            calendar: calendar
+                .into_iter()
+                .filter(|(_, on)| *on)
+                .map(|(id, _)| id.to_string())
+                .collect(),
+            infra: INFRA
+                .iter()
+                .filter(|id| matches!(registry.infra_setup(id), Setup::Ready { .. }))
+                .map(|id| id.to_string())
+                .collect(),
+        }
     }
 }
 
@@ -462,8 +532,10 @@ fn sleep(store: &Store, span: &Span) -> Result<Sleep, rusqlite::Error> {
     for metric in SLEEP_METRICS {
         all.extend(samples(store, metric)?);
     }
-    // The night that ends on the first day began before it.
-    all.retain(|m| m.measured_at >= start - chrono::Duration::days(2) && m.measured_at < end);
+    // Whole nights: one that ends on the first day began before it, and one begun on the
+    // last day's evening must not be cut into a short night of that day.
+    let day = chrono::Duration::days(1);
+    all.retain(|m| m.measured_at >= start - day * 2 && m.measured_at < end + day);
     let nights: Vec<i64> = insights::nights(&all, span.tz)
         .into_iter()
         .filter(|n| span.contains(n.date))
@@ -519,13 +591,27 @@ fn daily(store: &Store, metric: &str, through: NaiveDate) -> Result<Vec<Reading>
         .collect())
 }
 
+/// Whether a switched on source that recorded before has nothing in the period.
+fn silent(active: &[String], earlier: &BTreeSet<String>, inside: impl Fn(&String) -> bool) -> bool {
+    active.iter().any(|s| earlier.contains(s) && !inside(s))
+}
+
 /// Summed over all sources; partial when one of them misses days.
-fn energy(store: &Store, metric: &str, span: &Span, none: &str) -> Result<Energy, rusqlite::Error> {
+fn energy(
+    store: &Store,
+    metric: &str,
+    span: &Span,
+    active: &[String],
+    none: &str,
+) -> Result<Energy, rusqlite::Error> {
     let mut total = 0.0;
     let mut dates = BTreeSet::new();
     let mut per_source: BTreeMap<String, u64> = BTreeMap::new();
+    let mut earlier = BTreeSet::new();
     for reading in daily(store, metric, span.through)? {
-        if span.contains(reading.date) {
+        if !span.contains(reading.date) {
+            earlier.insert(reading.source);
+        } else {
             total += reading.value;
             dates.insert(reading.date);
             *per_source.entry(reading.source).or_default() += 1;
@@ -539,7 +625,9 @@ fn energy(store: &Store, metric: &str, span: &Span, none: &str) -> Result<Energy
     };
     let days = dates.len() as u64;
     let mut status = Status::days(days, span);
-    if status.state == Coverage::Ok && fewest < span.days() {
+    if silent(active, &earlier, |s| per_source.contains_key(s)) {
+        status = Status::of(vec!["a source recorded nothing in this period".to_string()]);
+    } else if status.state == Coverage::Ok && fewest < span.days() {
         status = Status::of(vec!["not every source has every day".to_string()]);
     }
     Ok(Energy {
@@ -560,7 +648,7 @@ struct Distance {
 }
 
 /// The last odometer reading of the period less the one before it, per car.
-fn distance(store: &Store, span: &Span) -> Result<Distance, rusqlite::Error> {
+fn distance(store: &Store, span: &Span, active: &[String]) -> Result<Distance, rusqlite::Error> {
     let mut cars: BTreeMap<String, Vec<Reading>> = BTreeMap::new();
     for reading in daily(store, ODOMETER, span.through)? {
         cars.entry(reading.source.clone())
@@ -575,6 +663,9 @@ fn distance(store: &Store, span: &Span) -> Result<Distance, rusqlite::Error> {
             continue;
         };
         if last.date < span.from {
+            if active.contains(&last.source) {
+                reasons.insert("a car recorded nothing in this period".to_string());
+            }
             continue;
         }
         seen = true;
@@ -709,7 +800,39 @@ fn millis_day(store: &Store, sql: &str, span: &Span) -> Result<Option<NaiveDate>
         .map(|at| span.date(at)))
 }
 
-fn mail(store: &Store, span: &Span) -> Result<Mail, rusqlite::Error> {
+/// The oldest of the last successful reads of the sources that are on, and whether one was
+/// never read. With none on, the newest read of all says when recording stopped.
+fn last_reads(
+    store: &Store,
+    span: &Span,
+    active: &[String],
+    one: &str,
+    newest: &str,
+) -> Result<(Option<NaiveDate>, bool), rusqlite::Error> {
+    if active.is_empty() {
+        return Ok((millis_day(store, newest, span)?, false));
+    }
+    let mut oldest = None;
+    let mut never = false;
+    for source in active {
+        let found = rows(store, one, [source], |row| row.get::<_, Option<i64>>(0))?;
+        match found
+            .into_iter()
+            .next()
+            .flatten()
+            .and_then(DateTime::from_timestamp_millis)
+        {
+            Some(at) => {
+                let day = span.date(at);
+                oldest = Some(oldest.map_or(day, |other: NaiveDate| other.min(day)));
+            }
+            None => never = true,
+        }
+    }
+    Ok((oldest, never))
+}
+
+fn mail(store: &Store, span: &Span, active: &[String]) -> Result<Mail, rusqlite::Error> {
     let (start, end) = span.instants();
     let buckets = rows(
         store,
@@ -736,9 +859,19 @@ fn mail(store: &Store, span: &Span) -> Result<Mail, rusqlite::Error> {
         count("newsletter"),
     ];
     let first = millis_day(store, "SELECT MIN(fetched_at) FROM mail_items", span)?;
-    let read = millis_day(store, "SELECT MAX(last_success_at) FROM mail_sync", span)?;
+    let (read, never) = last_reads(
+        store,
+        span,
+        active,
+        "SELECT last_success_at FROM mail_sync WHERE account = ?1",
+        "SELECT MAX(last_success_at) FROM mail_sync",
+    )?;
+    let mut reasons = gaps(span, first, read);
+    if never {
+        reasons.push("an account was never read".to_string());
+    }
     Ok(Mail {
-        status: Status::of(gaps(span, first, read)),
+        status: Status::of(reasons),
         total: Some(total),
         important: Some(named[0]),
         action_needed: Some(named[1]),
@@ -795,7 +928,17 @@ fn documents(store: &Store, span: &Span) -> Result<Documents, rusqlite::Error> {
     })
 }
 
-fn calendar(store: &Store, span: &Span) -> Result<Calendar, rusqlite::Error> {
+/// The sources with a day stored before the period.
+fn sources_before(
+    store: &Store,
+    sql: &str,
+    span: &Span,
+) -> Result<BTreeSet<String>, rusqlite::Error> {
+    let found = rows(store, sql, [span.from.to_string()], |row| row.get(0))?;
+    Ok(found.into_iter().collect())
+}
+
+fn calendar(store: &Store, span: &Span, active: &[String]) -> Result<Calendar, rusqlite::Error> {
     let sources = rows(
         store,
         "SELECT source, SUM(events), COUNT(*) FROM calendar_daily
@@ -817,13 +960,22 @@ fn calendar(store: &Store, span: &Span) -> Result<Calendar, rusqlite::Error> {
         });
     };
     let mut status = Status::days(days, span);
-    if status.state == Coverage::Ok && sources.iter().any(|s| s.days < span.days()) {
+    let earlier = sources_before(
+        store,
+        "SELECT DISTINCT source FROM calendar_daily WHERE date < ?1",
+        span,
+    )?;
+    if silent(active, &earlier, |id| {
+        sources.iter().any(|s| s.source == *id)
+    }) {
+        status = Status::of(vec!["a source recorded nothing in this period".to_string()]);
+    } else if status.state == Coverage::Ok && sources.iter().any(|s| s.days < span.days()) {
         status = Status::of(vec!["not every source has every day".to_string()]);
     }
     Ok(Calendar { status, sources })
 }
 
-fn news(store: &Store, span: &Span) -> Result<News, rusqlite::Error> {
+fn news(store: &Store, span: &Span, active: &[String]) -> Result<News, rusqlite::Error> {
     let (start, end) = span.instants();
     let new = rows(
         store,
@@ -841,19 +993,34 @@ fn news(store: &Store, span: &Span) -> Result<News, rusqlite::Error> {
         });
     }
     let first = millis_day(store, "SELECT MIN(first_seen_at) FROM news_items", span)?;
-    let read = millis_day(store, "SELECT MAX(last_success_at) FROM news_feeds", span)?;
+    let (read, never) = last_reads(
+        store,
+        span,
+        active,
+        "SELECT last_success_at FROM news_feeds WHERE url = ?1",
+        "SELECT MAX(last_success_at) FROM news_feeds",
+    )?;
+    let mut reasons = gaps(span, first, read);
+    if never {
+        reasons.push("a feed was never read".to_string());
+    }
     Ok(News {
-        status: Status::of(gaps(span, first, read)),
+        status: Status::of(reasons),
         new: Some(new),
     })
 }
 
-fn infrastructure(store: &Store, span: &Span) -> Result<Infrastructure, rusqlite::Error> {
+fn infrastructure(
+    store: &Store,
+    span: &Span,
+    active: &[String],
+) -> Result<Infrastructure, rusqlite::Error> {
+    let range = [span.from.to_string(), span.through.to_string()];
     let days = rows(
         store,
         "SELECT SUM(failed), SUM(warning) FROM infra_daily
          WHERE date >= ?1 AND date <= ?2 GROUP BY date",
-        params![span.from.to_string(), span.through.to_string()],
+        range.clone(),
         |row| Ok((row.get::<_, u64>(0)?, row.get::<_, u64>(1)?)),
     )?;
     if days.is_empty() {
@@ -863,8 +1030,39 @@ fn infrastructure(store: &Store, span: &Span) -> Result<Infrastructure, rusqlite
         });
     }
     let recorded = days.len() as u64;
+    let per_source: BTreeMap<String, u64> = rows(
+        store,
+        "SELECT source, COUNT(*) FROM infra_daily
+         WHERE date >= ?1 AND date <= ?2 GROUP BY source",
+        range,
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?
+    .into_iter()
+    .collect();
+    // A source that is set up and has no row at all has never been read.
+    let ever: BTreeSet<String> = rows(
+        store,
+        "SELECT DISTINCT source FROM infra_daily",
+        [],
+        |row| row.get(0),
+    )?
+    .into_iter()
+    .collect();
+    let earlier = sources_before(
+        store,
+        "SELECT DISTINCT source FROM infra_daily WHERE date < ?1",
+        span,
+    )?;
+    let mut status = Status::days(recorded, span);
+    if silent(active, &earlier, |id| per_source.contains_key(id))
+        || active.iter().any(|id| !ever.contains(id))
+    {
+        status = Status::of(vec!["a source recorded nothing in this period".to_string()]);
+    } else if status.state == Coverage::Ok && per_source.values().any(|n| *n < span.days()) {
+        status = Status::of(vec!["not every source has every day".to_string()]);
+    }
     Ok(Infrastructure {
-        status: Status::days(recorded, span),
+        status,
         problem_days: Some(days.iter().filter(|d| d.0 + d.1 > 0).count() as u64),
         failed_days: Some(days.iter().filter(|d| d.0 > 0).count() as u64),
         recorded_days: recorded,
@@ -877,7 +1075,7 @@ pub fn build(
     store: &Store,
     kind: Kind,
     value: Option<&str>,
-    health_enabled: bool,
+    sources: &Sources,
     now: DateTime<Utc>,
     tz: Tz,
 ) -> Result<Option<Value>, rusqlite::Error> {
@@ -902,7 +1100,7 @@ pub fn build(
         .filter(|first| *first < period.from)
         .map(|_| period.previous().value());
 
-    let (weight, steps, sleep) = if health_enabled {
+    let (weight, steps, sleep) = if sources.health {
         (
             weight(store, &span)?,
             steps(store, &span)?,
@@ -948,18 +1146,18 @@ pub fn build(
             "weight": weight,
             "steps": steps,
             "sleep": sleep,
-            "solar": energy(store, SOLAR, &span, "no solar production stored for this period")?,
+            "solar": energy(store, SOLAR, &span, &sources.solar, "no solar production stored for this period")?,
         },
         "car": {
-            "charging": energy(store, CHARGED, &span, "no charged energy stored for this period")?,
-            "distance": distance(store, &span)?,
+            "charging": energy(store, CHARGED, &span, &sources.charged, "no charged energy stored for this period")?,
+            "distance": distance(store, &span, &sources.odometer)?,
         },
         "activity": {
-            "mail": mail(store, &span)?,
+            "mail": mail(store, &span, &sources.mail)?,
             "documents": documents(store, &span)?,
-            "calendar": calendar(store, &span)?,
-            "news": news(store, &span)?,
-            "infrastructure": infrastructure(store, &span)?,
+            "calendar": calendar(store, &span, &sources.calendar)?,
+            "news": news(store, &span, &sources.news)?,
+            "infrastructure": infrastructure(store, &span, &sources.infra)?,
         },
     })))
 }
@@ -990,11 +1188,19 @@ pub(crate) async fn get_recap(
     let Ok(Query(query)) = query else {
         return invalid();
     };
+    let health = state.is_enabled(APPLE_HEALTH);
+    let sources = match &state.registry {
+        Some(registry) => Sources::configured(registry, health),
+        None => Sources {
+            health,
+            ..Sources::default()
+        },
+    };
     let built = build(
         &state.store,
         query.period,
         query.value.as_deref(),
-        state.is_enabled(APPLE_HEALTH),
+        &sources,
         Utc::now(),
         state.tz,
     );
