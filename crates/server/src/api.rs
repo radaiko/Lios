@@ -20,9 +20,11 @@ use crate::claude_connect::{ClaudeConnectManager, FLOW_TIMEOUT_SECONDS};
 use crate::codex_connect::{CodexConnectManager, ConnectStatus};
 use crate::connectors::{
     descriptor, Change, Descriptor, FieldKind, ModelChange, Registry, UpdateError, APPLE_HEALTH,
-    CALENDAR_CALDAV, CALENDAR_IPHONE, CONNECTORS, HOME_ASSISTANT, INSTANCE_FIELDS, LITELLM, MAIL,
-    NEWS,
+    CALENDAR_CALDAV, CALENDAR_IPHONE, CONNECTORS, DOCUMENTS, HOME_ASSISTANT, INSTANCE_FIELDS,
+    LITELLM, MAIL, NEWS,
 };
+use crate::documents::DocumentService;
+use crate::documents_api;
 use crate::home::HomeService;
 use crate::home_api;
 use crate::mail::MailService;
@@ -50,6 +52,7 @@ pub struct AppState {
     pub home: Option<Arc<HomeService>>,
     pub news: Option<Arc<NewsService>>,
     pub calendar: Option<Arc<CalendarService>>,
+    pub documents: Option<Arc<DocumentService>>,
     pub registry: Option<Arc<Registry>>,
 }
 
@@ -69,6 +72,7 @@ impl AppState {
             home: None,
             news: None,
             calendar: None,
+            documents: None,
             registry: None,
         }
     }
@@ -113,6 +117,11 @@ impl AppState {
         self
     }
 
+    pub fn with_documents(mut self, documents: Arc<DocumentService>) -> Self {
+        self.documents = Some(documents);
+        self
+    }
+
     pub fn with_registry(mut self, registry: Arc<Registry>) -> Self {
         self.registry = Some(registry);
         self
@@ -153,6 +162,8 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/news", get(news_api::get_news))
         .route("/v1/news/seen", post(news_api::mark_seen))
         .route("/v1/news/rerank", post(news_api::rerank))
+        .route("/v1/documents", get(documents_api::get_documents))
+        .route("/v1/documents/seen", post(documents_api::mark_seen))
         .route("/v1/models", get(models_list))
         .route("/v1/models/{name}", put(model_update).delete(model_remove))
         .route("/v1/connectors", get(connectors_list))
@@ -463,6 +474,14 @@ async fn connector_json(
         home_status(state, registry)?
     } else if connector.id == NEWS {
         news_status(state, registry)?
+    } else if connector.id == DOCUMENTS {
+        let (status, reason) = documents_api::source_status(
+            &registry.documents(),
+            &state.store.document_sync()?,
+            state.stale_after,
+            Utc::now(),
+        );
+        (json!(status), json!(reason))
     } else if connector.id == CALENDAR_IPHONE || connector.id == CALENDAR_CALDAV {
         let (status, reason, _) =
             calendar_api::source_status(state, connector.id, state.stale_after, Utc::now())?;
@@ -509,14 +528,8 @@ async fn connector_json(
         .transpose()?;
     Ok(json!({
         "feeds": feeds,
-        // Why the prefilter is not running, if it should.
-        "notice": state
-            .news
-            .as_ref()
-            .filter(|_| connector.id == NEWS && enabled)
-            .map(|news| news.ai_status())
-            .filter(|(status, _)| *status != "off")
-            .and_then(|(_, reason)| reason),
+        // Why the model is not running, if it should.
+        "notice": ai_notice(state, connector.id).filter(|_| enabled),
         "accounts": accounts,
         "instances": (connector.id == HOME_ASSISTANT)
             .then(|| instances_json(state, registry))
@@ -531,6 +544,17 @@ async fn connector_json(
         "logged_in": logged_in,
         "fields": fields,
     }))
+}
+
+/// What is wrong with the local model of News or Documents. A prompt left empty on
+/// purpose is not a problem.
+fn ai_notice(state: &AppState, id: &str) -> Option<String> {
+    let (status, reason) = match id {
+        NEWS => state.news.as_ref()?.ai_status(),
+        DOCUMENTS => state.documents.as_ref()?.ai_status(),
+        _ => return None,
+    };
+    reason.filter(|_| status != "off")
 }
 
 /// News is as good as its worst feed. The prefilter is reported apart, as `notice`.
@@ -763,7 +787,7 @@ async fn models_list(State(state): State<AppState>, headers: HeaderMap) -> Respo
     }
 }
 
-/// Save a change and let Mail and News try again with it.
+/// Save a change and let the connectors that use a model try again with it.
 async fn change_model(
     state: &AppState,
     registry: &Registry,
@@ -784,7 +808,12 @@ async fn change_model(
             news.clone().recheck().await;
         }
     };
-    tokio::join!(mail, news);
+    let documents = async {
+        if let Some(documents) = &state.documents {
+            documents.clone().recheck().await;
+        }
+    };
+    tokio::join!(mail, news, documents);
     Json(models_json(registry)).into_response()
 }
 
@@ -900,6 +929,10 @@ async fn connector_update(
     } else if connector.id == NEWS {
         if let Some(news) = &state.news {
             news.clone().recheck().await;
+        }
+    } else if connector.id == DOCUMENTS {
+        if let Some(documents) = &state.documents {
+            documents.clone().recheck().await;
         }
     } else {
         refresh(&state, fetched_with).await;

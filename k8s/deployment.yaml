@@ -100,6 +100,30 @@ spec:
                   name: lios-secret
                   key: LIOS_AI_KEY
                   optional: true
+            - name: PAPERLESS_MCP_URL
+              valueFrom:
+                secretKeyRef:
+                  name: lios-secret
+                  key: PAPERLESS_MCP_URL
+                  optional: true
+            - name: PAPERLESS_MCP_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: lios-secret
+                  key: PAPERLESS_MCP_TOKEN
+                  optional: true
+            - name: PAPERLESS_WEB_URL
+              valueFrom:
+                secretKeyRef:
+                  name: lios-secret
+                  key: PAPERLESS_WEB_URL
+                  optional: true
+            - name: LIOS_DOCUMENTS_PROMPT
+              valueFrom:
+                secretKeyRef:
+                  name: lios-secret
+                  key: LIOS_DOCUMENTS_PROMPT
+                  optional: true
             - name: LIOS_CALDAV_URL
               valueFrom:
                 secretKeyRef:

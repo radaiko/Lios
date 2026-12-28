@@ -9,6 +9,7 @@ struct DailyView: View {
     @StateObject private var home = HomeModel()
     @StateObject private var news = NewsModel()
     @StateObject private var calendar = CalendarModel()
+    @StateObject private var documents = DocumentsModel()
     @State private var showSettings = Self.initialSettings()
     @State private var section = Self.initialSection()
     // Looking here does not count as having seen the mail; only the Mail tab does.
@@ -21,7 +22,7 @@ struct DailyView: View {
     var body: some View {
         NavigationStack(path: $path) {
             List {
-                let errors = [health.errorText, usage.errorText, mail.errorText, home.errorText, news.errorText, calendar.errorText].compactMap { $0 }
+                let errors = [health.errorText, usage.errorText, mail.errorText, home.errorText, news.errorText, calendar.errorText, documents.errorText].compactMap { $0 }
                 if let error = errors.first {
                     Section { warning("Could not refresh: \(error)") }
                 }
@@ -64,6 +65,7 @@ struct DailyView: View {
                 case .car: CarView(model: home)
                 case .solar: SolarView(model: home)
                 case .calendar: CalendarView(model: calendar)
+                case .documents: DocumentsView(model: documents)
                 }
             }
             .navigationDestination(for: String.self) { id in
@@ -92,7 +94,8 @@ struct DailyView: View {
         async let homeLoad: Void = home.load()
         async let newsLoad: Void = news.load()
         async let calendarLoad: Void = calendar.load()
-        _ = await (healthLoad, usageLoad, mailLoad, homeLoad, newsLoad, calendarLoad)
+        async let documentsLoad: Void = documents.load()
+        _ = await (healthLoad, usageLoad, mailLoad, homeLoad, newsLoad, calendarLoad, documentsLoad)
     }
 
     private func tileButton(_ tile: Tile) -> some View {
@@ -110,7 +113,7 @@ struct DailyView: View {
 
     private static func initialSection() -> HomeSection? {
         #if DEBUG
-        // Lets simulator runs open a detail screen: -liosSection car|solar|calendar.
+        // Lets simulator runs open a detail screen: -liosSection car|solar|calendar|documents.
         return UserDefaults.standard.string(forKey: "liosSection").flatMap(HomeSection.init)
         #else
         return nil
@@ -129,7 +132,7 @@ struct DailyView: View {
     // MARK: - Tiles
 
     private var tiles: [Tile] {
-        calendarTiles + carTiles + solarTiles + healthTiles + newsTiles + usageTiles
+        calendarTiles + documentTiles + carTiles + solarTiles + healthTiles + newsTiles + usageTiles
     }
 
     private var calendarTiles: [Tile] {
@@ -150,6 +153,31 @@ struct DailyView: View {
                 tile.note = "Not up to date"
                 tile.dimmed = true
             }
+        }
+        return [tile]
+    }
+
+    private var documentTiles: [Tile] {
+        // Turned off in Settings: no tile.
+        guard let response = documents.response, response.enabled else { return [] }
+        var tile = Tile(
+            title: "Documents", symbol: "doc.text", color: .cyan, target: .section(.documents))
+        tile.value = response.newCount.map { "\($0)" }
+        let action = response.needsActionCount ?? 0
+        if response.source.status == "not_connected" {
+            tile.note = "Not connected"
+            tile.dimmed = true
+        } else if documents.errorText != nil || response.source.status != "ok" {
+            tile.note = "Not up to date"
+            tile.dimmed = true
+        } else if response.ai.status == "needs_key" {
+            tile.note = "Needs model key"
+        } else if action > 0 {
+            tile.note = "\(action) need\(action == 1 ? "s" : "") action"
+        } else if response.ai.status == "failing" {
+            tile.note = "Classifying fails"
+        } else {
+            tile.note = "New"
         }
         return [tile]
     }
@@ -409,6 +437,7 @@ enum HomeSection: String, Identifiable {
     case car
     case solar
     case calendar
+    case documents
 
     var id: String { rawValue }
 }

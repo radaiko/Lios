@@ -257,6 +257,10 @@ fn environment(url: &str, accounts: &[&str]) -> ConnectorDefaults {
         caldav_password: None,
         news_prompt: None,
         news_feeds: Vec::new(),
+        paperless_url: None,
+        paperless_token: None,
+        paperless_web_url: None,
+        documents_prompt: None,
     }
 }
 

@@ -308,6 +308,7 @@ server's environment (`LIOS_APP_TOKEN`). Every request except `/healthz` needs
   trend, `pending`/`ok`/`stale`).
 - `GET /v1/mail`, `POST /v1/mail/opened`, `POST /v1/mail/read`, `POST /v1/mail/bucket`
   — see Mail below.
+- `GET /v1/documents`, `POST /v1/documents/seen` — see Documents below.
 - `GET /v1/car`, `GET /v1/solar` — see the Home Assistant connector above.
 - `GET /v1/news`, `POST /v1/news/seen`, `POST /v1/news/rerank` — see News below; the prompt and
   feed list are read and written through `/v1/connectors/news`.
@@ -335,6 +336,20 @@ with fallbacks disabled; there is no `AiBackend` trait yet.
 - Mail is configured through the connector registry (`mail`), accounts included; the
   classification address comes from the server environment only. A settings change syncs at once.
 - A correction is stored per sender address and added to the prompt for later mail.
+
+## Documents
+
+Own tables: `documents` (what is listed), `documents_known` (ids, so a document is new once),
+`documents_sync` (cursor and status) and `documents_daily` (counts for the recap). The
+Paperless MCP client is `paperless.rs` in the connector crate and calls only
+`list_documents` and `get_document_content`.
+
+- The server's list tool has no filter for the time added, so Lios pages newest first down to
+  its cursor, with 24 h overlap. The first read is the baseline and reads only that overlap.
+- The cursor moves only after a complete read.
+- "New" means added after the baseline and not yet opened.
+- Classification goes to one local model through LiteLLM with fallbacks disabled, apart from
+  reading. The prompt's hash and the model are stored with each verdict.
 
 ## Calendar
 

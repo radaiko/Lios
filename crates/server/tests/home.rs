@@ -209,6 +209,10 @@ fn lios(tag: &str, instances: &[(&str, &str)]) -> Lios {
         caldav_password: None,
         news_prompt: None,
         news_feeds: Vec::new(),
+        paperless_url: None,
+        paperless_token: None,
+        paperless_web_url: None,
+        documents_prompt: None,
     };
     let registry = Arc::new(Registry::load(dir.join("settings.json"), defaults).unwrap());
     let store = Arc::new(Store::open_in_memory().unwrap());

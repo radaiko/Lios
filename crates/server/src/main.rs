@@ -6,6 +6,7 @@ use lios_server::claude_connect::ClaudeConnectManager;
 use lios_server::codex_connect::CodexConnectManager;
 use lios_server::config::Config;
 use lios_server::connectors::{Registry, CONNECTORS};
+use lios_server::documents::DocumentService;
 use lios_server::home::HomeService;
 use lios_server::mail::MailService;
 use lios_server::news::NewsService;
@@ -131,6 +132,18 @@ async fn main() {
     ));
     tokio::spawn(news.clone().run_loop(config.snapshot_interval));
 
+    let documents = registry.documents();
+    if documents.endpoint.is_some() && !documents.prompt.is_empty() && documents.judge.is_none() {
+        warn!("Documents stay unclassified: LITELLM_BASE_URL or the model key is not set");
+    }
+    let documents = Arc::new(DocumentService::new(
+        registry.clone(),
+        store.clone(),
+        http.clone(),
+        config.tz,
+    ));
+    tokio::spawn(documents.clone().run_loop(config.snapshot_interval));
+
     let calendar = match CalendarService::new(registry.clone(), store.clone(), config.tz) {
         Ok(c) => Arc::new(c),
         Err(e) => {
@@ -147,6 +160,7 @@ async fn main() {
         .with_mail(mail)
         .with_home(home)
         .with_news(news)
+        .with_documents(documents)
         .with_calendar(calendar);
     let app = router(state);
     let listener = match tokio::net::TcpListener::bind(&config.bind).await {

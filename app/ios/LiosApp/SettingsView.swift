@@ -140,7 +140,7 @@ struct ConnectorDetailView: View {
                     changes[field.key] = draft
                 }
             } else if field.kind == "multiline" {
-                // Empty is a value of its own: no prefilter.
+                // Empty is a value of its own: the model is not used.
                 if field.value?.isEmpty == false {
                     changes[field.key] = ""
                 }
@@ -347,6 +347,10 @@ struct ConnectorDetailView: View {
         let source = sourceText(field.source)
         switch field.key {
         case "model": return "Models are set up under Settings, Local models."
+        case "prompt" where connector.id == "documents":
+            return "\(source) Say which documents need action. Empty turns classification off."
+        case "url" where connector.id == "documents":
+            return "\(source) The MCP server, not the Paperless web page."
         case "prompt":
             return "\(source) Say what you want to read. Empty shows every new item unfiltered."
         default: return source

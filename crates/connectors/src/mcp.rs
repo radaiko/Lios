@@ -1,6 +1,6 @@
 //! Minimal MCP client: JSON-RPC 2.0 over Streamable HTTP.
 //!
-//! Only what the mail connector needs: `initialize`, tool calls with the
+//! Only what the mail and documents connectors need: `initialize`, tool calls with the
 //! `Mcp-Session-Id` header, and `DELETE` to end the session. A response body may be
 //! plain JSON or SSE (`data:` lines).
 //!
@@ -74,6 +74,11 @@ impl McpSession {
             )
             .await?;
         if result.get("isError").and_then(Value::as_bool) == Some(true) {
+            // Some servers report their backend's rejected login only inside the text.
+            // Nothing but that status code is taken from it.
+            if let Some(status @ (401 | 403)) = tool_error_status(&result) {
+                return Err(ConnectorError::http(status, name));
+            }
             return Err(ConnectorError::new(
                 ErrorKind::Http,
                 None,
@@ -153,6 +158,24 @@ impl McpSession {
             .get_mut("result")
             .map(Value::take)
             .ok_or_else(|| ConnectorError::parse(format!("{context}: response has no result")))
+    }
+}
+
+/// The `status` number of a JSON error text, after any prefix the server puts before it.
+fn tool_error_status(result: &Value) -> Option<u16> {
+    let text = result.pointer("/content/0/text")?.as_str()?;
+    let json: Value = serde_json::from_str(&text[text.find('{')?..]).ok()?;
+    u16::try_from(json.get("status")?.as_u64()?).ok()
+}
+
+/// A URL without a path gets `/mcp`.
+pub(crate) fn endpoint_url(url: &str) -> String {
+    let url = url.trim().trim_end_matches('/');
+    let after_scheme = url.split_once("://").map_or(url, |(_, rest)| rest);
+    if after_scheme.contains('/') {
+        url.to_string()
+    } else {
+        format!("{url}/mcp")
     }
 }
 

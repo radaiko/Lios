@@ -230,6 +230,10 @@ fn defaults(dir: &std::path::Path, url: &str, key: Option<&str>) -> ConnectorDef
                 url: format!("{url}/feeds/{name}"),
             })
             .collect(),
+        paperless_url: None,
+        paperless_token: None,
+        paperless_web_url: None,
+        documents_prompt: None,
     }
 }
 
@@ -684,7 +688,10 @@ async fn local_models_are_shared_chosen_and_their_keys_write_only() {
     assert_eq!(body["models"][0]["name"], "default");
     assert_eq!(body["models"][0]["model"], "jarvis");
     assert_eq!(body["models"][0]["key_source"], "server");
-    assert_eq!(body["models"][0]["used_by"], json!(["Mail", "News"]));
+    assert_eq!(
+        body["models"][0]["used_by"],
+        json!(["Mail", "News", "Documents"])
+    );
 
     let (status, body) = lios
         .call(

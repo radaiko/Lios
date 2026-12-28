@@ -6,6 +6,7 @@ use lios_connectors::{ClaudeCli, ClaudeConnector, CodexAuthStore, CodexEndpoints
 use crate::connectors::{
     validate_instance, ConnectorDefaults, FeedDefault, InstanceDefault, DEFAULT_NEWS_FEEDS,
 };
+use crate::documents_judge::DEFAULT_PROMPT;
 
 pub const DEFAULT_BIND: &str = "0.0.0.0:8080";
 pub const DEFAULT_DB_PATH: &str = "/data/lios.db";
@@ -161,6 +162,11 @@ impl Config {
                     url: url.to_string(),
                 })
                 .collect(),
+            paperless_url: env_nonempty("PAPERLESS_MCP_URL"),
+            paperless_token: env_nonempty("PAPERLESS_MCP_TOKEN"),
+            paperless_web_url: env_nonempty("PAPERLESS_WEB_URL"),
+            documents_prompt: env_nonempty("LIOS_DOCUMENTS_PROMPT")
+                .or_else(|| Some(DEFAULT_PROMPT.to_string())),
         };
         let ha_sensor_stale_secs =
             env_u64("LIOS_HA_SENSOR_STALE_SECS", DEFAULT_HA_SENSOR_STALE_SECS)?;
