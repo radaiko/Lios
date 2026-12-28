@@ -59,6 +59,9 @@ struct SettingsView: View {
                     NavigationLink("Connectors") {
                         ConnectorsView()
                     }
+                    NavigationLink("Local models") {
+                        LocalModelsView()
+                    }
                 }
             }
             .navigationTitle("Settings")
@@ -267,7 +270,11 @@ struct ConnectorDetailView: View {
             get: { drafts[field.key] ?? field.value ?? "" },
             set: { drafts[field.key] = $0 }
         )
-        if field.kind == "multiline" {
+        if field.kind == "model" {
+            Picker(field.label, selection: text) {
+                ForEach(field.options ?? [], id: \.self) { Text($0).tag($0) }
+            }
+        } else if field.kind == "multiline" {
             TextEditor(text: text)
                 .frame(minHeight: 160)
                 .accessibilityLabel(field.label)
@@ -339,7 +346,7 @@ struct ConnectorDetailView: View {
     private func footer(_ field: ConnectorField) -> String {
         let source = sourceText(field.source)
         switch field.key {
-        case "ai_model": return "\(source) Use a local model only; without a value it is jarvis."
+        case "model": return "Models are set up under Settings, Local models."
         case "prompt":
             return "\(source) Say what you want to read. Empty shows every new item unfiltered."
         default: return source

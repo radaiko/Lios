@@ -54,11 +54,9 @@ Environment variables:
 | `LIOS_MAIL_ACCOUNTS` | no | — | comma list of account names on the mail MCP server; one activation (`mail:<account>`) each. Accounts can be added, switched off and removed in the app |
 | `MAIL_MCP_URL` | no | — | mail MCP server (Streamable HTTP); `/mcp` is added to a URL without a path |
 | `MAIL_MCP_TOKEN` | no | — | bearer token for it |
-| `LIOS_AI_KEY` | no | — | LiteLLM key for mail classification (uses the server's `LITELLM_BASE_URL`); limit it to the local model |
-| `LIOS_AI_MODEL` | no | `jarvis` | local model that classifies mail |
+| `LIOS_AI_KEY` | no | — | LiteLLM key of the default local model, used by Mail and News (with the server's `LITELLM_BASE_URL`); limit it to local models |
+| `LIOS_AI_MODEL` | no | `jarvis` | name of the default local model |
 | `LIOS_NEWS_PROMPT` | no | — | what the owner wants to read; empty means no prefilter |
-| `LIOS_NEWS_AI_KEY` | no | — | LiteLLM key for the news prefilter (uses `LITELLM_BASE_URL`); limit it to the local model |
-| `LIOS_NEWS_AI_MODEL` | no | `jarvis` | local model that ranks news |
 | `LIOS_HA_INSTANCES` | no | — | comma list of Home Assistant instance names; more can be added in the app |
 | `LIOS_HA_<NAME>_URL` | no | — | address of that instance (`<NAME>` in capitals, `_` for spaces and `-`) |
 | `LIOS_HA_<NAME>_TOKEN` | no | — | long-lived access token for it |
@@ -103,6 +101,10 @@ Endpoints (all except `/healthz` require `Authorization: Bearer <LIOS_...>`):
   `state` (`ok`, `stale`, `failed`, `not_configured`), `value`, `unit` and `reason`; a missing
   value is `null`, never 0. Daily history of the last 30 days: `daily` (solar),
   `odometer_daily` and `charged_daily` (car)
+- `GET /v1/models` — the local models with `model`, where it and the key come from, and
+  `used_by`; keys are never returned
+- `PUT /v1/models/{name}` — body `{"values": {"model": "...", "key": "..."}}` adds or changes
+  one; `DELETE` removes it (refused while in use; for `default` only the app's values go)
 - `GET /v1/news[?filter=relevant|all]` — per feed `status` (`ok`, `failed`, `stale`, `pending`),
   prefilter status `ai` (`off`, `needs_key`, `failing`, `ok`; `pending` and `stale` counts),
   `unread_relevant` (`null` until a feed was read) and up to 200 `items` with `verdict`, `score`
@@ -125,8 +127,8 @@ Endpoints (all except `/healthz` require `Authorization: Bearer <LIOS_...>`):
 
 ### Mail
 
-Set up in the app under Settings → Connectors → Mail: server URL and token, local model and
-its key, and the accounts. The variables above are the defaults; a value from the app wins,
+Set up in the app under Settings → Connectors → Mail: server URL and token, the local model
+to use, and the accounts. The variables above are the defaults; a value from the app wins,
 secrets are never returned, and changes apply at once. A URL entered in the app needs a token
 entered in the app. The LiteLLM address is `LITELLM_BASE_URL` from the server only, not the
 one entered for Codex traffic.
@@ -145,10 +147,17 @@ first 200 characters of the text, category and read state — no body, HTML or a
 Backups of the database therefore contain these. "Read" means marked through Lios; reading a
 mail elsewhere is not detected.
 
+### Local models
+
+Settings → Local models in the app lists the models behind LiteLLM, each with a name in Lios,
+the model name and its key. `default` comes from `LIOS_AI_MODEL` and `LIOS_AI_KEY`; a value from
+the app wins. Mail and News each choose one. All must be local: mail text goes to them. A model
+or key saved for Mail by an earlier version becomes `default`.
+
 ### News
 
-Set up in the app under Settings → Connectors → News: the prefilter prompt, local model and its
-key, and the feeds (URL, display name, optional include and exclude words). The server starts
+Set up in the app under Settings → Connectors → News: the prefilter prompt, the local model to
+use, and the feeds (URL, display name, optional include and exclude words). The server starts
 with a few public AI feeds; remove or add any. As with mail, the variables above are the
 defaults and the LiteLLM address comes from the server environment only.
 

@@ -504,11 +504,13 @@ enum LiosJSON {
 struct ConnectorField: Decodable, Identifiable {
     let key: String
     let label: String
-    /// "secret" (write-only), "url", "text" or "multiline".
+    /// "secret" (write-only), "url", "text", "multiline" or "model".
     let kind: String
     /// Where the value comes from: "app", "server" or "unset".
     let source: String
     let value: String?
+    /// "model" only: the local models to choose from.
+    let options: [String]?
 
     var id: String { key }
 }

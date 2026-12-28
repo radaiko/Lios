@@ -106,12 +106,6 @@ spec:
                   name: lios-secret
                   key: LIOS_NEWS_PROMPT
                   optional: true
-            - name: LIOS_NEWS_AI_KEY
-              valueFrom:
-                secretKeyRef:
-                  name: lios-secret
-                  key: LIOS_NEWS_AI_KEY
-                  optional: true
             # One URL and token pair per Home Assistant instance named in LIOS_HA_INSTANCES.
             - name: LIOS_HA_INSTANCES
               valueFrom:

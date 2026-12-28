@@ -330,6 +330,8 @@ with fallbacks disabled; there is no `AiBackend` trait yet.
 - "New" means first stored after the Mail screen was last opened.
 - Mark-read requests are sent at the next sync, not at once. A failed or unclear result is
   `failed` until the owner asks again.
+- Local models are a named list of their own (`/v1/models`, name, model and key); Mail and News
+  each choose one. One LiteLLM address for all, from the server environment only.
 - Mail is configured through the connector registry (`mail`), accounts included; the
   classification address comes from the server environment only. A settings change syncs at once.
 - A correction is stored per sender address and added to the prompt for later mail.

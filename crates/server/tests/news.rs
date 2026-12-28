@@ -216,12 +216,10 @@ fn defaults(dir: &std::path::Path, url: &str, key: Option<&str>) -> ConnectorDef
         mail_token: None,
         mail_accounts: Vec::new(),
         ai_base_url: Some(url.to_string()),
-        mail_ai_key: Some("mail-key".to_string()),
-        mail_ai_model: None,
+        ai_key: key.map(str::to_string),
+        ai_model: None,
         ha_instances: Vec::new(),
         news_prompt: Some("server prompt".to_string()),
-        news_ai_key: key.map(str::to_string),
-        news_ai_model: None,
         news_feeds: ["alpha", "beta"]
             .iter()
             .map(|name| FeedDefault {
@@ -455,12 +453,15 @@ async fn without_a_model_key_nothing_is_hidden() {
     assert_eq!(body["ai"]["pending"], 1);
     assert_eq!(body["items"][0]["verdict"], Value::Null);
     assert_eq!(body["unread_relevant"], 1);
-    // The mail model key is never used for news.
     assert!(mock.asked.lock().unwrap().is_empty());
 
     // With a key from the app the waiting item is judged.
     let (status, connector) = lios
-        .settings(json!({"values": {"ai_key": "app-key"}}))
+        .call(
+            "PUT",
+            "/v1/models/default",
+            Some(json!({"values": {"key": "app-key"}})),
+        )
         .await;
     assert_eq!(status, StatusCode::OK);
     assert!(!connector.to_string().contains("app-key"));
@@ -672,31 +673,76 @@ async fn feeds_are_changed_in_the_app() {
 }
 
 #[tokio::test]
-async fn the_model_key_is_write_only_and_the_file_private() {
+async fn local_models_are_shared_chosen_and_their_keys_write_only() {
     let (url, _mock) = mock().await;
-    let lios = lios("secret", &url, Some("server-news-key"));
-    let (_, body) = lios.call("GET", "/v1/connectors", None).await;
-    assert!(!body.to_string().contains("server-news-key"));
-    let news = body["connectors"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|c| c["id"] == "news")
-        .unwrap();
-    assert_eq!(news["fields"][2]["source"], "server");
-    assert_eq!(news["fields"][2]["value"], Value::Null);
+    let lios = lios("models", &url, Some("server-model-key"));
+    let (_, body) = lios.call("GET", "/v1/models", None).await;
+    assert!(!body.to_string().contains("server-model-key"));
+    assert_eq!(body["models"][0]["name"], "default");
+    assert_eq!(body["models"][0]["model"], "jarvis");
+    assert_eq!(body["models"][0]["key_source"], "server");
+    assert_eq!(body["models"][0]["used_by"], json!(["Mail", "News"]));
 
-    let (_, connector) = lios
-        .settings(json!({"values": {"ai_key": "app-news-key", "ai_model": "other-local"}}))
+    let (status, body) = lios
+        .call(
+            "PUT",
+            "/v1/models/small",
+            Some(json!({"values": {"model": "tiny-local", "key": "small-key"}})),
+        )
         .await;
-    assert!(!connector.to_string().contains("app-news-key"));
-    assert_eq!(connector["fields"][2]["source"], "app");
-    assert_eq!(connector["fields"][1]["value"], "other-local");
-    assert_eq!(lios.news("all").await["ai"]["model"], "other-local");
+    assert_eq!(status, StatusCode::OK);
+    assert!(!body.to_string().contains("small-key"));
+    // An added model does not borrow the server's key.
+    lios.call("PUT", "/v1/models/bare", Some(json!({"values": {}})))
+        .await;
+    let (_, body) = lios.call("GET", "/v1/models", None).await;
+    assert_eq!(body["models"][1]["name"], "bare");
+    assert_eq!(body["models"][1]["key_source"], "unset");
+
+    let (status, connector) = lios.settings(json!({"values": {"model": "small"}})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(connector["fields"][1]["value"], "small");
+    assert_eq!(
+        connector["fields"][1]["options"],
+        json!(["default", "bare", "small"])
+    );
+    assert_eq!(lios.news("all").await["ai"]["model"], "tiny-local");
+    assert_eq!(
+        lios.settings(json!({"values": {"model": "nope"}})).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    // In use, so it stays; an unused one goes.
+    let (status, body) = lios.call("DELETE", "/v1/models/small", None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(body["error"].as_str().unwrap().contains("News"));
+    let (status, _) = lios.call("DELETE", "/v1/models/bare", None).await;
+    assert_eq!(status, StatusCode::OK);
+
+    lios.settings(json!({"values": {"model": null}})).await;
+    assert_eq!(lios.news("all").await["ai"]["model"], "jarvis");
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let file = std::fs::metadata(lios.dir.join("settings.json")).unwrap();
         assert_eq!(file.permissions().mode() & 0o777, 0o600);
+    }
+}
+
+#[tokio::test]
+async fn a_model_saved_for_mail_becomes_the_default() {
+    let (url, _mock) = mock().await;
+    let dir = std::env::temp_dir().join(format!(
+        "lios-news-move-{}-{}",
+        std::process::id(),
+        Utc::now().timestamp_nanos_opt().unwrap_or(0)
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let saved = json!({"mail": {"values": {"ai_model": "old-local", "ai_key": "old-key"}}});
+    std::fs::write(dir.join("settings.json"), saved.to_string()).unwrap();
+    let registry = Registry::load(dir.join("settings.json"), defaults(&dir, &url, None)).unwrap();
+    for id in ["mail", "news"] {
+        let model = registry.selected_model(id).unwrap();
+        assert_eq!(model.model.0, "old-local");
+        assert_eq!(model.key.0.as_deref(), Some("old-key"));
     }
 }

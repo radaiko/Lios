@@ -249,12 +249,10 @@ fn environment(url: &str, accounts: &[&str]) -> ConnectorDefaults {
         mail_token: value(MCP_TOKEN),
         mail_accounts: accounts.iter().map(|a| a.to_string()).collect(),
         ai_base_url: value(url),
-        mail_ai_key: value("ai-key"),
-        mail_ai_model: None,
+        ai_key: value("ai-key"),
+        ai_model: None,
         ha_instances: Vec::new(),
         news_prompt: None,
-        news_ai_key: None,
-        news_ai_model: None,
         news_feeds: Vec::new(),
     }
 }
@@ -665,8 +663,8 @@ async fn environment_is_the_default_and_secrets_stay_on_the_server() {
         "server"
     );
     assert_eq!(
-        entry(&connector["fields"], "key", "ai_model")["source"],
-        "unset"
+        entry(&connector["fields"], "key", "model")["value"],
+        "default"
     );
     assert_eq!(connector["accounts"][0]["name"], "alpha");
     assert_eq!(connector["accounts"][0]["source"], "server");
@@ -693,18 +691,22 @@ async fn values_from_the_app_win_and_are_checked_at_once() {
     );
 
     let values = json!({ "values": {
-        "url": url, "token": MCP_TOKEN, "ai_model": "other-local", "ai_key": "app-key",
+        "url": url, "token": MCP_TOKEN,
     }});
+    let (status, _) = call(
+        &setup.app,
+        "PUT",
+        "/v1/models/default",
+        Some(json!({"values": {"model": "other-local", "key": "app-key"}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
     let (status, connector) = change(&setup, values).await;
     assert_eq!(status, StatusCode::OK);
     // No poll in between: the change itself checked the connection.
     assert_eq!(connector["status"], "ok", "{connector}");
     assert_eq!(connector["accounts"][0]["status"], "ok");
     assert_eq!(entry(&connector["fields"], "key", "token")["source"], "app");
-    assert_eq!(
-        entry(&connector["fields"], "key", "ai_model")["value"],
-        "other-local"
-    );
     for secret in [MCP_TOKEN, "app-key"] {
         assert!(!connector.to_string().contains(secret));
     }

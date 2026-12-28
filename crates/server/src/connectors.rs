@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use crate::mail::MailSettings;
 use crate::mail_classify::{Classifier, DEFAULT_MODEL};
 use crate::news::NewsSettings;
-use crate::news_rank::{self, Ranker};
+use crate::news_rank::Ranker;
 
 const MAX_VALUE_LEN: usize = 4096;
 const MAX_ACCOUNT_LEN: usize = 128;
@@ -30,6 +30,24 @@ const MAX_INSTANCE_LEN: usize = 32;
 const MAX_ENTITIES: usize = 20;
 const MAX_PROMPT_CHARS: usize = 8000;
 const MAX_FEEDS: usize = 40;
+const MAX_MODELS: usize = 10;
+/// The settings entry that holds the local models; not a connector.
+const MODELS: &str = "models";
+/// The model the server environment configures, used until another is chosen.
+pub const DEFAULT_MODEL_ENTRY: &str = "default";
+/// What a local model is configured with.
+const MODEL_FIELDS: [Field; 2] = [
+    Field {
+        key: "model",
+        label: "Model name",
+        kind: FieldKind::Text,
+    },
+    Field {
+        key: "key",
+        label: "Model key",
+        kind: FieldKind::Secret,
+    },
+];
 const MAX_WORDS: usize = 20;
 const MAX_WORD_CHARS: usize = 60;
 
@@ -41,6 +59,8 @@ pub enum FieldKind {
     Text,
     /// Free text over several lines; empty is a value of its own.
     Multiline,
+    /// The name of one of the local models.
+    Model,
 }
 
 impl FieldKind {
@@ -50,6 +70,7 @@ impl FieldKind {
             FieldKind::Url => "url",
             FieldKind::Text => "text",
             FieldKind::Multiline => "multiline",
+            FieldKind::Model => "model",
         }
     }
 }
@@ -181,14 +202,9 @@ pub const CONNECTORS: [Descriptor; 8] = [
                 kind: FieldKind::Secret,
             },
             Field {
-                key: "ai_model",
-                label: "Local classification model",
-                kind: FieldKind::Text,
-            },
-            Field {
-                key: "ai_key",
-                label: "Model key",
-                kind: FieldKind::Secret,
+                key: "model",
+                label: "Local model",
+                kind: FieldKind::Model,
             },
         ],
     },
@@ -204,14 +220,9 @@ pub const CONNECTORS: [Descriptor; 8] = [
                 kind: FieldKind::Multiline,
             },
             Field {
-                key: "ai_model",
-                label: "Local prefilter model",
-                kind: FieldKind::Text,
-            },
-            Field {
-                key: "ai_key",
-                label: "Model key",
-                kind: FieldKind::Secret,
+                key: "model",
+                label: "Local model",
+                kind: FieldKind::Model,
             },
         ],
     },
@@ -237,6 +248,27 @@ pub struct InstanceDefault {
     pub name: String,
     pub url: Option<String>,
     pub token: Option<String>,
+}
+
+/// One local model behind LiteLLM. No `Debug`: it holds the key.
+#[derive(Clone)]
+pub struct ModelEntry {
+    pub name: String,
+    pub model: (String, Source),
+    pub key: (Option<String>, Source),
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct ModelSetting {
+    values: BTreeMap<String, String>,
+}
+
+/// A change to one local model: `model` and `key`; `null` removes the app's value.
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ModelChange {
+    pub values: BTreeMap<String, Option<String>>,
 }
 
 /// A feed of the server's default list.
@@ -298,13 +330,12 @@ pub struct ConnectorDefaults {
     /// Where the local models are. Server environment only, on purpose: mail text and
     /// the model keys must not follow an address entered in the app.
     pub ai_base_url: Option<String>,
-    pub mail_ai_key: Option<String>,
-    pub mail_ai_model: Option<String>,
+    /// The default local model and its key.
+    pub ai_key: Option<String>,
+    pub ai_model: Option<String>,
     /// `LIOS_HA_INSTANCES`, in order.
     pub ha_instances: Vec<InstanceDefault>,
     pub news_prompt: Option<String>,
-    pub news_ai_key: Option<String>,
-    pub news_ai_model: Option<String>,
     pub news_feeds: Vec<FeedDefault>,
 }
 
@@ -317,11 +348,7 @@ impl ConnectorDefaults {
             ("litellm", "api_key") => self.litellm_api_key.as_deref(),
             ("mail", "url") => self.mail_url.as_deref(),
             ("mail", "token") => self.mail_token.as_deref(),
-            ("mail", "ai_model") => self.mail_ai_model.as_deref(),
-            ("mail", "ai_key") => self.mail_ai_key.as_deref(),
             ("news", "prompt") => self.news_prompt.as_deref(),
-            ("news", "ai_model") => self.news_ai_model.as_deref(),
-            ("news", "ai_key") => self.news_ai_key.as_deref(),
             _ => None,
         }
     }
@@ -339,6 +366,8 @@ struct Settings {
     instances: BTreeMap<String, InstanceSetting>,
     /// News feeds changed or added in the app, by address.
     feeds: BTreeMap<String, FeedSetting>,
+    /// Local models changed or added in the app (only in the `models` entry).
+    models: BTreeMap<String, ModelSetting>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -420,6 +449,7 @@ impl Default for Settings {
             accounts: BTreeMap::new(),
             instances: BTreeMap::new(),
             feeds: BTreeMap::new(),
+            models: BTreeMap::new(),
         }
     }
 }
@@ -477,7 +507,7 @@ impl Registry {
     /// unreadable one is an error, so a disabled connector is never silently re-enabled.
     pub fn load(path: impl Into<PathBuf>, defaults: ConnectorDefaults) -> Result<Self, String> {
         let path = path.into();
-        let settings = match std::fs::read(&path) {
+        let mut settings: BTreeMap<String, Settings> = match std::fs::read(&path) {
             Ok(data) => serde_json::from_slice(&data).map_err(|e| {
                 // Only the position: the message could quote a secret value.
                 format!(
@@ -490,6 +520,7 @@ impl Registry {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
             Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
         };
+        move_mail_model(&mut settings);
         Ok(Self {
             path,
             defaults,
@@ -585,15 +616,93 @@ impl Registry {
         } else {
             Vec::new()
         };
+        let model = self.selected_model(MAIL);
         MailSettings {
             accounts,
             endpoint: MailEndpoint::new(value("url"), value("token")),
-            classifier: Classifier::new(
-                self.defaults.ai_base_url.clone(),
-                value("ai_key"),
-                Some(value("ai_model").unwrap_or_else(|| DEFAULT_MODEL.to_string())),
-            ),
+            classifier: model.and_then(|m| {
+                Classifier::new(self.defaults.ai_base_url.clone(), m.key.0, Some(m.model.0))
+            }),
         }
+    }
+
+    /// The default model, then those added in the app.
+    pub fn models(&self) -> Vec<ModelEntry> {
+        models_from(&self.defaults, &self.settings(MODELS))
+    }
+
+    /// The name of the model a connector uses.
+    pub fn model_choice(&self, id: &str) -> String {
+        self.value(id, "model")
+            .0
+            .unwrap_or_else(|| DEFAULT_MODEL_ENTRY.to_string())
+    }
+
+    /// `None` when the chosen model is gone.
+    pub fn selected_model(&self, id: &str) -> Option<ModelEntry> {
+        let name = self.model_choice(id);
+        self.models().into_iter().find(|m| m.name == name)
+    }
+
+    /// The connectors that use a local model and have chosen this one.
+    pub fn model_users(&self, name: &str) -> Vec<&'static str> {
+        CONNECTORS
+            .iter()
+            .filter(|c| c.fields.iter().any(|f| f.kind == FieldKind::Model))
+            .filter(|c| self.model_choice(c.id) == name)
+            .map(|c| c.name)
+            .collect()
+    }
+
+    /// Add or change a local model, or with `None` remove it. For the default one that
+    /// only removes what was entered in the app.
+    pub fn update_model(&self, name: &str, change: Option<ModelChange>) -> Result<(), UpdateError> {
+        let name = validate_instance(name).map_err(|_| {
+            UpdateError::Invalid(
+                "a model is named with up to 32 letters, digits, spaces, '-' or '_'".to_string(),
+            )
+        })?;
+        if change.is_none() && name != DEFAULT_MODEL_ENTRY {
+            let users = self.model_users(&name);
+            if !users.is_empty() {
+                return Err(UpdateError::Invalid(format!(
+                    "in use by {}; choose another model there first",
+                    users.join(" and ")
+                )));
+            }
+        }
+        let mut all = self.settings.lock().expect("settings mutex poisoned");
+        let mut next = all.clone();
+        let entry = next.entry(MODELS.to_string()).or_default();
+        match change {
+            None => {
+                entry.models.remove(&name);
+            }
+            Some(change) => {
+                let model = entry.models.entry(name).or_default();
+                for (key, value) in change.values {
+                    let field = MODEL_FIELDS
+                        .iter()
+                        .find(|f| f.key == key)
+                        .ok_or_else(|| UpdateError::Invalid(format!("unknown setting: {key}")))?;
+                    match value {
+                        None => {
+                            model.values.remove(&key);
+                        }
+                        Some(value) => {
+                            let value = validate(field, &value).map_err(UpdateError::Invalid)?;
+                            model.values.insert(key, value);
+                        }
+                    }
+                }
+                if entry.models.len() > MAX_MODELS {
+                    return Err(UpdateError::Invalid("too many models".to_string()));
+                }
+            }
+        }
+        self.save(&next).map_err(UpdateError::Save)?;
+        *all = next;
+        Ok(())
     }
 
     /// The default feeds in their order, then those added in the app. Whether News as a
@@ -628,7 +737,10 @@ impl Registry {
     pub fn news(&self) -> NewsSettings {
         let settings = self.settings(NEWS);
         let value = |key| effective(&self.defaults, &settings, NEWS, key).0;
-        let model = value("ai_model").unwrap_or_else(|| news_rank::DEFAULT_MODEL.to_string());
+        let selected = self.selected_model(NEWS);
+        let model = selected
+            .as_ref()
+            .map_or_else(|| DEFAULT_MODEL.to_string(), |m| m.model.0.clone());
         NewsSettings {
             feeds: if settings.enabled {
                 self.news_feeds()
@@ -636,7 +748,11 @@ impl Registry {
                 Vec::new()
             },
             prompt: value("prompt").unwrap_or_default(),
-            ranker: Ranker::new(self.defaults.ai_base_url.clone(), value("ai_key"), &model),
+            ranker: Ranker::new(
+                self.defaults.ai_base_url.clone(),
+                selected.and_then(|m| m.key.0),
+                &model,
+            ),
             model,
         }
     }
@@ -690,6 +806,7 @@ impl Registry {
     pub fn update(&self, connector: &Descriptor, change: Change) -> Result<(), UpdateError> {
         let mut all = self.settings.lock().expect("settings mutex poisoned");
         let mut next = all.clone();
+        let models = next.get(MODELS).cloned().unwrap_or_default();
         let entry = next.entry(connector.id.to_string()).or_default();
         if let Some(enabled) = change.enabled {
             entry.enabled = enabled;
@@ -706,6 +823,13 @@ impl Registry {
                 }
                 Some(value) => {
                     let value = validate(field, &value).map_err(UpdateError::Invalid)?;
+                    if field.kind == FieldKind::Model
+                        && !models_from(&self.defaults, &models)
+                            .iter()
+                            .any(|m| m.name == value)
+                    {
+                        return Err(UpdateError::Invalid("unknown model".to_string()));
+                    }
                     entry.values.insert(key, value);
                 }
             }
@@ -927,6 +1051,54 @@ fn effective(
     match defaults.value(id, key) {
         Some(value) => (Some(value.to_string()), Source::Server),
         None => (None, Source::Unset),
+    }
+}
+
+fn models_from(defaults: &ConnectorDefaults, settings: &Settings) -> Vec<ModelEntry> {
+    let added = settings
+        .models
+        .keys()
+        .filter(|name| *name != DEFAULT_MODEL_ENTRY)
+        .map(String::as_str);
+    std::iter::once(DEFAULT_MODEL_ENTRY)
+        .chain(added)
+        .map(|name| {
+            let app = settings.models.get(name);
+            let value =
+                |key: &str, server: Option<&String>| match app.and_then(|m| m.values.get(key)) {
+                    Some(value) => (Some(value.clone()), Source::App),
+                    None => match server.filter(|_| name == DEFAULT_MODEL_ENTRY) {
+                        Some(value) => (Some(value.clone()), Source::Server),
+                        None => (None, Source::Unset),
+                    },
+                };
+            let (model, source) = value("model", defaults.ai_model.as_ref());
+            ModelEntry {
+                name: name.to_string(),
+                model: (model.unwrap_or_else(|| DEFAULT_MODEL.to_string()), source),
+                key: value("key", defaults.ai_key.as_ref()),
+            }
+        })
+        .collect()
+}
+
+/// Mail used to hold its model and key itself; what was entered there becomes the
+/// default model.
+fn move_mail_model(settings: &mut BTreeMap<String, Settings>) {
+    let Some(mail) = settings.get_mut(MAIL) else {
+        return;
+    };
+    let old: Vec<(&str, String)> = [("ai_model", "model"), ("ai_key", "key")]
+        .into_iter()
+        .filter_map(|(old, new)| Some((new, mail.values.remove(old)?)))
+        .collect();
+    if old.is_empty() {
+        return;
+    }
+    let models = &mut settings.entry(MODELS.to_string()).or_default().models;
+    let default = models.entry(DEFAULT_MODEL_ENTRY.to_string()).or_default();
+    for (key, value) in old {
+        default.values.entry(key.to_string()).or_insert(value);
     }
 }
 

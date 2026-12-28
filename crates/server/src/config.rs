@@ -147,12 +147,10 @@ impl Config {
             mail_token: env_nonempty("MAIL_MCP_TOKEN"),
             mail_accounts: parse_mail_accounts(env_nonempty("LIOS_MAIL_ACCOUNTS")),
             ai_base_url: env_nonempty("LITELLM_BASE_URL"),
-            mail_ai_key: env_nonempty("LIOS_AI_KEY"),
-            mail_ai_model: env_nonempty("LIOS_AI_MODEL"),
+            ai_key: env_nonempty("LIOS_AI_KEY"),
+            ai_model: env_nonempty("LIOS_AI_MODEL"),
             ha_instances: parse_ha_instances(env_nonempty("LIOS_HA_INSTANCES"), env_nonempty)?,
             news_prompt: env_nonempty("LIOS_NEWS_PROMPT"),
-            news_ai_key: env_nonempty("LIOS_NEWS_AI_KEY"),
-            news_ai_model: env_nonempty("LIOS_NEWS_AI_MODEL"),
             news_feeds: DEFAULT_NEWS_FEEDS
                 .iter()
                 .map(|(name, url)| FeedDefault {

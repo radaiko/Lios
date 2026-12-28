@@ -17,8 +17,8 @@ use serde_json::{json, Value};
 use crate::claude_connect::{ClaudeConnectManager, FLOW_TIMEOUT_SECONDS};
 use crate::codex_connect::{CodexConnectManager, ConnectStatus};
 use crate::connectors::{
-    descriptor, Change, Descriptor, FieldKind, Registry, UpdateError, APPLE_HEALTH, CONNECTORS,
-    HOME_ASSISTANT, INSTANCE_FIELDS, LITELLM, MAIL, NEWS,
+    descriptor, Change, Descriptor, FieldKind, ModelChange, Registry, UpdateError, APPLE_HEALTH,
+    CONNECTORS, HOME_ASSISTANT, INSTANCE_FIELDS, LITELLM, MAIL, NEWS,
 };
 use crate::home::HomeService;
 use crate::home_api;
@@ -142,6 +142,8 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/news", get(news_api::get_news))
         .route("/v1/news/seen", post(news_api::mark_seen))
         .route("/v1/news/rerank", post(news_api::rerank))
+        .route("/v1/models", get(models_list))
+        .route("/v1/models/{name}", put(model_update).delete(model_remove))
         .route("/v1/connectors", get(connectors_list))
         .route("/v1/connectors/{id}", put(connector_update))
         .route("/v1/connectors/{id}/disconnect", post(connector_disconnect))
@@ -460,8 +462,13 @@ async fn connector_json(
         .fields
         .iter()
         .map(|field| {
-            let (value, source) = registry.value(connector.id, field.key);
+            let (mut value, source) = registry.value(connector.id, field.key);
+            let options: Option<Vec<String>> = (field.kind == FieldKind::Model).then(|| {
+                value = Some(registry.model_choice(connector.id));
+                registry.models().into_iter().map(|m| m.name).collect()
+            });
             json!({
+                "options": options,
                 "key": field.key,
                 "label": field.label,
                 "kind": field.kind.as_str(),
@@ -703,6 +710,107 @@ async fn connector_response(
     }
 }
 
+fn models_json(registry: &Registry) -> Value {
+    let models: Vec<Value> = registry
+        .models()
+        .into_iter()
+        .map(|m| {
+            json!({
+                "name": m.name,
+                "model": m.model.0,
+                "model_source": m.model.1.as_str(),
+                // The key itself is never returned.
+                "key_source": m.key.1.as_str(),
+                "used_by": registry.model_users(&m.name),
+            })
+        })
+        .collect();
+    json!({ "models": models })
+}
+
+fn registry_of(state: &AppState, headers: &HeaderMap) -> Result<Arc<Registry>, Response> {
+    authorize(state, headers)?;
+    state.registry.clone().ok_or_else(|| {
+        error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "connector settings are not available",
+        )
+    })
+}
+
+async fn models_list(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    match registry_of(&state, &headers) {
+        Ok(registry) => Json(models_json(&registry)).into_response(),
+        Err(response) => response,
+    }
+}
+
+/// Save a change and let Mail and News try again with it.
+async fn change_model(
+    state: &AppState,
+    registry: &Registry,
+    name: &str,
+    change: Option<ModelChange>,
+) -> Response {
+    match registry.update_model(name, change) {
+        Ok(()) => {}
+        Err(e) => return update_error(e),
+    }
+    let mail = async {
+        if let Some(mail) = &state.mail {
+            mail.clone().recheck().await;
+        }
+    };
+    let news = async {
+        if let Some(news) = &state.news {
+            news.clone().recheck().await;
+        }
+    };
+    tokio::join!(mail, news);
+    Json(models_json(registry)).into_response()
+}
+
+async fn model_update(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    body: String,
+) -> Response {
+    let registry = match registry_of(&state, &headers) {
+        Ok(registry) => registry,
+        Err(response) => return response,
+    };
+    // Parsed by hand: the default rejection message can quote a submitted secret.
+    let Ok(change) = serde_json::from_str::<ModelChange>(&body) else {
+        return error_response(StatusCode::BAD_REQUEST, "invalid settings request");
+    };
+    change_model(&state, &registry, &name, Some(change)).await
+}
+
+async fn model_remove(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Response {
+    match registry_of(&state, &headers) {
+        Ok(registry) => change_model(&state, &registry, &name, None).await,
+        Err(response) => response,
+    }
+}
+
+fn update_error(e: UpdateError) -> Response {
+    match e {
+        UpdateError::Invalid(message) => error_response(StatusCode::BAD_REQUEST, message),
+        UpdateError::Save(e) => {
+            tracing::warn!(error = %e, "failed to save connector settings");
+            error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "the settings could not be saved",
+            )
+        }
+    }
+}
+
 async fn connectors_list(State(state): State<AppState>, headers: HeaderMap) -> Response {
     if let Err(resp) = authorize(&state, &headers) {
         return resp;
@@ -742,18 +850,8 @@ async fn connector_update(
     let Ok(change) = serde_json::from_str::<Change>(&body) else {
         return error_response(StatusCode::BAD_REQUEST, "invalid settings request");
     };
-    match registry.update(connector, change) {
-        Ok(()) => {}
-        Err(UpdateError::Invalid(message)) => {
-            return error_response(StatusCode::BAD_REQUEST, message)
-        }
-        Err(UpdateError::Save(e)) => {
-            tracing::warn!(error = %e, "failed to save connector settings");
-            return error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "the settings could not be saved",
-            );
-        }
+    if let Err(e) = registry.update(connector, change) {
+        return update_error(e);
     }
     let fetched_with = if connector.id == LITELLM {
         "codex"
