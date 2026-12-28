@@ -6,6 +6,7 @@ pub mod ha;
 pub mod litellm_codex;
 pub mod mail;
 pub mod mcp;
+pub mod news;
 pub mod openrouter;
 
 pub use claude::{ClaudeCli, ClaudeConnector};

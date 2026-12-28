@@ -309,6 +309,8 @@ server's environment (`LIOS_APP_TOKEN`). Every request except `/healthz` needs
 - `GET /v1/mail`, `POST /v1/mail/opened`, `POST /v1/mail/read`, `POST /v1/mail/bucket`
   — see Mail below.
 - `GET /v1/car`, `GET /v1/solar` — see the Home Assistant connector above.
+- `GET /v1/news`, `POST /v1/news/seen`, `POST /v1/news/rerank` — see News below; the prompt and
+  feed list are read and written through `/v1/connectors/news`.
 - Later slices: `GET /v1/items?kind=…`, `POST /v1/items/{id}/read`, actions.
 
 The app shows `fetched_at` (when the values were fetched), `generated_at`, and turns a
@@ -328,9 +330,29 @@ with fallbacks disabled; there is no `AiBackend` trait yet.
 - "New" means first stored after the Mail screen was last opened.
 - Mark-read requests are sent at the next sync, not at once. A failed or unclear result is
   `failed` until the owner asks again.
+- Local models are a named list of their own (`/v1/models`, name, model and key); Mail and News
+  each choose one. One LiteLLM address for all, from the server environment only.
 - Mail is configured through the connector registry (`mail`), accounts included; the
   classification address comes from the server environment only. A settings change syncs at once.
 - A correction is stored per sender address and added to the prompt for later mail.
+
+## News
+
+Own tables like mail: `news_items` (what is listed, with verdict, score, reason, prompt version
+and model), `news_seen` (GUID and canonical-link keys, never cleared, so an article is new once)
+and `news_feeds` (validators, baseline, last error). The reader is native Rust in the connector
+crate (`news.rs`); the server core syncs and ranks.
+
+- A feed's first read is its baseline. Removing a feed drops its state, so adding it again
+  baselines again.
+- Ranking goes to one local model through LiteLLM with fallbacks disabled, apart from fetching,
+  so a slow or failing model never holds feeds back. Requirements allow cloud models for news;
+  the owner chose local.
+- An answer counts per item: exactly one well-formed verdict for its id. The rest stays unjudged
+  and is retried, behind items that have not failed.
+- The prompt's hash is its version. Re-rank is the owner's request, never automatic.
+- Canonical links ignore the fragment, so a feed whose entries differ only by anchor lists
+  only one of them.
 
 ## AI: processors and backends
 

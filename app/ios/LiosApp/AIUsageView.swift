@@ -492,6 +492,7 @@ struct StatusBadge: View {
         case "not_connected": return "NOT CONNECTED"
         case "pending": return "PENDING"
         case "disabled": return "OFF"
+        case "not_configured": return "NOT SET UP"
         default: return status.uppercased()
         }
     }

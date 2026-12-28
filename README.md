@@ -21,9 +21,9 @@ Requirements and design live in [docs/requirements.md](docs/requirements.md) and
 
 Workspace: `crates/connector-sdk` (connector trait), `crates/connectors` (OpenRouter,
 Claude through Claude Code, Codex with its own OAuth login and optional LiteLLM traffic counts,
-the mail MCP client and Home Assistant),
+the mail MCP client, Home Assistant and RSS/Atom feeds),
 `crates/server` (append-only SQLite history, 15-minute scheduler, bearer-token JSON
-API, mail sync, phone uploads and health endpoints).
+API, mail sync, news feeds, phone uploads and health endpoints).
 
 ```sh
 cargo test
@@ -54,8 +54,9 @@ Environment variables:
 | `LIOS_MAIL_ACCOUNTS` | no | — | comma list of account names on the mail MCP server; one activation (`mail:<account>`) each. Accounts can be added, switched off and removed in the app |
 | `MAIL_MCP_URL` | no | — | mail MCP server (Streamable HTTP); `/mcp` is added to a URL without a path |
 | `MAIL_MCP_TOKEN` | no | — | bearer token for it |
-| `LIOS_AI_KEY` | no | — | LiteLLM key for mail classification (uses the server's `LITELLM_BASE_URL`); limit it to the local model |
-| `LIOS_AI_MODEL` | no | `jarvis` | local model that classifies mail |
+| `LIOS_AI_KEY` | no | — | LiteLLM key of the default local model, used by Mail and News (with the server's `LITELLM_BASE_URL`); limit it to local models |
+| `LIOS_AI_MODEL` | no | `jarvis` | name of the default local model |
+| `LIOS_NEWS_PROMPT` | no | — | what the owner wants to read; empty means no prefilter |
 | `LIOS_HA_INSTANCES` | no | — | comma list of Home Assistant instance names; more can be added in the app |
 | `LIOS_HA_<NAME>_URL` | no | — | address of that instance (`<NAME>` in capitals, `_` for spaces and `-`) |
 | `LIOS_HA_<NAME>_TOKEN` | no | — | long-lived access token for it |
@@ -100,6 +101,16 @@ Endpoints (all except `/healthz` require `Authorization: Bearer <LIOS_...>`):
   `state` (`ok`, `stale`, `failed`, `not_configured`), `value`, `unit` and `reason`; a missing
   value is `null`, never 0. Daily history of the last 30 days: `daily` (solar),
   `odometer_daily` and `charged_daily` (car)
+- `GET /v1/models` — the local models with `model`, where it and the key come from, and
+  `used_by`; keys are never returned
+- `PUT /v1/models/{name}` — body `{"values": {"model": "...", "key": "..."}}` adds or changes
+  one; `DELETE` removes it (refused while in use; for `default` only the app's values go)
+- `GET /v1/news[?filter=relevant|all]` — per feed `status` (`ok`, `failed`, `stale`, `pending`),
+  prefilter status `ai` (`off`, `needs_key`, `failing`, `ok`; `pending` and `stale` counts),
+  `unread_relevant` (`null` until a feed was read) and up to 200 `items` with `verdict`, `score`
+  and `reason`
+- `POST /v1/news/seen` — body `{"ids": [1]}`
+- `POST /v1/news/rerank` — judge the verdicts of an earlier prompt again, in the background
 - `GET /v1/mail[?since=<time>]` — per account `status` (`ok`, `not_connected`, `stale`) with
   `error_kind` and `reason`, `last_success_at` and counts per category of mail new since
   `since` (default: when the Mail screen was last opened); total `counts`, `complete`,
@@ -116,8 +127,8 @@ Endpoints (all except `/healthz` require `Authorization: Bearer <LIOS_...>`):
 
 ### Mail
 
-Set up in the app under Settings → Connectors → Mail: server URL and token, local model and
-its key, and the accounts. The variables above are the defaults; a value from the app wins,
+Set up in the app under Settings → Connectors → Mail: server URL and token, the local model
+to use, and the accounts. The variables above are the defaults; a value from the app wins,
 secrets are never returned, and changes apply at once. A URL entered in the app needs a token
 entered in the app. The LiteLLM address is `LITELLM_BASE_URL` from the server only, not the
 one entered for Codex traffic.
@@ -135,6 +146,32 @@ The database keeps, per mail, the account, id, subject, sender name and address,
 first 200 characters of the text, category and read state — no body, HTML or attachments.
 Backups of the database therefore contain these. "Read" means marked through Lios; reading a
 mail elsewhere is not detected.
+
+### Local models
+
+Settings → Local models in the app lists the models behind LiteLLM, each with a name in Lios,
+the model name and its key. `default` comes from `LIOS_AI_MODEL` and `LIOS_AI_KEY`; a value from
+the app wins. Mail and News each choose one. All must be local: mail text goes to them. A model
+or key saved for Mail by an earlier version becomes `default`.
+
+### News
+
+Set up in the app under Settings → Connectors → News: the prefilter prompt, the local model to
+use, and the feeds (URL, display name, optional include and exclude words). The server starts
+with a few public AI feeds; remove or add any. As with mail, the variables above are the
+defaults and the LiteLLM address comes from the server environment only.
+
+Every snapshot interval each feed is read (RSS 2.0 or Atom, with conditional GET). The first
+read of a feed only records what it holds; later articles are listed once, recognized by GUID or
+link, at most 30 per feed and read. A feed that cannot be read is reported with the reason.
+
+Unjudged items go to the model in batches of 20: title, source and the first 200 characters of
+the snippet. It answers keep or not, a score and a one-line reason. Calls disable LiteLLM
+fallbacks, but which model the name stands for is LiteLLM's decision, so restrict the key there.
+While there is no prompt, key or usable answer, items are shown unranked. After a prompt change
+old verdicts stay, marked, until you ask for a re-rank. An empty prompt switches the prefilter
+off. The database keeps title, link, source, a snippet of up to 300 characters and the verdict,
+never the article text.
 
 ### Car and Solar (Home Assistant)
 
@@ -182,7 +219,7 @@ tables are present and restore by replacing the database file while the server i
 ### Connector settings
 
 Settings → Connectors in the app lists every data source, grouped by area (AI usage,
-Health, Car and Solar, Mail), and can turn each on or off and change its credentials. While Apple Health is
+Health, Car and Solar, Mail, News), and can turn each on or off and change its credentials. While Apple Health is
 off, uploads are refused and the phone catches up when it is on again. The variables
 above are the defaults; a value set in the app wins until it is removed there. A
 connector that is off is not fetched and is left out of `/v1/ai-usage/latest`; its
@@ -228,9 +265,9 @@ There is no Ingress: the service is reachable on the LAN/VPN only.
 ## App
 
 SwiftUI app in `app/ios` (xcodegen `project.yml`, bundle id `dev.radaiko.lios`).
-The app is organized as tabs: Daily, Mail, Health, AI Usage, and Settings. Daily has a tile
-per indicator; the Car and Solar tiles open their detail screens. Set the server base URL and bearer token in the Settings
-tab (saved automatically on the device).
+The app is organized as tabs: Daily, Mail, News, Health and AI Usage. Daily has a tile
+per indicator; the Car and Solar tiles open their detail screens. Set the server base URL and
+bearer token in Settings, behind the gear on Daily (saved automatically on the device).
 
 The Health tab reads body weight, steps and sleep from Apple Health (HealthKit,
 read-only; the `com.apple.developer.healthkit` entitlement and

@@ -28,6 +28,7 @@ final class ConnectorsModel: ObservableObject {
 }
 
 struct SettingsView: View {
+    @Environment(\.dismiss) private var dismiss
     @State private var url = LiosConfig.serverUrl
     @State private var token = LiosConfig.token
 
@@ -58,6 +59,15 @@ struct SettingsView: View {
                     NavigationLink("Connectors") {
                         ConnectorsView()
                     }
+                    NavigationLink("Local models") {
+                        LocalModelsView()
+                    }
+                }
+            }
+            .navigationTitle("Settings")
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }
                 }
             }
         }
@@ -129,6 +139,11 @@ struct ConnectorDetailView: View {
                 if draft != field.value {
                     changes[field.key] = draft
                 }
+            } else if field.kind == "multiline" {
+                // Empty is a value of its own: no prefilter.
+                if field.value?.isEmpty == false {
+                    changes[field.key] = ""
+                }
             } else if field.kind != "secret" && field.source == "app" {
                 changes.updateValue(nil, forKey: field.key)
             }
@@ -155,6 +170,11 @@ struct ConnectorDetailView: View {
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
+                if let notice = connector.notice {
+                    Label(notice, systemImage: "exclamationmark.triangle")
+                        .font(.footnote)
+                        .foregroundStyle(.orange)
+                }
             } footer: {
                 Text("When off, nothing is collected from this source and it is not shown. Its history is kept.")
             }
@@ -177,9 +197,7 @@ struct ConnectorDetailView: View {
                 } header: {
                     Text(field.label)
                 } footer: {
-                    Text(field.key == "ai_model"
-                        ? "\(sourceText(field.source)) Use a local model only; without a value it is jarvis."
-                        : sourceText(field.source))
+                    Text(footer(field))
                 }
             }
 
@@ -194,6 +212,10 @@ struct ConnectorDetailView: View {
 
             if let accounts = connector.accounts {
                 accountSections(accounts)
+            }
+
+            if let feeds = connector.feeds {
+                FeedSections(connector: $connector, feeds: feeds)
             }
 
             if let instances = connector.instances {
@@ -248,7 +270,15 @@ struct ConnectorDetailView: View {
             get: { drafts[field.key] ?? field.value ?? "" },
             set: { drafts[field.key] = $0 }
         )
-        if field.kind == "secret" {
+        if field.kind == "model" {
+            Picker(field.label, selection: text) {
+                ForEach(field.options ?? [], id: \.self) { Text($0).tag($0) }
+            }
+        } else if field.kind == "multiline" {
+            TextEditor(text: text)
+                .frame(minHeight: 160)
+                .accessibilityLabel(field.label)
+        } else if field.kind == "secret" {
             SecureField(field.source == "unset" ? "Enter value" : "Enter a new value to replace", text: text)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
@@ -310,6 +340,16 @@ struct ConnectorDetailView: View {
             if errorText == nil {
                 newAccount = ""
             }
+        }
+    }
+
+    private func footer(_ field: ConnectorField) -> String {
+        let source = sourceText(field.source)
+        switch field.key {
+        case "model": return "Models are set up under Settings, Local models."
+        case "prompt":
+            return "\(source) Say what you want to read. Empty shows every new item unfiltered."
+        default: return source
         }
     }
 

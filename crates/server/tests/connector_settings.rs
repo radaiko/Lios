@@ -46,10 +46,12 @@ fn defaults(dir: &Path, openrouter_url: &str) -> ConnectorDefaults {
         mail_url: None,
         mail_token: None,
         mail_accounts: Vec::new(),
-        mail_ai_base_url: None,
-        mail_ai_key: None,
-        mail_ai_model: None,
+        ai_base_url: None,
+        ai_key: None,
+        ai_model: None,
         ha_instances: Vec::new(),
+        news_prompt: None,
+        news_feeds: Vec::new(),
     }
 }
 

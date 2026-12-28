@@ -3,9 +3,9 @@ import SwiftUI
 enum AppTab: Hashable {
     case daily
     case mail
+    case news
     case health
     case aiUsage
-    case settings
 }
 
 struct RootTabView: View {
@@ -26,6 +26,12 @@ struct RootTabView: View {
                 }
                 .tag(AppTab.mail)
 
+            NewsView()
+                .tabItem {
+                    Label("News", systemImage: "newspaper")
+                }
+                .tag(AppTab.news)
+
             HealthView(model: healthModel)
                 .tabItem {
                     Label("Health", systemImage: "heart")
@@ -37,12 +43,6 @@ struct RootTabView: View {
                     Label("AI Usage", systemImage: "sparkles")
                 }
                 .tag(AppTab.aiUsage)
-
-            SettingsView()
-                .tabItem {
-                    Label("Settings", systemImage: "gearshape")
-                }
-                .tag(AppTab.settings)
         }
         .task {
             // Opening the app catches up Apple Health uploads even when another tab is selected.
@@ -52,12 +52,12 @@ struct RootTabView: View {
 
     private static func initialTab() -> AppTab {
         #if DEBUG
-        // Lets simulator runs and UI checks open a specific tab: -liosTab daily|mail|health|aiUsage|settings.
+        // Lets simulator runs and UI checks open a specific tab: -liosTab daily|mail|news|health|aiUsage.
         switch UserDefaults.standard.string(forKey: "liosTab") {
         case "daily": return .daily
         case "mail": return .mail
+        case "news": return .news
         case "health": return .health
-        case "settings": return .settings
         case "aiUsage": return .aiUsage
         default: return .daily
         }
