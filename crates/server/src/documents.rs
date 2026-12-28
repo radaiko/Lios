@@ -6,6 +6,7 @@
 //!
 //! Titles, names and texts are never logged.
 
+use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -25,8 +26,6 @@ use crate::store::Store;
 /// Read this much before the cursor: a document can show up after a newer one. Known ids
 /// are ignored.
 const OVERLAP_HOURS: i64 = 24;
-/// Most pages of one read; more than this many new documents at once is an error.
-const MAX_PAGES: u64 = 100;
 /// How much of a document's text the model sees. Not stored.
 const EXCERPT_CHARS: usize = 4000;
 const SNIPPET_CHARS: usize = 200;
@@ -70,6 +69,52 @@ fn clipped(mut d: Document) -> Document {
 fn source_of(endpoint: &PaperlessEndpoint) -> String {
     // Hashed: an address can hold a key.
     prompt_version(endpoint.url())
+}
+
+/// Page from the newest document down to the cursor, or without one down to the overlap
+/// behind the newest, collecting by id. Returns the number of pages read.
+async fn page_down(
+    session: &mut PaperlessSession,
+    cursor: Option<DateTime<Utc>>,
+    found: &mut BTreeMap<i64, Document>,
+) -> Result<u64, ConnectorError> {
+    let mut visited = HashSet::new();
+    let mut newest = cursor;
+    for page in 1.. {
+        let loaded = session.documents(page).await?;
+        let documents: Vec<Document> = loaded.documents.into_iter().map(clipped).collect();
+        // Without this order the paging would stop too early. Only within a page: a
+        // document added meanwhile moves others onto the next one.
+        if documents
+            .windows(2)
+            .any(|pair| pair[1].added > pair[0].added)
+        {
+            return Err(ConnectorError::parse(
+                "list_documents: not ordered by the time added",
+            ));
+        }
+        let last = documents.last().map(|d| d.added);
+        let mut progressed = false;
+        for document in documents {
+            newest = newest.max(Some(document.added));
+            progressed |= visited.insert(document.id);
+            found.insert(document.id, document);
+        }
+        let floor = cursor
+            .or(newest)
+            .map(|at| at - chrono::Duration::hours(OVERLAP_HOURS));
+        let reached = matches!((last, floor), (Some(last), Some(floor)) if last < floor);
+        if reached || !loaded.has_next {
+            return Ok(page);
+        }
+        // Or a server repeating itself would be read forever.
+        if !progressed {
+            return Err(ConnectorError::parse(
+                "list_documents: a page brought nothing new",
+            ));
+        }
+    }
+    unreachable!("the pages do not run out")
 }
 
 pub struct DocumentService {
@@ -183,47 +228,26 @@ impl DocumentService {
         result
     }
 
-    /// Page from the newest document down to the cursor, or for a baseline down to the
-    /// overlap behind the newest, and store it all or nothing.
+    /// Read the documents since the cursor, or for a baseline the overlap behind the
+    /// newest, and store them all or nothing.
     async fn read_with(&self, session: &mut PaperlessSession) -> Result<u64, ConnectorError> {
         let store_error = |_| ConnectorError::new(ErrorKind::Io, None, "database error");
         let cursor = self.store.document_sync().map_err(store_error)?.cursor;
         let overlap = chrono::Duration::hours(OVERLAP_HOURS);
-        let mut newest = cursor;
-        let mut last = None;
-        let mut documents: Vec<Document> = Vec::new();
-        let mut complete = false;
-        for page in 1..=MAX_PAGES {
-            let loaded = session.documents(page).await?;
-            for document in loaded.documents.into_iter().map(clipped) {
-                // Without this order the paging below would stop too early.
-                if last.is_some_and(|last| document.added > last) {
-                    return Err(ConnectorError::parse(
-                        "list_documents: not ordered by the time added",
-                    ));
-                }
-                last = Some(document.added);
-                newest = newest.max(Some(document.added));
-                documents.push(document);
-            }
-            let floor = cursor.or(newest).map(|at| at - overlap);
-            let reached = matches!((last, floor), (Some(last), Some(floor)) if last < floor);
-            if reached || !loaded.has_next {
-                complete = true;
-                break;
-            }
+        let mut found = BTreeMap::new();
+        // A document deleted while paging moves a later one onto a page already read, so
+        // more than one page is read twice.
+        if page_down(session, cursor, &mut found).await? > 1 {
+            page_down(session, cursor, &mut found).await?;
         }
-        // All or nothing: moving the cursor past documents not read would skip them.
-        if !complete {
-            return Err(ConnectorError::new(
-                ErrorKind::Io,
-                None,
-                "more documents than can be read at once",
-            ));
-        }
+        let newest = found.values().map(|d: &Document| d.added).max().max(cursor);
         let floor = cursor.or(newest).map(|at| at - overlap);
         // Older ones were there before.
-        documents.retain(|d| floor.is_none_or(|floor| d.added >= floor));
+        let mut documents: Vec<Document> = found
+            .into_values()
+            .filter(|d| floor.is_none_or(|floor| d.added >= floor))
+            .collect();
+        documents.sort_by_key(|d| (d.added, d.id));
         let now = Utc::now();
         let next = newest.unwrap_or(DateTime::<Utc>::UNIX_EPOCH);
         self.store
@@ -239,8 +263,12 @@ impl DocumentService {
             Ok(items) => items,
             Err(e) => return warn!(error = %e, "failed to read unclassified documents"),
         };
+        if items.is_empty() {
+            *self.judge_error.lock().expect("mutex poisoned") = None;
+            return;
+        }
         let settings = self.settings();
-        if items.is_empty() || settings.judge.is_none() || settings.prompt.is_empty() {
+        if settings.judge.is_none() || settings.prompt.is_empty() {
             return;
         }
         let Some(endpoint) = settings.endpoint.filter(|_| settings.enabled) else {
@@ -272,6 +300,10 @@ impl DocumentService {
                 Ok(content) => content,
                 Err(e) => {
                     warn!("documents: {e}");
+                    // Without its text a document cannot be judged: say so.
+                    failures += 1;
+                    asked = true;
+                    error = Some(e.to_string());
                     self.count_attempt(item);
                     continue;
                 }
@@ -281,10 +313,7 @@ impl DocumentService {
                 .judge_one(&judge, &settings.prompt, item, &content)
                 .await
             {
-                Ok(()) => {
-                    failures = 0;
-                    error = None;
-                }
+                Ok(()) => failures = 0,
                 Err(e) => {
                     warn!("{e}");
                     // An unusable answer is about this document; anything else about

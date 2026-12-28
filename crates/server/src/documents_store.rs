@@ -233,13 +233,21 @@ impl Store {
         Ok(())
     }
 
-    /// Newest added first.
-    pub fn documents(&self, limit: u32) -> Result<Vec<DocumentItem>, rusqlite::Error> {
+    /// Newest added first: the newest `limit`, and beyond them every one not opened or
+    /// opened since `recent`, so that all that is counted can be reached.
+    pub fn documents(
+        &self,
+        limit: u32,
+        recent: DateTime<Utc>,
+    ) -> Result<Vec<DocumentItem>, rusqlite::Error> {
         let conn = self.conn.lock().expect("store mutex poisoned");
         let mut stmt = conn.prepare(&format!(
-            "SELECT {COLUMNS} FROM documents ORDER BY added_at DESC, id DESC LIMIT ?1"
+            "SELECT {COLUMNS} FROM documents
+             WHERE seen_at IS NULL OR seen_at >= ?2 OR id IN
+                 (SELECT id FROM documents ORDER BY added_at DESC, id DESC LIMIT ?1)
+             ORDER BY added_at DESC, id DESC"
         ))?;
-        let rows = stmt.query_map(params![limit], item)?;
+        let rows = stmt.query_map(params![limit, recent.timestamp_millis()], item)?;
         rows.collect()
     }
 

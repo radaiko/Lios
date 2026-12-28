@@ -345,7 +345,8 @@ Paperless MCP client is `paperless.rs` in the connector crate and calls only
 `list_documents` and `get_document_content`.
 
 - The server's list tool has no filter for the time added, so Lios pages newest first down to
-  its cursor, with 24 h overlap. The first read is the baseline and reads only that overlap.
+  its cursor, with 24 h overlap. The first read is the baseline and reads only that overlap. A read of more than one page is
+  done twice, so that a deletion while paging skips nothing.
 - The cursor moves only after a complete read.
 - "New" means added after the baseline and not yet opened.
 - Classification goes to one local model through LiteLLM with fallbacks disabled, apart from

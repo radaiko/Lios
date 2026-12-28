@@ -348,7 +348,8 @@ struct ConnectorDetailView: View {
         switch field.key {
         case "model": return "Models are set up under Settings, Local models."
         case "prompt" where connector.id == "documents":
-            return "\(source) Say which documents need action. Empty turns classification off."
+            let origin = field.source == "server" ? "Built in or set in the server configuration." : source
+            return "\(origin) Say which documents need action. Empty turns classification off."
         case "url" where connector.id == "documents":
             return "\(source) The MCP server, not the Paperless web page."
         case "prompt":

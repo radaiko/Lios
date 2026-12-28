@@ -108,7 +108,7 @@ fn build(
         .map(|url| url.trim_end_matches('/'));
     let items: Vec<Value> = state
         .store
-        .documents(LIST_LIMIT)?
+        .documents(LIST_LIMIT, now - chrono::Duration::hours(1))?
         .into_iter()
         .map(|d| {
             json!({

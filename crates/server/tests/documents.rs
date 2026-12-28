@@ -45,6 +45,12 @@ enum Model {
     Prose,
 }
 
+#[derive(Clone, Copy)]
+enum Meanwhile {
+    Add,
+    DeleteNewest,
+}
+
 #[derive(Default)]
 struct Mock {
     /// `(id, title, added)`; served newest added first.
@@ -53,6 +59,10 @@ struct Mock {
     model: Mutex<Model>,
     /// Tool name and arguments of every call.
     calls: Mutex<Vec<(String, Value)>>,
+    /// Added or deleted when the second page is first asked for.
+    meanwhile: Mutex<Option<Meanwhile>>,
+    /// Text cannot be fetched.
+    no_text: Mutex<bool>,
     /// Bearer tokens the MCP server saw.
     tokens: Mutex<Vec<String>>,
     /// Every request the model got.
@@ -147,6 +157,23 @@ async fn mcp(
                     json!({"isError": true, "content": [{"type": "text",
                            "text": format!("MCP error -32603: {text}")}]}),
                 );
+            }
+            if args["page"] == 2 {
+                match mock.meanwhile.lock().unwrap().take() {
+                    Some(Meanwhile::Add) => {
+                        mock.add(1001, "during", 0);
+                        mock.add(1002, "during", 0);
+                    }
+                    Some(Meanwhile::DeleteNewest) => {
+                        let mut all = mock.documents.lock().unwrap();
+                        all.sort_by_key(|d| std::cmp::Reverse(d.2));
+                        all.remove(0);
+                    }
+                    None => {}
+                }
+            }
+            if name == "get_document_content" && *mock.no_text.lock().unwrap() {
+                return sse(id, json!({"isError": true, "content": []}));
             }
             let mut documents = mock.documents.lock().unwrap().clone();
             documents.sort_by_key(|d| std::cmp::Reverse(d.2));
@@ -433,10 +460,48 @@ async fn a_backlog_after_a_downtime_is_read_over_all_pages() {
     }
     mock.calls.lock().unwrap().clear();
     lios.documents.sync().await;
-    assert_eq!(mock.pages(), [1, 2, 3]);
+    assert_eq!(mock.pages(), [1, 2, 3, 1, 2, 3]);
     let body = lios.list().await;
     assert_eq!(body["new_count"], 230);
-    assert_eq!(body["items"].as_array().unwrap().len(), 200);
+    // Everything counted can be opened, also beyond the newest 200.
+    assert_eq!(body["items"].as_array().unwrap().len(), 230);
+}
+
+#[tokio::test]
+async fn documents_changing_while_paging_are_neither_an_error_nor_lost() {
+    for (tag, meanwhile, expected) in [
+        ("added", Meanwhile::Add, 152),
+        ("deleted", Meanwhile::DeleteNewest, 150),
+    ] {
+        let (url, mock) = mock().await;
+        mock.add(1, "old", 10 * 1440);
+        let lios = lios(tag, &url, None);
+        lios.documents.poll().await;
+        for id in 2..=151 {
+            mock.add(id, "scan", (152 - id) * 30);
+        }
+        *mock.meanwhile.lock().unwrap() = Some(meanwhile);
+        lios.documents.sync().await;
+        let body = lios.list().await;
+        assert_eq!(body["source"]["status"], "ok", "{tag}");
+        assert_eq!(body["new_count"], expected, "{tag}");
+    }
+}
+
+#[tokio::test]
+async fn text_that_cannot_be_fetched_is_said() {
+    let (url, mock) = mock().await;
+    let lios = lios("notext", &url, Some("model-key"));
+    lios.documents.poll().await;
+    mock.add(1, "invoice", 1);
+    *mock.no_text.lock().unwrap() = true;
+    lios.documents.poll().await;
+    let body = lios.list().await;
+    assert_eq!(body["source"]["status"], "ok");
+    assert_eq!(body["ai"]["status"], "failing");
+    *mock.no_text.lock().unwrap() = false;
+    lios.documents.poll().await;
+    assert_eq!(lios.list().await["ai"]["status"], "ok");
 }
 
 #[tokio::test]
