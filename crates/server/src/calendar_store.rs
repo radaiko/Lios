@@ -64,13 +64,14 @@ fn when(all_day: bool, start: &str, end: &str) -> Option<When> {
 }
 
 impl Store {
-    /// The source was read: this is now all it has.
+    /// The source was read: this is now all it has. `error` says what was left unread.
     pub fn replace_calendar(
         &self,
         source: &str,
         events: &[CalendarEvent],
         daily: &[(NaiveDate, u64)],
         at: DateTime<Utc>,
+        error: Option<&str>,
     ) -> Result<(), rusqlite::Error> {
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction()?;
@@ -104,11 +105,11 @@ impl Store {
             }
         }
         tx.execute(
-            "INSERT INTO calendar_sync (source, last_attempt_at, last_success_at)
-             VALUES (?1, ?2, ?2)
+            "INSERT INTO calendar_sync (source, last_attempt_at, last_success_at, error)
+             VALUES (?1, ?2, ?2, ?3)
              ON CONFLICT(source) DO UPDATE SET last_attempt_at = ?2, last_success_at = ?2,
-                 error = NULL",
-            params![source, stamp(at)],
+                 error = ?3",
+            params![source, stamp(at), error],
         )?;
         tx.commit()
     }

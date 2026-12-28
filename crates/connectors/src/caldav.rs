@@ -236,14 +236,20 @@ async fn discover(dav: &Dav<'_>) -> Result<Vec<Calendar>, ConnectorError> {
     Ok(found)
 }
 
-/// Every event of every calendar in the window. All or nothing: a calendar that cannot
-/// be read fails the fetch, so that its events are not taken as gone.
+pub struct Fetched {
+    pub events: Vec<CalendarEvent>,
+    /// Calendars that could not be read; their events are unknown, not gone.
+    pub unread: Vec<String>,
+}
+
+/// Every event of every calendar in the window. A calendar that cannot be read is named;
+/// the fetch fails when none can.
 pub async fn fetch(
     http: &reqwest::Client,
     endpoint: &CalDavEndpoint,
     window: Window,
     local: Tz,
-) -> Result<Vec<CalendarEvent>, ConnectorError> {
+) -> Result<Fetched, ConnectorError> {
     let dav = Dav { http, endpoint };
     let stamp = "%Y%m%dT%H%M%SZ";
     // A day wider on both sides: whole-day events have no zone.
@@ -257,18 +263,43 @@ pub async fn fetch(
          <c:time-range start=\"{from}\" end=\"{to}\"/>\
          </c:comp-filter></c:comp-filter></c:filter></c:calendar-query>"
     );
+    let calendars = discover(&dav).await?;
+    let total = calendars.len();
     let mut events = Vec::new();
-    for calendar in discover(&dav).await? {
-        let (text, _) = dav
-            .send("REPORT", calendar.url, "1", report.clone())
-            .await?;
-        for data in xml(&text)?
-            .descendants()
-            .filter(|n| n.has_tag_name((CALDAV, "calendar-data")))
-            .filter_map(|n| n.text())
-        {
-            events.extend(read_ics(data, &calendar.name, window, local)?);
+    let mut unread = Vec::new();
+    let mut error = None;
+    for calendar in calendars {
+        match read(&dav, &calendar, report.clone(), window, local).await {
+            Ok(found) => events.extend(found),
+            Err(e) => {
+                unread.push(calendar.name);
+                error = Some(e);
+            }
         }
+    }
+    match error {
+        Some(e) if unread.len() == total => Err(e),
+        _ => Ok(Fetched { events, unread }),
+    }
+}
+
+async fn read(
+    dav: &Dav<'_>,
+    calendar: &Calendar,
+    report: String,
+    window: Window,
+    local: Tz,
+) -> Result<Vec<CalendarEvent>, ConnectorError> {
+    let (text, _) = dav
+        .send("REPORT", calendar.url.clone(), "1", report)
+        .await?;
+    let mut events = Vec::new();
+    for data in xml(&text)?
+        .descendants()
+        .filter(|n| n.has_tag_name((CALDAV, "calendar-data")))
+        .filter_map(|n| n.text())
+    {
+        events.extend(read_ics(data, &calendar.name, window, local)?);
     }
     Ok(events)
 }

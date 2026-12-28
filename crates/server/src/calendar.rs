@@ -107,11 +107,25 @@ impl CalendarService {
         )
         .await;
         let stored = match fetched {
-            Ok(Ok(events)) => {
-                info!(events = events.len(), "calendar read over CalDAV");
+            Ok(Ok(caldav::Fetched { mut events, unread })) => {
+                info!(
+                    events = events.len(),
+                    unread = unread.len(),
+                    "calendar read over CalDAV"
+                );
+                // What an unread calendar held before is still the best known.
+                if !unread.is_empty() {
+                    match self.store.calendar_events(CALENDAR_CALDAV) {
+                        Ok(before) => events
+                            .extend(before.into_iter().filter(|e| unread.contains(&e.calendar))),
+                        Err(e) => warn!(error = %e, "failed to read the stored calendar"),
+                    }
+                }
+                let error = (!unread.is_empty())
+                    .then(|| format!("could not be read: {}", unread.join(", ")));
                 let daily = daily_counts(&events, today, self.tz);
                 self.store
-                    .replace_calendar(CALENDAR_CALDAV, &events, &daily, now)
+                    .replace_calendar(CALENDAR_CALDAV, &events, &daily, now, error.as_deref())
             }
             Ok(Err(e)) => {
                 warn!("CalDAV failed: {e}");

@@ -252,7 +252,7 @@ pub(crate) fn upload(state: &AppState, body: &Value) -> Response {
     let daily = daily_counts(&events, today, state.tz);
     match state
         .store
-        .replace_calendar(CALENDAR_IPHONE, &events, &daily, now)
+        .replace_calendar(CALENDAR_IPHONE, &events, &daily, now, None)
     {
         Ok(()) => Json(json!({ "accepted": events.len() })).into_response(),
         Err(e) => store_error(e),

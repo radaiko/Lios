@@ -343,7 +343,8 @@ iPhone's calendars (uploaded, like Apple Health), CalDAV (native Rust, `caldav.r
 calendar MCP server. The first two are built; the MCP one follows once its server is known.
 
 - All sources deliver `CalendarEvent` and replace their own rows as a whole. A failed read
-  keeps the last events and says so.
+  keeps the last events and says so. One unreadable CalDAV calendar is named; the others are
+  still shown.
 - Recurrence is expanded by Lios (`calendar.rs`), not by the CalDAV server.
 - Times without a zone, and zone names that are not IANA names, are read in `LIOS_TZ`.
 - `calendar_daily` keeps counts per day for the recap, never content.

@@ -27,6 +27,8 @@ struct Mock {
     /// ICS bodies of the one event calendar.
     events: Mutex<Vec<String>>,
     broken: Mutex<bool>,
+    /// A second calendar that always fails.
+    second: Mutex<bool>,
     seen: Mutex<Vec<String>>,
 }
 
@@ -70,8 +72,16 @@ async fn dav(State(mock): State<Arc<Mock>>, request: Request) -> Response {
         )),
         ("PROPFIND", "/home/") => {
             let kind = "<d:resourcetype><d:collection/><c:calendar/></d:resourcetype>";
+            let second = if *mock.second.lock().unwrap() {
+                response(
+                    "/home/odd/",
+                    &format!("{kind}<d:displayname>Odd</d:displayname>"),
+                )
+            } else {
+                String::new()
+            };
             multistatus(&format!(
-                "{}{}{}",
+                "{second}{}{}{}",
                 response("/home/", "<d:resourcetype><d:collection/></d:resourcetype>"),
                 response(
                     "/home/work/",
@@ -86,6 +96,7 @@ async fn dav(State(mock): State<Arc<Mock>>, request: Request) -> Response {
                 ),
             ))
         }
+        ("REPORT", "/home/odd/") => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
         ("REPORT", "/home/work/") => {
             if *mock.broken.lock().unwrap() {
                 return StatusCode::INTERNAL_SERVER_ERROR.into_response();
@@ -348,4 +359,17 @@ async fn a_server_password_does_not_follow_a_new_address() {
         )
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn one_unreadable_calendar_does_not_hide_the_others() {
+    let (url, mock) = mock().await;
+    let lios = lios(Some(&url));
+    *mock.second.lock().unwrap() = true;
+    *mock.events.lock().unwrap() = vec![vevent("Early", 0, "1200")];
+    lios.calendar.sync().await;
+    let view = lios.view().await;
+    assert_eq!(view["days"][0]["events"][0]["title"], "Early");
+    assert_eq!(view["complete"], false);
+    assert!(view.to_string().contains("could not be read: Odd"));
 }
