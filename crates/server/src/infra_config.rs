@@ -22,6 +22,7 @@ pub const DEFAULT_PERCENT: u32 = 90;
 pub const DEFAULT_MAX_AGE_DAYS: u32 = 8;
 pub const DEFAULT_TASK_WINDOW_DAYS: u32 = 3;
 pub const DEFAULT_PENDING_MINUTES: u32 = 10;
+pub const DEFAULT_FAILED_JOB_POD_HOURS: u32 = 24;
 
 const fn field(key: &'static str, label: &'static str, kind: FieldKind) -> Field {
     Field { key, label, kind }
@@ -69,6 +70,11 @@ pub const PBS_FIELDS: &[Field] = &[
         FieldKind::Number { max: 90 },
     ),
     USAGE,
+    field(
+        "exclude",
+        "Excluded backup groups (kind/id or id, one per line)",
+        FieldKind::Multiline,
+    ),
 ];
 
 pub const K3S_FIELDS: &[Field] = &[
@@ -89,6 +95,11 @@ pub const K3S_FIELDS: &[Field] = &[
         "pending_minutes",
         "Pod pending too long after minutes (default 10)",
         FieldKind::Number { max: 1440 },
+    ),
+    field(
+        "failed_job_pod_hours",
+        "Ignore failed Job pods older than hours (default 24)",
+        FieldKind::Number { max: 8760 },
     ),
 ];
 
@@ -142,7 +153,7 @@ pub struct InfraDefaults {
 }
 
 /// The environment variable of a connector's field.
-const VARIABLES: [(&str, &str, &str); 20] = [
+const VARIABLES: [(&str, &str, &str); 22] = [
     (PROXMOX, "url", "LIOS_PROXMOX_URL"),
     (PROXMOX, "token", "LIOS_PROXMOX_TOKEN"),
     (PROXMOX, "insecure", "LIOS_PROXMOX_INSECURE"),
@@ -157,12 +168,14 @@ const VARIABLES: [(&str, &str, &str); 20] = [
     (PBS, "max_age_days", "LIOS_PBS_MAX_AGE_DAYS"),
     (PBS, "task_window_days", "LIOS_PBS_TASK_WINDOW_DAYS"),
     (PBS, "threshold_percent", "LIOS_PBS_THRESHOLD_PERCENT"),
+    (PBS, "exclude", "LIOS_PBS_EXCLUDE"),
     (K3S, "url", "LIOS_K3S_URL"),
     (K3S, "token", "LIOS_K3S_TOKEN"),
     (K3S, "ca_cert", "LIOS_K3S_CA_CERT"),
     (K3S, "insecure", "LIOS_K3S_INSECURE"),
     (K3S, "exclude_namespaces", "LIOS_K3S_EXCLUDE_NAMESPACES"),
     (K3S, "pending_minutes", "LIOS_K3S_PENDING_MINUTES"),
+    (K3S, "failed_job_pod_hours", "LIOS_K3S_FAILED_JOB_POD_HOURS"),
     (TRUENAS, "url", "LIOS_TRUENAS_URL"),
     (TRUENAS, "api_key", "LIOS_TRUENAS_API_KEY"),
     (TRUENAS, "insecure", "LIOS_TRUENAS_INSECURE"),
@@ -246,6 +259,16 @@ fn switch(value: Option<String>) -> bool {
     matches!(value.as_deref(), Some("true" | "1"))
 }
 
+/// Entries separated by commas or white space.
+fn words(value: Option<String>) -> Vec<String> {
+    value
+        .unwrap_or_default()
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|w| !w.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
 fn number(value: Option<String>, default: u32) -> u32 {
     value
         .and_then(|v| v.trim().parse().ok())
@@ -312,20 +335,20 @@ impl Registry {
                     task_window_days: number(value("task_window_days").0, DEFAULT_TASK_WINDOW_DAYS)
                         .into(),
                     usage_percent: percent,
+                    exclude: words(value("exclude").0),
                 },
             ),
             K3S => Plan::K3s(
                 api,
                 k3s::Options {
-                    excluded_namespaces: value("exclude_namespaces")
-                        .0
-                        .unwrap_or_default()
-                        .split(|c: char| c == ',' || c.is_whitespace())
-                        .filter(|n| !n.is_empty())
-                        .map(str::to_string)
-                        .collect(),
+                    excluded_namespaces: words(value("exclude_namespaces").0),
                     pending_minutes: number(value("pending_minutes").0, DEFAULT_PENDING_MINUTES)
                         .into(),
+                    failed_job_pod_hours: number(
+                        value("failed_job_pod_hours").0,
+                        DEFAULT_FAILED_JOB_POD_HOURS,
+                    )
+                    .into(),
                 },
             ),
             _ => Plan::Truenas(api, percent),

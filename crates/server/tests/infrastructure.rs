@@ -575,6 +575,91 @@ async fn pbs_reports_overdue_backups_failed_tasks_and_full_datastores() {
     assert_eq!(source(&body, "pbs")["status"], "failed");
 }
 
+#[tokio::test]
+async fn pbs_leaves_out_excluded_backup_groups() {
+    let pbs = server().await;
+    let old = Utc::now().timestamp() - 30 * 86_400;
+    let group =
+        |kind: &str, id: &str| json!({ "backup-type": kind, "backup-id": id, "last-backup": old });
+    pbs.set(
+        "/api2/json/status/datastore-usage",
+        json!({ "data": [
+            { "store": "vault", "total": 100, "used": 95 },
+            { "store": "spare", "total": 100, "used": 10 },
+        ] }),
+    );
+    pbs.set(
+        "/api2/json/admin/datastore/vault/groups",
+        json!({ "data": [group("vm", "101"), group("ct", "101"), group("vm", "102"),
+                         group("vm", "103")] }),
+    );
+    pbs.set(
+        "/api2/json/admin/datastore/spare/groups",
+        json!({ "data": [group("vm", "102"), group("vm", "103")] }),
+    );
+    pbs.set(
+        "/api2/json/access/permissions",
+        json!({ "data": { "/": { "Sys.Audit": 1 } } }),
+    );
+    pbs.set(
+        "/api2/json/nodes/localhost/tasks",
+        json!({ "data": [{ "worker_type": "backup", "worker_id": "vault:vm/101",
+                           "status": "failed", "starttime": old }] }),
+    );
+    let lios = lios(
+        "pbs-exclude",
+        defaults(&[("pbs", "url", &pbs.url), ("pbs", "token", "a@pbs!b:secret")]),
+    );
+    let body = lios.poll("pbs").await;
+    assert_finding(&body, "vault:vm/101", "failed", "overdue");
+
+    // By kind and id, and for one datastore only.
+    let change = json!({ "values": { "exclude": "vm/101\nvault:vm/102, VM/103" } });
+    assert_eq!(lios.put("pbs", change).await.0, StatusCode::OK);
+    let body = lios.poll("pbs").await;
+    assert!(finding(&body, "vault:vm/101").is_none(), "{body:#}");
+    assert!(finding(&body, "vault:vm/102").is_none());
+    for kept in [
+        "vault:ct/101",
+        "spare:vm/102",
+        "vault:vm/103",
+        "spare:vm/103",
+    ] {
+        assert_finding(&body, kept, "failed", "overdue");
+    }
+    assert_finding(&body, "vault", "warning", "95 % used");
+    assert_finding(&body, "backup vault:vm/101", "failed", "task: failed");
+
+    // By id alone. With everything left out the groups are still visible.
+    let change = json!({ "values": { "exclude": "101 102 spare:vm/103 vault:103" } });
+    assert_eq!(lios.put("pbs", change).await.0, StatusCode::OK);
+    let body = lios.poll("pbs").await;
+    assert_eq!(source(&body, "pbs")["status"], "ok", "{body:#}");
+    for gone in [
+        "vault:ct/101",
+        "spare:vm/102",
+        "vault:vm/103",
+        "spare:vm/103",
+    ] {
+        assert!(finding(&body, gone).is_none(), "{gone}");
+    }
+
+    // A read that misses something keeps earlier problems, but not of a group left out.
+    assert_eq!(
+        lios.put("pbs", json!({ "values": { "exclude": null } }))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    assert_finding(&lios.poll("pbs").await, "vault:vm/101", "failed", "overdue");
+    pbs.set("/api2/json/access/permissions", json!({ "data": {} }));
+    let change = json!({ "values": { "exclude": "vm/101" } });
+    assert_eq!(lios.put("pbs", change).await.0, StatusCode::OK);
+    let body = lios.poll("pbs").await;
+    assert_eq!(source(&body, "pbs")["status"], "failed");
+    assert!(finding(&body, "vault:vm/101").is_none(), "{body:#}");
+}
+
 async fn cluster() -> Server {
     let k8s = server().await;
     let ready = |status: &str| {
@@ -700,6 +785,57 @@ async fn k3s_reports_nodes_pods_workloads_and_volumes() {
     let body = lios.poll("k3s").await;
     assert!(finding(&body, "shop/cart").is_none());
     assert_finding(&body, "elm", "failed", "NotReady");
+}
+
+#[tokio::test]
+async fn k3s_leaves_out_old_failed_pods_of_jobs() {
+    let k8s = cluster().await;
+    let pod = |name: &str, hours: i64, owner: Option<&str>| {
+        let created = (Utc::now() - chrono::Duration::hours(hours)).to_rfc3339();
+        let mut pod = json!({ "metadata": { "namespace": "shop", "name": name,
+                                            "creationTimestamp": created },
+                              "status": { "phase": "Failed" } });
+        if let Some(kind) = owner {
+            pod["metadata"]["ownerReferences"] = json!([{ "kind": kind, "name": "sync" }]);
+        }
+        pod
+    };
+    k8s.set(
+        "/api/v1/pods",
+        json!({ "items": [
+            pod("old-job", 48, Some("Job")),
+            pod("new-job", 2, Some("Job")),
+            pod("old-bare", 48, None),
+            pod("old-replica", 48, Some("ReplicaSet")),
+        ] }),
+    );
+    let lios = lios(
+        "k3s-jobs",
+        defaults(&[("k3s", "url", &k8s.url), ("k3s", "token", "sa-secret")]),
+    );
+    let body = lios.poll("k3s").await;
+    assert!(finding(&body, "shop/old-job").is_none(), "{body:#}");
+    for kept in ["shop/new-job", "shop/old-bare", "shop/old-replica"] {
+        assert_finding(&body, kept, "warning", "Error");
+    }
+
+    let change = json!({ "values": { "failed_job_pod_hours": "72" } });
+    assert_eq!(lios.put("k3s", change).await.0, StatusCode::OK);
+    assert_finding(&lios.poll("k3s").await, "shop/old-job", "warning", "Error");
+
+    // A read that misses something keeps earlier problems, but not of a pod left out.
+    k8s.status("/api/v1/nodes", 403, json!({}));
+    k8s.status("/apis/apps/v1/deployments", 500, json!({}));
+    let change = json!({ "values": { "failed_job_pod_hours": "1" } });
+    assert_eq!(lios.put("k3s", change).await.0, StatusCode::OK);
+    let body = lios.poll("k3s").await;
+    assert_eq!(source(&body, "k3s")["status"], "failed");
+    assert!(finding(&body, "shop/old-job").is_none(), "{body:#}");
+    assert!(finding(&body, "shop/new-job").is_none());
+    assert_finding(&body, "shop/old-bare", "warning", "Error");
+
+    let change = json!({ "values": { "failed_job_pod_hours": "8761" } });
+    assert_eq!(lios.put("k3s", change).await.0, StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]

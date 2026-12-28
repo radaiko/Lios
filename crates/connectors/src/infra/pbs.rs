@@ -15,11 +15,26 @@ pub fn authorization(token: &str) -> String {
     format!("PBSAPIToken={token}")
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct Limits {
     pub max_age_days: i64,
     pub task_window_days: i64,
     pub usage_percent: f64,
+    /// Backup groups left out: `id` or `kind/id`, with `store:` in front for one datastore.
+    pub exclude: Vec<String>,
+}
+
+impl Limits {
+    fn excluded(&self, store: &str, kind: &str, id: &str) -> bool {
+        self.exclude.iter().any(|entry| {
+            let group = match entry.split_once(':') {
+                Some((only, group)) if only == store => group,
+                Some(_) => return false,
+                None => entry,
+            };
+            group == id || group.split_once('/') == Some((kind, id))
+        })
+    }
 }
 
 fn time(value: &Value) -> Option<DateTime<Utc>> {
@@ -73,7 +88,7 @@ pub async fn read(api: &Api, limits: Limits, now: DateTime<Utc>) -> Result<Repor
                 format!("{name}: usage is not reported"),
             ),
         }
-        groups += backups(&client, &mut out, name, limits.max_age_days).await;
+        groups += backups(&client, &mut out, name, &limits).await;
     }
     if !stores.is_empty() && groups == 0 {
         out.gap(&[FindingKind::Backup], "no backup group is visible");
@@ -83,12 +98,7 @@ pub async fn read(api: &Api, limits: Limits, now: DateTime<Utc>) -> Result<Repor
 }
 
 /// The number of backup groups of a datastore, over all its namespaces.
-async fn backups(
-    client: &Client<'_>,
-    out: &mut Collector,
-    store: &str,
-    max_age_days: i64,
-) -> usize {
+async fn backups(client: &Client<'_>, out: &mut Collector, store: &str, limits: &Limits) -> usize {
     let what = format!("{store}: namespaces");
     let path = format!("/api2/json/admin/datastore/{store}/namespace");
     let namespaces: Vec<String> = match client.get(&path, &what).await {
@@ -141,13 +151,17 @@ async fn backups(
             if let Some(comment) = group["comment"].as_str().filter(|c| !c.is_empty()) {
                 name = format!("{} ({name})", super::short(comment));
             }
+            if limits.excluded(store, kind, id) {
+                out.report.ignored.push((FindingKind::Backup, name));
+                continue;
+            }
             let Some(last) = time(&group["last-backup"]) else {
                 let detail = "no finished backup";
                 out.add(FindingKind::Backup, name, Severity::Failed, detail, None);
                 continue;
             };
             let age = out.now - last;
-            let (severity, detail) = if age > chrono::Duration::days(max_age_days) {
+            let (severity, detail) = if age > chrono::Duration::days(limits.max_age_days) {
                 (
                     Severity::Failed,
                     format!("overdue: last backup {} days ago", age.num_days()),

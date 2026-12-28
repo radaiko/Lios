@@ -93,7 +93,13 @@ impl InfraService {
                 let complete = report.gaps.is_empty();
                 let mut findings = report.findings;
                 let previous = before.map(|s| s.findings).unwrap_or_default();
-                carry_over(&mut findings, &previous, &report.blind, now);
+                carry_over(
+                    &mut findings,
+                    &previous,
+                    &report.blind,
+                    &report.ignored,
+                    now,
+                );
                 let count = |severity| {
                     let n = findings.iter().filter(|f| f.severity == severity).count();
                     u32::try_from(n).unwrap_or(u32::MAX)
@@ -138,11 +144,12 @@ impl InfraService {
 }
 
 /// Date a problem from when it was first seen, and keep the earlier problems of the
-/// kinds an incomplete read may not have looked at.
+/// kinds an incomplete read may not have looked at, except those now left out.
 fn carry_over(
     findings: &mut Vec<InfraFinding>,
     previous: &[InfraFinding],
     blind: &[FindingKind],
+    ignored: &[(FindingKind, String)],
     now: DateTime<Utc>,
 ) {
     let same = |a: &InfraFinding, b: &InfraFinding| a.kind == b.kind && a.name == b.name;
@@ -159,6 +166,7 @@ fn carry_over(
         .iter()
         .filter(|p| p.severity != Severity::Ok && blind.contains(&p.kind))
         .filter(|p| !findings.iter().any(|f| same(f, p)))
+        .filter(|p| !ignored.iter().any(|(k, n)| *k == p.kind && *n == p.name))
         .cloned()
         .collect();
     findings.extend(missing);
