@@ -17,7 +17,7 @@ category, and AI usage. Sections arrive in slices, starting with AI usage.
 | Solar         | production                                                           | Home Assistant |
 | Finance       | investment change and net worth change, separately, today/month     | banks and brokers (automatic fetch, unofficial APIs/scraping OK) |
 | Health        | weight and trend                                                     | Apple Health, read on the phone |
-| Infrastructure| host/VM down, service unreachable, backup failed/overdue, disk       | monitoring sources |
+| Infrastructure| host/VM down, service unreachable, backup failed/overdue, disk       | HTTP checks, Proxmox VE, Proxmox Backup Server, Kubernetes, TrueNAS |
 | Mail          | new since last read by category; opening marks read                  | mail MCP server |
 | Calendar      | today and tomorrow                                                   | calendar MCP server |
 | Documents     | new count with action items highlighted                              | document archive MCP server |
@@ -309,6 +309,7 @@ server's environment (`LIOS_APP_TOKEN`). Every request except `/healthz` needs
 - `GET /v1/mail`, `POST /v1/mail/opened`, `POST /v1/mail/read`, `POST /v1/mail/bucket`
   — see Mail below.
 - `GET /v1/documents`, `POST /v1/documents/seen` — see Documents below.
+- `GET /v1/infrastructure` — see Infrastructure below.
 - `GET /v1/car`, `GET /v1/solar` — see the Home Assistant connector above.
 - `GET /v1/news`, `POST /v1/news/seen`, `POST /v1/news/rerank` — see News below; the prompt and
   feed list are read and written through `/v1/connectors/news`.
@@ -382,6 +383,21 @@ crate (`news.rs`); the server core syncs and ranks.
 - The prompt's hash is its version. Re-rank is the owner's request, never automatic.
 - Canonical links ignore the fragment, so a feed whose entries differ only by anchor lists
   only one of them.
+
+## Infrastructure
+
+Five first-party connectors (`connectors/src/infra/`), one per source, built on one output:
+`InfraFinding` (source, kind, name, severity, detail, since, observed_at). The server polls
+each in its own loop (`infra.rs`), so none waits for another. All requests are `GET`, redirects
+are not followed where a token is sent, and errors never hold an address, token or body.
+
+- `infra_state` keeps the last findings per source, replaced at each poll; `infra_daily` keeps
+  the day's highest failed and warning counts for the recap.
+- A read that misses a part (a refused or failed request, an empty inventory, a token without
+  the rights to see it) is `failed`, and the earlier problems of the affected kinds stay listed.
+  Proxmox and PBS answer a token without rights with empty lists, so its permissions are read too.
+- A finding's `since` comes from the source, else from when Lios first saw the problem.
+- Healthy findings are served only from a source whose status is `ok`.
 
 ## AI: processors and backends
 

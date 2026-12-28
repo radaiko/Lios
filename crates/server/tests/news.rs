@@ -234,6 +234,7 @@ fn defaults(dir: &std::path::Path, url: &str, key: Option<&str>) -> ConnectorDef
         paperless_token: None,
         paperless_web_url: None,
         documents_prompt: None,
+        infra: Default::default(),
     }
 }
 

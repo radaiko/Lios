@@ -261,6 +261,7 @@ fn environment(url: &str, accounts: &[&str]) -> ConnectorDefaults {
         paperless_token: None,
         paperless_web_url: None,
         documents_prompt: None,
+        infra: Default::default(),
     }
 }
 

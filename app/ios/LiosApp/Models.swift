@@ -504,7 +504,7 @@ enum LiosJSON {
 struct ConnectorField: Decodable, Identifiable {
     let key: String
     let label: String
-    /// "secret" (write-only), "url", "text", "multiline" or "model".
+    /// "secret" (write-only), "url", "text", "multiline", "model", "number" or "switch".
     let kind: String
     /// Where the value comes from: "app", "server" or "unset".
     let source: String
@@ -527,7 +527,7 @@ struct ConnectorInfo: Decodable, Identifiable {
     let fields: [ConnectorField]
     /// Mail only.
     let accounts: [ConnectorAccount]?
-    /// Home Assistant only.
+    /// Home Assistant instances or service checks.
     let instances: [ConnectorInstance]?
     /// News only.
     let feeds: [ConnectorFeed]?
@@ -594,7 +594,7 @@ struct ConnectorChange: Encodable {
     var values: [String: String?] = [:]
     /// Mail only: true adds or switches on, false switches off, nil removes.
     var accounts: [String: Bool?] = [:]
-    /// Home Assistant only: nil removes the instance.
+    /// Home Assistant instances and service checks: nil removes one.
     var instances: [String: InstanceChange?] = [:]
     /// News only, by address: nil removes the feed.
     var feeds: [String: FeedChange?] = [:]

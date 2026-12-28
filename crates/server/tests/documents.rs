@@ -283,6 +283,7 @@ fn defaults(dir: &Path, url: &str, key: Option<&str>) -> ConnectorDefaults {
         paperless_token: Some(MCP_TOKEN.to_string()),
         paperless_web_url: None,
         documents_prompt: Some("server prompt".to_string()),
+        infra: Default::default(),
     }
 }
 

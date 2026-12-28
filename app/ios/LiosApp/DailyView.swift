@@ -10,6 +10,7 @@ struct DailyView: View {
     @StateObject private var news = NewsModel()
     @StateObject private var calendar = CalendarModel()
     @StateObject private var documents = DocumentsModel()
+    @StateObject private var infra = InfraModel()
     @State private var showSettings = Self.initialSettings()
     @State private var section = Self.initialSection()
     // Looking here does not count as having seen the mail; only the Mail tab does.
@@ -22,7 +23,7 @@ struct DailyView: View {
     var body: some View {
         NavigationStack(path: $path) {
             List {
-                let errors = [health.errorText, usage.errorText, mail.errorText, home.errorText, news.errorText, calendar.errorText, documents.errorText].compactMap { $0 }
+                let errors = [health.errorText, usage.errorText, mail.errorText, home.errorText, news.errorText, calendar.errorText, documents.errorText, infra.errorText].compactMap { $0 }
                 if let error = errors.first {
                     Section { warning("Could not refresh: \(error)") }
                 }
@@ -66,6 +67,7 @@ struct DailyView: View {
                 case .solar: SolarView(model: home)
                 case .calendar: CalendarView(model: calendar)
                 case .documents: DocumentsView(model: documents)
+                case .infrastructure: InfrastructureView(model: infra)
                 }
             }
             .navigationDestination(for: String.self) { id in
@@ -95,7 +97,8 @@ struct DailyView: View {
         async let newsLoad: Void = news.load()
         async let calendarLoad: Void = calendar.load()
         async let documentsLoad: Void = documents.load()
-        _ = await (healthLoad, usageLoad, mailLoad, homeLoad, newsLoad, calendarLoad, documentsLoad)
+        async let infraLoad: Void = infra.load()
+        _ = await (healthLoad, usageLoad, mailLoad, homeLoad, newsLoad, calendarLoad, documentsLoad, infraLoad)
     }
 
     private func tileButton(_ tile: Tile) -> some View {
@@ -113,7 +116,7 @@ struct DailyView: View {
 
     private static func initialSection() -> HomeSection? {
         #if DEBUG
-        // Lets simulator runs open a detail screen: -liosSection car|solar|calendar|documents.
+        // Lets simulator runs open a detail screen: -liosSection car|solar|calendar|documents|infrastructure.
         return UserDefaults.standard.string(forKey: "liosSection").flatMap(HomeSection.init)
         #else
         return nil
@@ -132,7 +135,7 @@ struct DailyView: View {
     // MARK: - Tiles
 
     private var tiles: [Tile] {
-        calendarTiles + documentTiles + carTiles + solarTiles + healthTiles + newsTiles + usageTiles
+        infraTiles + calendarTiles + documentTiles + carTiles + solarTiles + healthTiles + newsTiles + usageTiles
     }
 
     private var calendarTiles: [Tile] {
@@ -153,6 +156,40 @@ struct DailyView: View {
                 tile.note = "Not up to date"
                 tile.dimmed = true
             }
+        }
+        return [tile]
+    }
+
+    private var infraTiles: [Tile] {
+        guard let response = infra.response else { return [] }
+        // Every infrastructure connector turned off: no tile.
+        guard response.sources.contains(where: { $0.status != "disabled" }) else { return [] }
+        var tile = Tile(
+            title: "Infrastructure", symbol: "server.rack", color: .teal,
+            target: .section(.infrastructure))
+        let counts = response.counts
+        let unreached = response.sources.filter(\.unreached)
+        let current = infra.errorText == nil && unreached.isEmpty
+        if counts.configured == 0 {
+            tile.note = "Not set up"
+        } else if counts.open > 0 {
+            tile.value = "\(counts.open)"
+            let shown = unreached.isEmpty ? 2 : 1
+            var names = response.problems.prefix(shown).map(\.name).joined(separator: ", ")
+            if !unreached.isEmpty {
+                names = "\(unreached.count) not reached · \(names)"
+            }
+            tile.note = infra.errorText == nil ? names : "Not up to date"
+            tile.dimmed = infra.errorText != nil
+        } else if current {
+            tile.value = "0"
+            tile.note = "All fine"
+        } else {
+            // Never a zero while something was not looked at.
+            tile.note = infra.errorText != nil ? "Not up to date"
+                : unreached.count == 1 ? "\(unreached[0].name) not reached"
+                : "\(unreached.count) not reached"
+            tile.dimmed = true
         }
         return [tile]
     }
@@ -438,6 +475,7 @@ enum HomeSection: String, Identifiable {
     case solar
     case calendar
     case documents
+    case infrastructure
 
     var id: String { rawValue }
 }

@@ -391,3 +391,40 @@ pub struct SolarStatus {
     pub battery_percent: Reading<f64>,
     pub battery_power_kw: Reading<f64>,
 }
+
+/// What an infrastructure finding is about.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "snake_case")]
+pub enum FindingKind {
+    Node,
+    Guest,
+    Service,
+    Backup,
+    Storage,
+    Disk,
+}
+
+/// Ordered so that the worst sorts last.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "snake_case")]
+pub enum Severity {
+    Ok,
+    Warning,
+    Failed,
+}
+
+/// One thing an infrastructure source says about one target. `detail` is short and never
+/// holds a secret or an address.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct InfraFinding {
+    /// The connector id it came from.
+    pub source: String,
+    pub kind: FindingKind,
+    pub name: String,
+    pub severity: Severity,
+    pub detail: String,
+    /// Since when, if the source says; else when Lios first saw the problem.
+    pub since: Option<DateTime<Utc>>,
+    pub observed_at: DateTime<Utc>,
+    pub latency_ms: Option<u64>,
+}

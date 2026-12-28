@@ -1,0 +1,45 @@
+# Read-only access for the Kubernetes connector. Replace "default" with the namespace
+# Lios runs in, apply, and set serviceAccountName in deployment.yaml.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: lios
+---
+# Nodes and Longhorn volumes are not part of the built-in "view" role.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: lios-infrastructure-read
+rules:
+  - apiGroups: [""]
+    resources: ["nodes"]
+    verbs: ["get", "list"]
+  - apiGroups: ["longhorn.io"]
+    resources: ["volumes"]
+    verbs: ["get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: lios-view
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: view
+subjects:
+  - kind: ServiceAccount
+    name: lios
+    namespace: default
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: lios-infrastructure-read
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: lios-infrastructure-read
+subjects:
+  - kind: ServiceAccount
+    name: lios
+    namespace: default

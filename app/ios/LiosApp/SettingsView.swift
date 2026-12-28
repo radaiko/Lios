@@ -195,7 +195,8 @@ struct ConnectorDetailView: View {
                         }
                     }
                 } header: {
-                    Text(field.label)
+                    // A switch carries its own label.
+                    if field.kind != "switch" { Text(field.label) }
                 } footer: {
                     Text(footer(field))
                 }
@@ -220,6 +221,7 @@ struct ConnectorDetailView: View {
 
             if let instances = connector.instances {
                 InstanceSections(connector: $connector, instances: instances)
+                    .id(connector.id)
             }
 
             if connector.login {
@@ -270,7 +272,12 @@ struct ConnectorDetailView: View {
             get: { drafts[field.key] ?? field.value ?? "" },
             set: { drafts[field.key] = $0 }
         )
-        if field.kind == "model" {
+        if field.kind == "switch" {
+            Toggle(field.label, isOn: Binding(
+                get: { text.wrappedValue == "true" || text.wrappedValue == "1" },
+                set: { text.wrappedValue = $0 ? "true" : "false" }
+            ))
+        } else if field.kind == "model" {
             Picker(field.label, selection: text) {
                 ForEach(field.options ?? [], id: \.self) { Text($0).tag($0) }
             }
@@ -286,7 +293,7 @@ struct ConnectorDetailView: View {
             TextField(field.kind == "url" ? "http://…" : "Enter value", text: text)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
-                .keyboardType(field.kind == "url" ? .URL : .default)
+                .keyboardType(field.kind == "url" ? .URL : field.kind == "number" ? .numberPad : .default)
         }
     }
 

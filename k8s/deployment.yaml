@@ -21,6 +21,8 @@ spec:
         app.kubernetes.io/name: lios
         app.kubernetes.io/component: server
     spec:
+      # For the Kubernetes connector inside this cluster: apply rbac.yaml, then enable.
+      # serviceAccountName: lios
       securityContext:
         runAsNonRoot: true
         runAsUser: 65532
@@ -166,6 +168,97 @@ spec:
                 secretKeyRef:
                   name: lios-secret
                   key: LIOS_HA_EXAMPLE_TOKEN
+                  optional: true
+            # Infrastructure sources; all optional, usually set in the app instead.
+            - name: LIOS_PROXMOX_URL
+              valueFrom:
+                secretKeyRef:
+                  name: lios-secret
+                  key: LIOS_PROXMOX_URL
+                  optional: true
+            - name: LIOS_PROXMOX_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: lios-secret
+                  key: LIOS_PROXMOX_TOKEN
+                  optional: true
+            - name: LIOS_PROXMOX_INSECURE
+              valueFrom:
+                secretKeyRef:
+                  name: lios-secret
+                  key: LIOS_PROXMOX_INSECURE
+                  optional: true
+            - name: LIOS_PBS_URL
+              valueFrom:
+                secretKeyRef:
+                  name: lios-secret
+                  key: LIOS_PBS_URL
+                  optional: true
+            - name: LIOS_PBS_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: lios-secret
+                  key: LIOS_PBS_TOKEN
+                  optional: true
+            - name: LIOS_PBS_INSECURE
+              valueFrom:
+                secretKeyRef:
+                  name: lios-secret
+                  key: LIOS_PBS_INSECURE
+                  optional: true
+            - name: LIOS_K3S_URL
+              valueFrom:
+                secretKeyRef:
+                  name: lios-secret
+                  key: LIOS_K3S_URL
+                  optional: true
+            - name: LIOS_K3S_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: lios-secret
+                  key: LIOS_K3S_TOKEN
+                  optional: true
+            - name: LIOS_K3S_CA_CERT
+              valueFrom:
+                secretKeyRef:
+                  name: lios-secret
+                  key: LIOS_K3S_CA_CERT
+                  optional: true
+            - name: LIOS_K3S_EXCLUDE_NAMESPACES
+              valueFrom:
+                secretKeyRef:
+                  name: lios-secret
+                  key: LIOS_K3S_EXCLUDE_NAMESPACES
+                  optional: true
+            - name: LIOS_TRUENAS_URL
+              valueFrom:
+                secretKeyRef:
+                  name: lios-secret
+                  key: LIOS_TRUENAS_URL
+                  optional: true
+            - name: LIOS_TRUENAS_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: lios-secret
+                  key: LIOS_TRUENAS_API_KEY
+                  optional: true
+            - name: LIOS_TRUENAS_INSECURE
+              valueFrom:
+                secretKeyRef:
+                  name: lios-secret
+                  key: LIOS_TRUENAS_INSECURE
+                  optional: true
+            - name: LIOS_CHECKS
+              valueFrom:
+                secretKeyRef:
+                  name: lios-secret
+                  key: LIOS_CHECKS
+                  optional: true
+            - name: LIOS_CHECK_EXAMPLE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: lios-secret
+                  key: LIOS_CHECK_EXAMPLE_URL
                   optional: true
           volumeMounts:
             - name: data
