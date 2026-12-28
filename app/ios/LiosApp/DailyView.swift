@@ -19,6 +19,13 @@ struct DailyView: View {
     @State private var path: [String] = []
     @State private var visible = false
     @State private var clock = Date()
+    @Environment(\.dynamicTypeSize) private var typeSize
+
+    /// Three tiles beside each other fit up to the default text size.
+    private var columnCount: Int {
+        if typeSize.isAccessibilitySize { return 1 }
+        return typeSize > .large ? 2 : 3
+    }
 
     var body: some View {
         NavigationStack(path: $path) {
@@ -29,15 +36,17 @@ struct DailyView: View {
                 }
                 Section {
                     // Not lazy: a lazy grid in a list does not draw tiles that arrive on top.
-                    Grid(horizontalSpacing: 12, verticalSpacing: 12) {
+                    Grid(horizontalSpacing: 8, verticalSpacing: 8) {
                         let all = tiles
-                        ForEach(Array(stride(from: 0, to: all.count, by: 2)), id: \.self) { start in
+                        let columns = columnCount
+                        ForEach(Array(stride(from: 0, to: all.count, by: columns)), id: \.self) { start in
                             GridRow {
-                                tileButton(all[start])
-                                if start + 1 < all.count {
-                                    tileButton(all[start + 1])
-                                } else {
-                                    Color.clear.gridCellUnsizedAxes([.horizontal, .vertical])
+                                ForEach(start..<start + columns, id: \.self) { index in
+                                    if index < all.count {
+                                        tileButton(all[index])
+                                    } else {
+                                        Color.clear.gridCellUnsizedAxes([.horizontal, .vertical])
+                                    }
                                 }
                             }
                         }
@@ -45,23 +54,18 @@ struct DailyView: View {
                     .listRowInsets(EdgeInsets())
                     .listRowBackground(Color.clear)
                 }
-                Section {
-                    Button { section = .recap } label: {
-                        HStack {
-                            Label("Month and year recap", systemImage: "calendar.badge.clock")
-                                .foregroundStyle(Color.primary)
-                            Spacer()
-                            Image(systemName: "chevron.right")
-                                .font(.footnote.weight(.semibold))
-                                .foregroundStyle(Color(.tertiaryLabel))
-                        }
-                    }
-                }
                 mailSection
             }
+            // Tight, so the mail starts on the first screen.
+            .listSectionSpacing(.compact)
+            .contentMargins(.top, 8, for: .scrollContent)
             .navigationTitle("Daily")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
+                // In the bar, not the list: it takes no height and stays in reach.
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("Month and year recap", systemImage: "calendar.badge.clock") { section = .recap }
+                }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("Settings", systemImage: "gearshape") { showSettings = true }
                 }
@@ -200,7 +204,7 @@ struct DailyView: View {
         } else {
             // Never a zero while something was not looked at.
             tile.note = infra.errorText != nil ? "Not up to date"
-                : unreached.count == 1 ? "\(unreached[0].name) not reached"
+                : unreached.count == 1 ? "Not reached: \(unreached[0].name)"
                 : "\(unreached.count) not reached"
             tile.dimmed = true
         }
@@ -254,7 +258,7 @@ struct DailyView: View {
             }
             tile.note = notes.isEmpty ? "No data" : notes.prefix(2).joined(separator: " · ")
             if car.batteryPercent.state == "stale" {
-                tile.note = "Battery not up to date"
+                tile.note = "Battery stale"
                 tile.dimmed = true
             }
         }
@@ -514,30 +518,41 @@ private struct Tile: Identifiable {
 
 private struct TileView: View {
     let tile: Tile
+    @Environment(\.dynamicTypeSize) private var typeSize
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 1) {
             // Not a Label: in a list it keeps a wide column for the icon.
-            HStack(spacing: 5) {
+            HStack(spacing: 3) {
                 Image(systemName: tile.symbol)
+                // The end tells two installations apart.
                 Text(tile.title)
+                    .truncationMode(.middle)
             }
-                .font(.caption.weight(.semibold))
+                .font(.caption2.weight(.semibold))
                 .foregroundStyle(tile.color)
             Text(tile.value ?? "—")
-                .font(.title.weight(.bold))
+                .font(.title3.weight(.bold))
                 .monospacedDigit()
                 // Named colors: inside a button the hierarchical ones take the tint.
                 .foregroundStyle(tile.dimmed ? Color.secondary : Color.primary)
             Text(tile.note)
-                .font(.caption)
+                .font(.caption2)
                 .foregroundStyle(Color.secondary)
+                // A long name is cut off rather than shrunk until it is hard to read.
+                .minimumScaleFactor(0.8)
         }
-        .lineLimit(1)
+        // At accessibility sizes a tile has the whole width and may wrap.
+        .lineLimit(typeSize.isAccessibilitySize ? nil : 1)
         .minimumScaleFactor(0.7)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(14)
-        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 20))
+        .multilineTextAlignment(.leading)
+        // Without this the grid squeezes wrapped text back into the height of one line.
+        .fixedSize(horizontal: false, vertical: typeSize.isAccessibilitySize)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 7)
+        // As tall as the tallest tile in the row, also when a neighbour's text was scaled down.
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14))
         .accessibilityElement(children: .combine)
     }
 }
