@@ -21,9 +21,9 @@ Requirements and design live in [docs/requirements.md](docs/requirements.md) and
 
 Workspace: `crates/connector-sdk` (connector trait), `crates/connectors` (OpenRouter,
 Claude through Claude Code, Codex with its own OAuth login and optional LiteLLM traffic counts,
-the mail MCP client, Home Assistant, RSS/Atom feeds and CalDAV),
+the mail and Paperless MCP clients, Home Assistant, RSS/Atom feeds and CalDAV),
 `crates/server` (append-only SQLite history, 15-minute scheduler, bearer-token JSON
-API, mail sync, news feeds, phone uploads and health endpoints).
+API, mail sync, news feeds, documents, phone uploads and health endpoints).
 
 ```sh
 cargo test
@@ -54,9 +54,13 @@ Environment variables:
 | `LIOS_MAIL_ACCOUNTS` | no | — | comma list of account names on the mail MCP server; one activation (`mail:<account>`) each. Accounts can be added, switched off and removed in the app |
 | `MAIL_MCP_URL` | no | — | mail MCP server (Streamable HTTP); `/mcp` is added to a URL without a path |
 | `MAIL_MCP_TOKEN` | no | — | bearer token for it |
-| `LIOS_AI_KEY` | no | — | LiteLLM key of the default local model, used by Mail and News (with the server's `LITELLM_BASE_URL`); limit it to local models |
+| `LIOS_AI_KEY` | no | — | LiteLLM key of the default local model, used by Mail, News and Documents (with the server's `LITELLM_BASE_URL`); limit it to local models |
 | `LIOS_AI_MODEL` | no | `jarvis` | name of the default local model |
 | `LIOS_NEWS_PROMPT` | no | — | what the owner wants to read; empty means no prefilter |
+| `PAPERLESS_MCP_URL` | no | — | Paperless MCP server (Streamable HTTP); `/mcp` is added to a URL without a path |
+| `PAPERLESS_MCP_TOKEN` | no | — | bearer token for it |
+| `PAPERLESS_WEB_URL` | no | — | address of Paperless in a browser, for links from the app |
+| `LIOS_DOCUMENTS_PROMPT` | no | built in | which documents need action |
 | `LIOS_CALDAV_URL` | no | — | CalDAV server for the calendar |
 | `LIOS_CALDAV_USERNAME` | no | — | user name for it |
 | `LIOS_CALDAV_PASSWORD` | no | — | app password for it |
@@ -119,6 +123,11 @@ Endpoints (all except `/healthz` require `Authorization: Bearer <LIOS_...>`):
   and `reason`
 - `POST /v1/news/seen` — body `{"ids": [1]}`
 - `POST /v1/news/rerank` — judge the verdicts of an earlier prompt again, in the background
+- `GET /v1/documents` — `source` status, `ai` status (`off`, `needs_key`, `failing`, `ok`;
+  `pending`), `new_count`, `needs_action_count`, `unclassified_count` (`null` until Paperless
+  was read) and up to 200 `items`, newest first, with `needs_action` (`null` while
+  unclassified), `reason`, `actions`, `new` and `url`
+- `POST /v1/documents/seen` — body `{"ids": [1]}`
 - `GET /v1/mail[?since=<time>]` — per account `status` (`ok`, `not_connected`, `stale`) with
   `error_kind` and `reason`, `last_success_at` and counts per category of mail new since
   `since` (default: when the Mail screen was last opened); total `counts`, `complete`,
@@ -159,7 +168,7 @@ mail elsewhere is not detected.
 
 Settings → Local models in the app lists the models behind LiteLLM, each with a name in Lios,
 the model name and its key. `default` comes from `LIOS_AI_MODEL` and `LIOS_AI_KEY`; a value from
-the app wins. Mail and News each choose one. All must be local: mail text goes to them. A model
+the app wins. Mail, News and Documents each choose one. All must be local: mail and document text go to them. A model
 or key saved for Mail by an earlier version becomes `default`.
 
 ### Calendar
@@ -198,6 +207,33 @@ While there is no prompt, key or usable answer, items are shown unranked. After 
 old verdicts stay, marked, until you ask for a re-rank. An empty prompt switches the prefilter
 off. The database keeps title, link, source, a snippet of up to 300 characters and the verdict,
 never the article text.
+
+### Documents
+
+Set up in the app under Settings → Connectors → Documents: URL and token of the Paperless MCP
+server, the Paperless web address for links (optional), what needs action, and the local model.
+The variables above are the defaults; as with mail, a URL entered in the app needs a token
+entered in the app, and the LiteLLM address comes from the server environment only.
+
+Every snapshot interval Lios lists the documents added to
+[Paperless-ngx](https://docs.paperless-ngx.com/) through
+[paperless-mcp](https://github.com/baruchiro/paperless-mcp) (tested with 2.3.1). The first read
+only records what is there; documents added later are new until opened in the app. Lios uses
+two tools, `list_documents` and `get_document_content`, and never uploads, changes or deletes.
+The server itself offers tools that do, so give Lios its own token.
+
+For each new document the local model gets title, correspondent, type, tags, date and the first
+4000 characters of the text, with your prompt, and answers whether it needs action and why.
+Calls disable LiteLLM fallbacks, but which model the name stands for is LiteLLM's decision, so
+restrict the key to local models there. Without a key or with a failing model, documents are
+listed as unclassified and retried. An empty prompt switches classification off. A changed
+prompt applies to documents not yet classified.
+
+The database keeps, per new document, the Paperless id, title, correspondent, type, tags,
+dates, the first 200 characters of the text and the verdict; of older documents at most the id;
+and per day the number of new documents and of those needing action. A changed MCP URL is
+treated as another archive: the list is dropped and the next read starts over. A document
+deleted in Paperless stays listed.
 
 ### Car and Solar (Home Assistant)
 
@@ -245,7 +281,7 @@ tables are present and restore by replacing the database file while the server i
 ### Connector settings
 
 Settings → Connectors in the app lists every data source, grouped by area (AI usage,
-Health, Car and Solar, Mail, Calendar, News), and can turn each on or off and change its credentials. While Apple Health is
+Health, Car and Solar, Mail, Calendar, News, Documents), and can turn each on or off and change its credentials. While Apple Health is
 off, uploads are refused and the phone catches up when it is on again. The variables
 above are the defaults; a value set in the app wins until it is removed there. A
 connector that is off is not fetched and is left out of `/v1/ai-usage/latest`; its

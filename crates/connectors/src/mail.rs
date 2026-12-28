@@ -13,7 +13,7 @@ use lios_connector_sdk::{ConnectorError, ErrorKind};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::mcp::McpSession;
+use crate::mcp::{endpoint_url, McpSession};
 
 /// Largest page and largest mark-read batch the server accepts.
 pub const PAGE_SIZE: u64 = 100;
@@ -34,13 +34,10 @@ impl MailEndpoint {
         if url.is_empty() || token.is_empty() {
             return None;
         }
-        let after_scheme = url.split_once("://").map_or(url.as_str(), |(_, rest)| rest);
-        let url = if after_scheme.contains('/') {
-            url
-        } else {
-            format!("{url}/mcp")
-        };
-        Some(Self { url, token })
+        Some(Self {
+            url: endpoint_url(&url),
+            token,
+        })
     }
 }
 

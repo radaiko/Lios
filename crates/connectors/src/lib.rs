@@ -10,6 +10,7 @@ pub mod mail;
 pub mod mcp;
 pub mod news;
 pub mod openrouter;
+pub mod paperless;
 
 pub use claude::{ClaudeCli, ClaudeConnector};
 pub use codex::{CodexAuthStore, CodexConnector, CodexEndpoints, CodexTokens};

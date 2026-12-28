@@ -12,12 +12,15 @@ use std::sync::{Arc, Mutex};
 use lios_connector_sdk::Connector;
 use lios_connectors::caldav::CalDavEndpoint;
 use lios_connectors::ha::{self, HaEndpoint};
+use lios_connectors::paperless::PaperlessEndpoint;
 use lios_connectors::{
     ClaudeConnector, CodexAuthStore, CodexConnector, CodexEndpoints, LiteLlmCodexConnector,
     MailEndpoint, OpenRouterConnector,
 };
 use serde::{Deserialize, Serialize};
 
+use crate::documents::DocumentSettings;
+use crate::documents_judge::Judge;
 use crate::mail::MailSettings;
 use crate::mail_classify::{Classifier, DEFAULT_MODEL};
 use crate::news::NewsSettings;
@@ -106,6 +109,8 @@ pub const CALENDAR_IPHONE: &str = "calendar_iphone";
 pub const CALENDAR_CALDAV: &str = "calendar_caldav";
 /// News feeds are read by their own service.
 pub const NEWS: &str = "news";
+/// Documents are read by their own service.
+pub const DOCUMENTS: &str = "documents";
 
 /// The feeds News starts with: public ones, to be changed in the app.
 pub const DEFAULT_NEWS_FEEDS: [(&str, &str); 5] = [
@@ -124,7 +129,7 @@ pub const DEFAULT_NEWS_FEEDS: [(&str, &str); 5] = [
 
 /// Every connector the app can configure, whatever it feeds. For the fetched ones the id
 /// is also the history provider key.
-pub const CONNECTORS: [Descriptor; 10] = [
+pub const CONNECTORS: [Descriptor; 11] = [
     Descriptor {
         id: "openrouter",
         name: "OpenRouter",
@@ -261,6 +266,39 @@ pub const CONNECTORS: [Descriptor; 10] = [
             },
         ],
     },
+    Descriptor {
+        id: DOCUMENTS,
+        name: "Documents",
+        group: "Documents",
+        login: false,
+        fields: &[
+            Field {
+                key: "url",
+                label: "Paperless MCP URL",
+                kind: FieldKind::Url,
+            },
+            Field {
+                key: "token",
+                label: "Paperless MCP token",
+                kind: FieldKind::Secret,
+            },
+            Field {
+                key: "web_url",
+                label: "Paperless web address (for links)",
+                kind: FieldKind::Url,
+            },
+            Field {
+                key: "prompt",
+                label: "What needs action",
+                kind: FieldKind::Multiline,
+            },
+            Field {
+                key: "model",
+                label: "Local model",
+                kind: FieldKind::Model,
+            },
+        ],
+    },
 ];
 
 /// What every Home Assistant instance is configured with.
@@ -375,6 +413,11 @@ pub struct ConnectorDefaults {
     pub caldav_password: Option<String>,
     pub news_prompt: Option<String>,
     pub news_feeds: Vec<FeedDefault>,
+    pub paperless_url: Option<String>,
+    pub paperless_token: Option<String>,
+    pub paperless_web_url: Option<String>,
+    /// What needs action; the server's own or the built-in one.
+    pub documents_prompt: Option<String>,
 }
 
 impl ConnectorDefaults {
@@ -387,6 +430,10 @@ impl ConnectorDefaults {
             ("mail", "url") => self.mail_url.as_deref(),
             ("mail", "token") => self.mail_token.as_deref(),
             ("news", "prompt") => self.news_prompt.as_deref(),
+            ("documents", "url") => self.paperless_url.as_deref(),
+            ("documents", "token") => self.paperless_token.as_deref(),
+            ("documents", "web_url") => self.paperless_web_url.as_deref(),
+            ("documents", "prompt") => self.documents_prompt.as_deref(),
             ("calendar_caldav", "url") => self.caldav_url.as_deref(),
             ("calendar_caldav", "username") => self.caldav_username.as_deref(),
             ("calendar_caldav", "password") => self.caldav_password.as_deref(),
@@ -810,6 +857,31 @@ impl Registry {
         }
     }
 
+    /// Documents as currently configured. No endpoint when something is missing, or a
+    /// server token would go to an address chosen in the app.
+    pub fn documents(&self) -> DocumentSettings {
+        let settings = self.settings(DOCUMENTS);
+        let value = |key| effective(&self.defaults, &settings, DOCUMENTS, key);
+        let ((url, url_from), (token, token_from)) = (value("url"), value("token"));
+        let leaks = url_from == Source::App && token_from == Source::Server;
+        let selected = self.selected_model(DOCUMENTS);
+        let model = selected
+            .as_ref()
+            .map_or_else(|| DEFAULT_MODEL.to_string(), |m| m.model.0.clone());
+        DocumentSettings {
+            enabled: settings.enabled,
+            endpoint: PaperlessEndpoint::new(url, token).filter(|_| !leaks),
+            prompt: value("prompt").0.unwrap_or_default(),
+            judge: Judge::new(
+                self.defaults.ai_base_url.clone(),
+                selected.and_then(|m| m.key.0),
+                &model,
+            ),
+            model,
+            web_url: value("web_url").0,
+        }
+    }
+
     /// The server's instances in their order, then those added in the app. Whether
     /// Home Assistant as a whole is on is `is_enabled(HOME_ASSISTANT)`.
     pub fn instances(&self) -> Vec<Instance> {
@@ -940,6 +1012,11 @@ impl Registry {
                 "url",
                 "password",
                 "enter the password together with a new CalDAV URL",
+            )),
+            DOCUMENTS => Some((
+                "url",
+                "token",
+                "enter the Paperless MCP token together with a new Paperless MCP URL",
             )),
             _ => None,
         };
