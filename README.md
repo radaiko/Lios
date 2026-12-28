@@ -74,6 +74,7 @@ Environment variables:
 | `LIOS_PROXMOX_URL`, `_TOKEN` | no | — | Proxmox VE, e.g. `https://pve.example:8006`; token `user@realm!name=secret` |
 | `LIOS_PBS_URL`, `_TOKEN` | no | — | Proxmox Backup Server, e.g. `https://pbs.example:8007`; token `user@realm!name:secret` |
 | `LIOS_PBS_MAX_AGE_DAYS`, `_TASK_WINDOW_DAYS` | no | `8`, `3` | when a backup is overdue; how far back failed tasks count |
+| `LIOS_PBS_EXCLUDE` | no | — | backup groups left out (`id` or `kind/id`, `store:` in front for one datastore), comma or newline list |
 | `LIOS_K3S_URL`, `_TOKEN`, `_CA_CERT` | no | in cluster | Kubernetes API for a remote cluster; `_CA_CERT` is the PEM text |
 | `LIOS_K3S_EXCLUDE_NAMESPACES`, `_PENDING_MINUTES` | no | —, `10` | namespaces left out; how long a pod may be `Pending` |
 | `LIOS_TRUENAS_URL`, `_API_KEY` | no | — | TrueNAS, `https` only |

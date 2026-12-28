@@ -26,6 +26,8 @@ pub struct Report {
     pub gaps: Vec<String>,
     /// The kinds of finding those gaps may have hidden.
     pub blind: Vec<FindingKind>,
+    /// Seen and left out on purpose: an earlier problem of these is not kept.
+    pub ignored: Vec<(FindingKind, String)>,
 }
 
 /// Collects the findings of one source.

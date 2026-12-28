@@ -206,6 +206,12 @@ spec:
                   name: lios-secret
                   key: LIOS_PBS_INSECURE
                   optional: true
+            - name: LIOS_PBS_EXCLUDE
+              valueFrom:
+                secretKeyRef:
+                  name: lios-secret
+                  key: LIOS_PBS_EXCLUDE
+                  optional: true
             - name: LIOS_K3S_URL
               valueFrom:
                 secretKeyRef:
