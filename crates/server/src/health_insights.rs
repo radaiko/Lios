@@ -119,7 +119,7 @@ type Sample<'a> = (DateTime<Utc>, DateTime<Utc>, &'a str);
 
 /// One night per wake-up date: the longest sleep whose middle is at night, so that
 /// naps are left out.
-fn nights(samples: &[HealthMeasurement], tz: Tz) -> Vec<Night> {
+pub(crate) fn nights(samples: &[HealthMeasurement], tz: Tz) -> Vec<Night> {
     let mut intervals: Vec<Sample> = samples
         .iter()
         .map(|m| {

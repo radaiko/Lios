@@ -258,6 +258,35 @@ Unknown kinds are not an error: the app falls back to a generic view.
 | Activity | mails, documents, events counted | daily counts per category (counts, not content) |
 
 - The database file on the persistent volume is what backup/restore covers.
+
+### Recap (`recap.rs`)
+
+`GET /v1/recap?period=month|year&value=2026-12|2026` computes one period on demand from the
+tables above; nothing new is stored. Without `value` it is the current period. Days, months and
+years are those of `LIOS_TZ`. The current period runs through today (`so_far`, `through`);
+a later one is refused. `history.earliest` is the first day with anything stored, and
+`previous` / `next` are `null` where the app has to stop.
+
+Every item has a `state` (`ok`, `partial`, `no_data`) and a `reason` when not `ok`; a value
+that was never stored is `null`, never 0.
+
+| Item | From | Rule |
+|---|---|---|
+| AI spend | OpenRouter `total_usage` in `snapshots` | last reading of the period less the last one before it (else the first inside); `approximate` with both reading times, as in the AI usage view |
+| Net worth, investments | — | `no_data` until there is a finance connector |
+| Weight | `health_measurements` | first and last weigh-in day of the period and their difference |
+| Steps, sleep | `health_measurements` | total and daily average; average night, by the day it ends |
+| Solar, charged | `daily_values` | sum over all sources; `partial` when days are missing |
+| Distance | `daily_values` odometer | last reading less the one before the period, per car |
+| Mail | `mail_items` | count by bucket, by the day first seen |
+| Documents | `documents_daily` | new and needing action |
+| Calendar | `calendar_daily` | events per source; not added up, as sources often share events |
+| News, infrastructure | `news_items`, `infra_daily` | new articles; days with a warning or failure |
+
+Mail, documents and news cannot tell an empty period from one that was not read, so a period
+without rows is `no_data`. They are `partial` when recording began inside the period or the
+last successful read is older than its end; an outage in the middle is not detected. No query
+reads subjects, titles, senders or text. Turning Apple Health off hides its figures here too.
 - The server exposes history for the app and future recap, e.g.
   `GET /v1/ai-usage/history?provider=…&limit=…`.
 
@@ -310,6 +339,7 @@ server's environment (`LIOS_APP_TOKEN`). Every request except `/healthz` needs
   — see Mail below.
 - `GET /v1/documents`, `POST /v1/documents/seen` — see Documents below.
 - `GET /v1/infrastructure` — see Infrastructure below.
+- `GET /v1/recap` — see Recap above.
 - `GET /v1/car`, `GET /v1/solar` — see the Home Assistant connector above.
 - `GET /v1/news`, `POST /v1/news/seen`, `POST /v1/news/rerank` — see News below; the prompt and
   feed list are read and written through `/v1/connectors/news`.

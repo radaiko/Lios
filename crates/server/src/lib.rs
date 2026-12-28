@@ -30,5 +30,6 @@ pub mod news_api;
 pub mod news_rank;
 pub mod news_store;
 pub mod overview;
+pub mod recap;
 pub mod scheduler;
 pub mod store;
