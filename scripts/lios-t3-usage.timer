@@ -1,0 +1,10 @@
+[Unit]
+Description=Upload T3 Code token usage to Lios every 15 minutes
+
+[Timer]
+OnCalendar=*:0/15
+Persistent=true
+Unit=lios-t3-usage.service
+
+[Install]
+WantedBy=timers.target

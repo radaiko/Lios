@@ -44,6 +44,7 @@ pub const PROVIDERS: [&str; 3] = ["openrouter", "claude", "codex"];
 pub struct AppState {
     pub store: Arc<Store>,
     pub app_token: Arc<String>,
+    pub t3_upload_token: Option<Arc<String>>,
     pub stale_after: Duration,
     /// Timezone for server-side day and month boundaries (env LIOS_TZ).
     pub tz: Tz,
@@ -66,6 +67,7 @@ impl AppState {
         Self {
             store,
             app_token: Arc::new(app_token),
+            t3_upload_token: None,
             stale_after,
             tz,
             http: reqwest::Client::new(),
@@ -81,6 +83,11 @@ impl AppState {
             infra: None,
             registry: None,
         }
+    }
+
+    pub fn with_t3_upload_token(mut self, token: Option<String>) -> Self {
+        self.t3_upload_token = token.map(Arc::new);
+        self
     }
 
     pub fn with_codex_connect(
@@ -162,6 +169,10 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/v1/uploads/{kind}", post(upload))
         .route("/v1/health/latest", get(health_latest))
+        .route(
+            "/v1/t3-usage",
+            get(crate::t3_usage_api::get).post(crate::t3_usage_api::upload),
+        )
         .route("/v1/car", get(home_api::car))
         .route("/v1/solar", get(home_api::solar))
         .route("/v1/mail", get(mail_api::get_mail))
@@ -987,7 +998,7 @@ async fn connector_disconnect(
 }
 
 /// Constant-time comparison of the presented bearer token with the configured one.
-fn token_matches(presented: &str, expected: &str) -> bool {
+pub(crate) fn token_matches(presented: &str, expected: &str) -> bool {
     let a = presented.as_bytes();
     let b = expected.as_bytes();
     let mut diff = (a.len() ^ b.len()) as u8;

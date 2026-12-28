@@ -73,6 +73,12 @@ struct ApiClient {
         return try LiosJSON.decoder().decode(LatestResponse.self, from: data)
     }
 
+    func fetchT3Usage() async throws -> T3UsageResponse {
+        let request = try request(path: "/v1/t3-usage", method: "GET")
+        let data = try await data(for: request)
+        return try LiosJSON.decoder().decode(T3UsageResponse.self, from: data)
+    }
+
     /// "car" or "solar".
     func fetchHome<Values: Decodable>(_ section: String) async throws -> HomeResponse<Values> {
         let request = try request(path: "/v1/\(section)", method: "GET")

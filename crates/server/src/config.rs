@@ -23,6 +23,7 @@ pub struct Config {
     pub bind: String,
     pub db_path: String,
     pub app_token: String,
+    pub t3_upload_token: Option<String>,
     pub snapshot_interval: Duration,
     pub stale_after: Duration,
     /// Timezone for server-side day/month boundaries (env LIOS_TZ).
@@ -93,6 +94,21 @@ fn parse_ha_instances(
     Ok(instances)
 }
 
+fn validate_t3_token(app_token: &str, token: Option<String>) -> Result<Option<String>, String> {
+    match token {
+        None => Ok(None),
+        Some(token) => {
+            if token.len() < 16 {
+                return Err("LIOS_T3_UPLOAD_TOKEN must be at least 16 characters".to_string());
+            }
+            if token == app_token {
+                return Err("LIOS_T3_UPLOAD_TOKEN must differ from LIOS_APP_TOKEN".to_string());
+            }
+            Ok(Some(token))
+        }
+    }
+}
+
 impl Config {
     /// Build the configuration from the process environment.
     pub fn from_env() -> Result<ParsedEnv, String> {
@@ -101,6 +117,7 @@ impl Config {
         if app_token.len() < 16 {
             return Err("LIOS_APP_TOKEN must be at least 16 characters".to_string());
         }
+        let t3_upload_token = validate_t3_token(&app_token, env_nonempty("LIOS_T3_UPLOAD_TOKEN"))?;
         let bind = env_nonempty("LIOS_BIND").unwrap_or_else(|| DEFAULT_BIND.to_string());
         let db_path = env_nonempty("LIOS_DB_PATH").unwrap_or_else(|| DEFAULT_DB_PATH.to_string());
         let interval_secs = env_u64("LIOS_SNAPSHOT_INTERVAL_SECS", DEFAULT_INTERVAL_SECS)?;
@@ -178,6 +195,7 @@ impl Config {
                 bind,
                 db_path,
                 app_token,
+                t3_upload_token,
                 snapshot_interval: Duration::from_secs(interval_secs),
                 stale_after: Duration::from_secs(stale_after_secs),
                 tz,
@@ -192,6 +210,18 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn t3_upload_token_is_optional_but_must_be_long_and_distinct() {
+        let app = "app-token-0123456789abcdef";
+        assert_eq!(validate_t3_token(app, None).unwrap(), None);
+        assert!(validate_t3_token(app, Some("short".to_string())).is_err());
+        assert!(validate_t3_token(app, Some(app.to_string())).is_err());
+        assert_eq!(
+            validate_t3_token(app, Some("upload-token-0123456789".to_string())).unwrap(),
+            Some("upload-token-0123456789".to_string())
+        );
+    }
 
     #[test]
     fn ha_instances_come_from_their_own_variables() {

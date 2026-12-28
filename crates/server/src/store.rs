@@ -106,6 +106,7 @@ impl Store {
         conn.execute_batch(crate::calendar_store::SCHEMA)?;
         conn.execute_batch(crate::documents_store::SCHEMA)?;
         conn.execute_batch(crate::infra_store::SCHEMA)?;
+        conn.execute_batch(crate::t3_usage_store::SCHEMA)?;
         Ok(Self {
             conn: Mutex::new(conn),
         })

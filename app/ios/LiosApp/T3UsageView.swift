@@ -1,0 +1,146 @@
+import SwiftUI
+
+/// T3 Code token usage pushed by the developer machines, shown below the
+/// subscription limits on the AI Usage tab.
+struct T3UsageSection: View {
+    let response: T3UsageResponse
+    let refreshError: String?
+    @State private var period = "today"
+
+    private var machines: [T3Machine] {
+        response.machines ?? []
+    }
+
+    private var staleMachines: [T3Machine] {
+        machines.filter { $0.stale == true }
+    }
+
+    private var selectedPeriod: T3UsagePeriod? {
+        switch period {
+        case "7_days":
+            return response.periods?.sevenDays
+        case "30_days":
+            return response.periods?.thirtyDays
+        default:
+            return response.periods?.today
+        }
+    }
+
+    var body: some View {
+        Section {
+            if let refreshError {
+                Label {
+                    Text("T3 usage is not current: \(refreshError). Showing the last loaded values.")
+                } icon: {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                }
+                .foregroundStyle(.orange)
+            }
+
+            ForEach(staleMachines) { machine in
+                Label {
+                    Text("\(machine.name) is stale — last upload \(lastUploadText(machine.lastUploadedAt))")
+                } icon: {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                }
+                .font(.footnote)
+                .foregroundStyle(.orange)
+            }
+
+            Picker("Period", selection: $period) {
+                Text("Today").tag("today")
+                Text("7 days").tag("7_days")
+                Text("30 days").tag("30_days")
+            }
+            .pickerStyle(.segmented)
+
+            let selected = selectedPeriod
+            row("Tokens", compactTokens(selected?.displayTokens))
+            row("Output tokens", compactTokens(selected?.outputTokens))
+            row("Estimated cost", costText(selected?.costUsd))
+
+            if selected?.costIncomplete == true {
+                Label(
+                    "Cost is incomplete: some usage has no API price.",
+                    systemImage: "exclamationmark.triangle.fill"
+                )
+                .font(.footnote)
+                .foregroundStyle(.orange)
+            }
+
+            let models = selected?.models ?? []
+            if !models.isEmpty {
+                Text("By model")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                ForEach(models) { model in
+                    HStack(alignment: .firstTextBaseline) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(model.model)
+                                .lineLimit(1)
+                            Text(model.provider)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        VStack(alignment: .trailing, spacing: 2) {
+                            Text(compactTokens(model.tokens))
+                                .monospacedDigit()
+                            Text(costText(model.costUsd))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .monospacedDigit()
+                        }
+                    }
+                }
+            }
+        } header: {
+            Text("T3 usage")
+        } footer: {
+            Text("Estimated at API prices — not a subscription charge. Reasoning tokens are already part of output tokens.")
+        }
+    }
+
+    private func row(_ label: String, _ value: String) -> some View {
+        HStack {
+            Text(label)
+            Spacer()
+            Text(value)
+                .monospacedDigit()
+        }
+    }
+
+    private func lastUploadText(_ date: Date?) -> String {
+        guard let date else { return "—" }
+        return date.formatted(date: .abbreviated, time: .shortened)
+    }
+
+    private func compactTokens(_ value: Int?) -> String {
+        guard let value else { return "—" }
+        let amount = Double(value)
+        if amount >= 1_000_000_000 {
+            return compact(amount / 1_000_000_000, "B")
+        }
+        if amount >= 1_000_000 {
+            return compact(amount / 1_000_000, "M")
+        }
+        if amount >= 1_000 {
+            return compact(amount / 1_000, "K")
+        }
+        return "\(value)"
+    }
+
+    private func compact(_ scaled: Double, _ suffix: String) -> String {
+        let text = String(format: "%.1f", scaled)
+        let trimmed = text.hasSuffix(".0") ? String(text.dropLast(2)) : text
+        return trimmed + suffix
+    }
+
+    private func costText(_ value: Double?) -> String {
+        guard let value, value.isFinite else { return "—" }
+        if value > 0 && value < 0.01 {
+            return String(format: "$%.4f", value)
+        }
+        return String(format: "$%.2f", value)
+    }
+}
