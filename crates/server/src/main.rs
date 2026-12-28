@@ -162,6 +162,7 @@ async fn main() {
     infra.spawn(config.snapshot_interval);
 
     let state = AppState::new(store, config.app_token, config.stale_after, config.tz)
+        .with_t3_upload_token(config.t3_upload_token)
         .with_codex_connect(codex_connect, http)
         .with_claude(claude_connect, Arc::new(defaults.claude.clone()))
         .with_registry(registry)

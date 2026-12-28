@@ -37,6 +37,7 @@ Environment variables:
 | Variable | Required | Default | Meaning |
 |---|---|---|---|
 | `LIOS_APP_TOKEN` | yes | — | bearer token the app sends (min 16 chars) |
+| `LIOS_T3_UPLOAD_TOKEN` | no | — | token developer machines use for `POST /v1/t3-usage` (min 16 chars, must differ from `LIOS_APP_TOKEN`; unset makes `/v1/t3-usage` answer 404) |
 | `LIOS_BIND` | no | `0.0.0.0:8080` | listen address |
 | `LIOS_DB_PATH` | no | `/data/lios.db` | SQLite history path (append-only) |
 | `LIOS_SETTINGS_PATH` | no | `connector-settings.json` next to the database | connector settings changed in the app (mode 0600) |
@@ -109,6 +110,16 @@ Endpoints (all except `/healthz` require `Authorization: Bearer <LIOS_...>`):
   removed for that kind, and re-sending a deletion is a no-op. Measurements, deletions
   and the upload timestamp are committed together. The response carries `accepted`,
   `deleted` and `last_uploaded_at`.
+- `POST /v1/t3-usage` — upload token only (`LIOS_T3_UPLOAD_TOKEN`); body
+  `{"machine", "since_day", "until_day", "buckets": [{"day", "provider", "model", "uncached_input_tokens", "cached_input_tokens", "cache_creation_tokens", "output_tokens", "reasoning_tokens", "cost_usd", "unpriced_tokens"}]}`.
+  Replaces that machine's rows in the inclusive day range atomically and records its
+  last upload time; other machines stay untouched. Reasoning tokens are already part
+  of output tokens and are never added to totals.
+- `GET /v1/t3-usage` — app token; `periods` for `today`, `7_days` and `30_days` (UTC,
+  ending today), each with total `tokens`, `output_tokens`, `cost_usd`,
+  `cost_incomplete` when unpriced tokens are present, and `models` sorted by cost
+  descending; `machines` lists each machine with `last_uploaded_at` and `stale` after
+  one hour without an upload. Empty when no machine ever uploaded.
 - `GET /v1/health/latest` — latest weight with its measurement time, changes for
   `today` / `7_days` / `30_days` / `longer` (each `delta`, `from`, `to` or `null` when
   there is no baseline), the latest weight per day for the last 30 days (`trend`), and a
@@ -329,6 +340,62 @@ backup includes these tables along with the AI usage history; a table-selective 
 must include `health_measurements` and `uploads` too. To verify a backup, check that both
 tables are present and restore by replacing the database file while the server is stopped.
 
+### T3 Code usage
+
+The AI Usage tab also shows token usage and estimated API-price cost from T3 Code on
+the developer machines. The server runs in k3s and cannot run commands there, so each
+machine pushes its own numbers.
+
+1. Set `LIOS_T3_UPLOAD_TOKEN` in the server secret to a random value of at least 16
+   characters that differs from `LIOS_APP_TOKEN`. The optional key is in
+   `k8s/secret.example.yaml` and `k8s/deployment.yaml`. Without it both methods of
+   `/v1/t3-usage` answer 404.
+2. On each developer machine, copy `scripts/lios-t3-usage.py` to
+   `~/.local/bin/lios-t3-usage.py` and copy `scripts/lios-t3-usage.service` and
+   `scripts/lios-t3-usage.timer` to `~/.config/systemd/user/`.
+3. Create `~/.config/lios/t3-usage.env` (mode 0600), for example:
+
+   ```sh
+   LIOS_URL=https://lios.example
+   LIOS_T3_UPLOAD_TOKEN=replace-with-the-upload-token
+   LIOS_T3_MACHINE=workstation
+   ```
+
+   `LIOS_T3_UPLOAD_TOKEN_FILE` can point to a file containing the token instead of
+   putting it in the environment. `LIOS_T3_MACHINE` is required for both uploads and
+   `--dry-run`; there is no hostname fallback, so two T3 data sets on one host can use
+   different names and never overwrite each other. The unit's `PATH` includes
+   `~/.local/bin`, `/usr/local/bin`, `/usr/bin` and `/bin`; if `t3` is installed
+   elsewhere (for example under nvm), override `PATH` in the env file. The token is
+   never printed.
+4. Enable the timer:
+
+   ```sh
+   systemctl --user daemon-reload
+   systemctl --user enable --now lios-t3-usage.timer
+   systemctl --user list-timers lios-t3-usage.timer
+   journalctl --user -u lios-t3-usage.service
+   ```
+
+Every 15 minutes the collector runs `t3 usage tokens` for the last 7 UTC days
+including today (`--days 1..400` changes the range) and keeps only the fields the
+server needs. The default is short because T3 reads Claude logs, which are pruned
+after about 30 days: re-uploading a longer range would replace server history for days
+whose logs are already gone. For the first run, backfill once with `--days 30`. Buckets
+that share day, provider and model are summed. `--input FILE` reads saved command
+output instead of running `t3` (it must carry valid `sinceDay`/`untilDay`), and
+`--dry-run` prints the payload without sending it. A partial scan is refused: unresolved
+`accessRequests`, skipped files or a source status other than `ok`/`missing` fail with
+a short message, while malformed records only print a warning. Uploads refuse HTTP
+redirects (so the bearer token is never forwarded) and require HTTP 200 with an
+`accepted` count matching the buckets sent. Cost is an estimate at API list prices, not
+a subscription charge; periods with unpriced tokens are marked incomplete. A machine
+whose last upload is older than an hour is shown as stale.
+
+The database tables are `t3_usage_buckets` and `t3_usage_machines`; like the rest of
+the SQLite file they are covered by a whole-file backup. The append-only snapshot
+history is not changed.
+
 ### Connector settings
 
 Settings → Connectors in the app lists every data source, grouped by area (AI usage,
@@ -413,6 +480,14 @@ and connect button, only when it is not OK; a connector that is off or not conne
 not in the graph. Per-model weekly windows show only when reached or about to be. Missing
 values are never shown as 0% or 100%. `GET /v1/ai-usage/latest` carries all of this in
 `overview`.
+
+Below that is a T3 usage section with Today / 7 days / 30 days token totals, the
+estimated cost clearly marked as at API prices (not a subscription charge) and the
+per-model breakdown, summed across machines. Incomplete cost and stale machines are
+flagged with the machine name and last upload time. The section stays hidden when no
+machine has uploaded or the server answers 404, and a failed T3 refresh keeps the last
+loaded values marked as not current without affecting the rest of the tab. Missing
+values are shown as "—", never 0.
 
 ## License
 

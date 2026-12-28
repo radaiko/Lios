@@ -5,6 +5,8 @@ import SwiftUI
 final class UsageModel: ObservableObject {
     @Published var response: LatestResponse?
     @Published var errorText: String?
+    @Published var t3Usage: T3UsageResponse?
+    @Published var t3ErrorText: String?
     @Published var isLoading = false
     @Published var lastLoadedAt: Date?
 
@@ -19,6 +21,21 @@ final class UsageModel: ObservableObject {
             errorText = nil
         } catch {
             errorText = error.localizedDescription
+        }
+        await loadT3Usage()
+    }
+
+    /// T3 usage is optional and separate: a failure keeps the last loaded
+    /// values, and a 404 hides the section without touching the rest of the tab.
+    func loadT3Usage() async {
+        do {
+            t3Usage = try await client.fetchT3Usage()
+            t3ErrorText = nil
+        } catch ApiError.server(let code) where code == 404 {
+            t3Usage = nil
+            t3ErrorText = nil
+        } catch {
+            t3ErrorText = error.localizedDescription
         }
     }
 }
@@ -73,6 +90,10 @@ struct AIUsageView: View {
                         Text("No data yet. Set the server URL and token in Settings, then pull to refresh.")
                             .foregroundStyle(.secondary)
                     }
+                }
+
+                if let t3Usage = model.t3Usage, !(t3Usage.machines ?? []).isEmpty {
+                    T3UsageSection(response: t3Usage, refreshError: model.t3ErrorText)
                 }
             }
             .toolbar(.hidden, for: .navigationBar)
