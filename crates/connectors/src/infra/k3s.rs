@@ -28,6 +28,8 @@ pub struct Options {
     pub excluded_namespaces: Vec<String>,
     /// How long a pod may be `Pending`.
     pub pending_minutes: i64,
+    /// How old a failed pod of a Job may be and still be reported.
+    pub failed_job_pod_hours: i64,
 }
 
 impl Options {
@@ -161,6 +163,16 @@ fn pod_finding(out: &mut Collector, pod: &Value, options: &Options) {
     }
     match phase {
         "Failed" => {
+            // A Job keeps its failed pods as history; a Job that goes on failing
+            // makes new ones.
+            let of_job = meta["ownerReferences"]
+                .as_array()
+                .is_some_and(|owners| owners.iter().any(|o| o["kind"] == "Job"));
+            let limit = chrono::Duration::hours(options.failed_job_pod_hours);
+            if of_job && created.is_some_and(|at| out.now - at > limit) {
+                out.report.ignored.push((FindingKind::Service, name));
+                return;
+            }
             let reason = status["reason"].as_str().unwrap_or("Error");
             out.add(
                 FindingKind::Service,

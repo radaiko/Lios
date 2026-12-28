@@ -77,6 +77,7 @@ Environment variables:
 | `LIOS_PBS_EXCLUDE` | no | — | backup groups left out (`id` or `kind/id`, `store:` in front for one datastore), comma or newline list |
 | `LIOS_K3S_URL`, `_TOKEN`, `_CA_CERT` | no | in cluster | Kubernetes API for a remote cluster; `_CA_CERT` is the PEM text |
 | `LIOS_K3S_EXCLUDE_NAMESPACES`, `_PENDING_MINUTES` | no | —, `10` | namespaces left out; how long a pod may be `Pending` |
+| `LIOS_K3S_FAILED_JOB_POD_HOURS` | no | `24` | failed pods of a Job older than this are left out |
 | `LIOS_TRUENAS_URL`, `_API_KEY` | no | — | TrueNAS, `https` only |
 | `LIOS_PROXMOX_THRESHOLD_PERCENT`, `LIOS_PBS_…`, `LIOS_TRUENAS_…` | no | `90` | usage above this is a warning |
 | `LIOS_PROXMOX_INSECURE`, `LIOS_PBS_…`, `LIOS_K3S_…`, `LIOS_TRUENAS_…` | no | `false` | `true` accepts a self-signed certificate |

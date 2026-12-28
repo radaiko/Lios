@@ -397,6 +397,8 @@ are not followed where a token is sent, and errors never hold an address, token 
   the rights to see it) is `failed`, and the earlier problems of the affected kinds stay listed.
   Proxmox and PBS answer a token without rights with empty lists, so its permissions are read too.
 - A finding's `since` comes from the source, else from when Lios first saw the problem.
+- A failed Kubernetes pod of a Job is left out once it is older than `failed_job_pod_hours`
+  (default 24): it is history, and a Job that keeps failing makes new pods.
 - PBS backup groups named in the `exclude` setting (those of deleted guests, say) produce no
   finding.
 - Healthy findings are served only from a source whose status is `ok`.

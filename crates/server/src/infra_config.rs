@@ -22,6 +22,7 @@ pub const DEFAULT_PERCENT: u32 = 90;
 pub const DEFAULT_MAX_AGE_DAYS: u32 = 8;
 pub const DEFAULT_TASK_WINDOW_DAYS: u32 = 3;
 pub const DEFAULT_PENDING_MINUTES: u32 = 10;
+pub const DEFAULT_FAILED_JOB_POD_HOURS: u32 = 24;
 
 const fn field(key: &'static str, label: &'static str, kind: FieldKind) -> Field {
     Field { key, label, kind }
@@ -95,6 +96,11 @@ pub const K3S_FIELDS: &[Field] = &[
         "Pod pending too long after minutes (default 10)",
         FieldKind::Number { max: 1440 },
     ),
+    field(
+        "failed_job_pod_hours",
+        "Ignore failed Job pods older than hours (default 24)",
+        FieldKind::Number { max: 8760 },
+    ),
 ];
 
 pub const TRUENAS_FIELDS: &[Field] = &[
@@ -147,7 +153,7 @@ pub struct InfraDefaults {
 }
 
 /// The environment variable of a connector's field.
-const VARIABLES: [(&str, &str, &str); 21] = [
+const VARIABLES: [(&str, &str, &str); 22] = [
     (PROXMOX, "url", "LIOS_PROXMOX_URL"),
     (PROXMOX, "token", "LIOS_PROXMOX_TOKEN"),
     (PROXMOX, "insecure", "LIOS_PROXMOX_INSECURE"),
@@ -169,6 +175,7 @@ const VARIABLES: [(&str, &str, &str); 21] = [
     (K3S, "insecure", "LIOS_K3S_INSECURE"),
     (K3S, "exclude_namespaces", "LIOS_K3S_EXCLUDE_NAMESPACES"),
     (K3S, "pending_minutes", "LIOS_K3S_PENDING_MINUTES"),
+    (K3S, "failed_job_pod_hours", "LIOS_K3S_FAILED_JOB_POD_HOURS"),
     (TRUENAS, "url", "LIOS_TRUENAS_URL"),
     (TRUENAS, "api_key", "LIOS_TRUENAS_API_KEY"),
     (TRUENAS, "insecure", "LIOS_TRUENAS_INSECURE"),
@@ -337,6 +344,11 @@ impl Registry {
                     excluded_namespaces: words(value("exclude_namespaces").0),
                     pending_minutes: number(value("pending_minutes").0, DEFAULT_PENDING_MINUTES)
                         .into(),
+                    failed_job_pod_hours: number(
+                        value("failed_job_pod_hours").0,
+                        DEFAULT_FAILED_JOB_POD_HOURS,
+                    )
+                    .into(),
                 },
             ),
             _ => Plan::Truenas(api, percent),

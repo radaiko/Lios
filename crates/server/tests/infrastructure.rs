@@ -788,6 +788,57 @@ async fn k3s_reports_nodes_pods_workloads_and_volumes() {
 }
 
 #[tokio::test]
+async fn k3s_leaves_out_old_failed_pods_of_jobs() {
+    let k8s = cluster().await;
+    let pod = |name: &str, hours: i64, owner: Option<&str>| {
+        let created = (Utc::now() - chrono::Duration::hours(hours)).to_rfc3339();
+        let mut pod = json!({ "metadata": { "namespace": "shop", "name": name,
+                                            "creationTimestamp": created },
+                              "status": { "phase": "Failed" } });
+        if let Some(kind) = owner {
+            pod["metadata"]["ownerReferences"] = json!([{ "kind": kind, "name": "sync" }]);
+        }
+        pod
+    };
+    k8s.set(
+        "/api/v1/pods",
+        json!({ "items": [
+            pod("old-job", 48, Some("Job")),
+            pod("new-job", 2, Some("Job")),
+            pod("old-bare", 48, None),
+            pod("old-replica", 48, Some("ReplicaSet")),
+        ] }),
+    );
+    let lios = lios(
+        "k3s-jobs",
+        defaults(&[("k3s", "url", &k8s.url), ("k3s", "token", "sa-secret")]),
+    );
+    let body = lios.poll("k3s").await;
+    assert!(finding(&body, "shop/old-job").is_none(), "{body:#}");
+    for kept in ["shop/new-job", "shop/old-bare", "shop/old-replica"] {
+        assert_finding(&body, kept, "warning", "Error");
+    }
+
+    let change = json!({ "values": { "failed_job_pod_hours": "72" } });
+    assert_eq!(lios.put("k3s", change).await.0, StatusCode::OK);
+    assert_finding(&lios.poll("k3s").await, "shop/old-job", "warning", "Error");
+
+    // A read that misses something keeps earlier problems, but not of a pod left out.
+    k8s.status("/api/v1/nodes", 403, json!({}));
+    k8s.status("/apis/apps/v1/deployments", 500, json!({}));
+    let change = json!({ "values": { "failed_job_pod_hours": "1" } });
+    assert_eq!(lios.put("k3s", change).await.0, StatusCode::OK);
+    let body = lios.poll("k3s").await;
+    assert_eq!(source(&body, "k3s")["status"], "failed");
+    assert!(finding(&body, "shop/old-job").is_none(), "{body:#}");
+    assert!(finding(&body, "shop/new-job").is_none());
+    assert_finding(&body, "shop/old-bare", "warning", "Error");
+
+    let change = json!({ "values": { "failed_job_pod_hours": "8761" } });
+    assert_eq!(lios.put("k3s", change).await.0, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
 async fn k3s_inside_the_cluster_keeps_its_token_there() {
     let k8s = cluster().await;
     let dir = temp_dir("account");
