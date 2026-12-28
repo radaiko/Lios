@@ -7,7 +7,6 @@ use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Duration, NaiveDate, NaiveDateTime, TimeZone, Utc};
 use chrono_tz::Tz;
-use lios_connector_sdk::{ConnectorError, ErrorKind};
 use rrule::{RRule, Unvalidated};
 
 const TITLE_CHARS: usize = 300;
@@ -221,6 +220,8 @@ struct Component {
     excluded: Vec<Moment>,
     /// The occurrence of a series this one replaces.
     replaces: Option<Moment>,
+    /// The replacement holds for the later occurrences too.
+    onwards: bool,
     cancelled: bool,
 }
 
@@ -269,6 +270,9 @@ fn component(properties: &[Property], local: Tz) -> Option<Component> {
         extra: list("RDATE"),
         excluded: list("EXDATE"),
         replaces: find("RECURRENCE-ID").and_then(read),
+        onwards: find("RECURRENCE-ID")
+            .and_then(|p| p.params.get("RANGE"))
+            .is_some_and(|r| r.eq_ignore_ascii_case("THISANDFUTURE")),
         cancelled: find("STATUS").is_some_and(|p| p.value.eq_ignore_ascii_case("CANCELLED")),
     })
 }
@@ -281,8 +285,21 @@ fn key(moment: &Moment) -> i64 {
     }
 }
 
-/// The starts of a series within the window. `None` when the rule cannot be read.
+/// Rules that repeat many times a day. Events do not, and writing one out from its first
+/// occurrence could take for ever.
+fn too_frequent(rule: &str) -> bool {
+    rule.to_ascii_uppercase().split(';').any(|part| {
+        matches!(part.split_once('='), Some(("FREQ", "SECONDLY" | "MINUTELY" | "HOURLY")))
+            || matches!(part.split_once('='), Some(("BYSECOND" | "BYMINUTE" | "BYHOUR", list)) if list.contains(','))
+    })
+}
+
+/// The starts of a series within the window. `None` when the rule cannot be read or
+/// yields more than a series may.
 fn starts(component: &Component, rule: &str, window: Window) -> Option<Vec<Moment>> {
+    if too_frequent(rule) {
+        return None;
+    }
     let tz = match component.start {
         Moment::Date(_) => Tz::UTC,
         Moment::Time(time) => time.timezone(),
@@ -319,6 +336,9 @@ fn starts(component: &Component, rule: &str, window: Window) -> Option<Vec<Momen
     let from = (window.from - component.length - Duration::days(1)).with_timezone(&zone);
     let to = (window.to + Duration::days(1)).with_timezone(&zone);
     let found = set.after(from).before(to).all(MAX_OCCURRENCES);
+    if found.limited {
+        return None;
+    }
     Some(
         found
             .dates
@@ -347,67 +367,120 @@ fn when(start: Moment, length: Duration) -> When {
     }
 }
 
+/// What an iCalendar text holds for a window.
+#[derive(Debug, Default)]
+pub struct Read {
+    pub events: Vec<CalendarEvent>,
+    /// Entries that could not be read, so `events` is not all there is.
+    pub unreadable: usize,
+}
+
+/// A change to a series from one occurrence on.
+struct Onwards<'a> {
+    from: i64,
+    shift: Duration,
+    by: &'a Component,
+}
+
 /// The events of an iCalendar text that fall in the window, series written out. `local`
 /// is the zone of times that name none.
-pub fn read_ics(
-    text: &str,
-    calendar: &str,
-    window: Window,
-    local: Tz,
-) -> Result<Vec<CalendarEvent>, ConnectorError> {
+pub fn read_ics(text: &str, calendar: &str, window: Window, local: Tz) -> Read {
     let raw = events(text);
     let components: Vec<Component> = raw.iter().filter_map(|p| component(p, local)).collect();
-    if components.is_empty() && !raw.is_empty() {
-        return Err(ConnectorError::new(
-            ErrorKind::Parse,
-            None,
-            "no event in a calendar entry has a readable start",
-        ));
-    }
+    let mut unreadable = raw.len() - components.len();
     let replaced: HashSet<(&str, i64)> = components
         .iter()
         .filter_map(|c| Some((c.uid.as_str(), key(c.replaces.as_ref()?))))
         .collect();
+    let mut changes: HashMap<&str, Vec<Onwards>> = HashMap::new();
+    for by in components.iter().filter(|c| c.onwards) {
+        if let Some(old) = &by.replaces {
+            changes.entry(by.uid.as_str()).or_default().push(Onwards {
+                from: key(old),
+                shift: Duration::seconds(key(&by.start) - key(old)),
+                by,
+            });
+        }
+    }
     let mut found = Vec::new();
+    let mut add = |of: &Component, start: Moment| {
+        let when = when(start, of.length);
+        if window.overlaps(&when) {
+            found.push(CalendarEvent {
+                title: of.title.clone(),
+                location: of.location.clone(),
+                calendar: calendar.to_string(),
+                when,
+            });
+        }
+    };
     for component in &components {
+        let series = component.replaces.is_none()
+            && (component.rule.is_some() || !component.extra.is_empty());
+        if !series {
+            if !component.cancelled {
+                add(component, component.start);
+            }
+            continue;
+        }
         if component.cancelled {
             continue;
         }
-        let series = component.replaces.is_none()
-            && (component.rule.is_some() || !component.extra.is_empty());
-        let moments = if series {
-            let mut moments = match &component.rule {
-                Some(rule) => starts(component, rule, window).ok_or_else(|| {
-                    ConnectorError::new(ErrorKind::Parse, None, "a recurrence rule cannot be read")
-                })?,
-                None => vec![component.start],
-            };
-            moments.extend(component.extra.iter().copied());
-            let excluded: HashSet<i64> = component.excluded.iter().map(key).collect();
-            let mut seen = HashSet::new();
-            moments.retain(|m| {
-                let k = key(m);
-                seen.insert(k)
-                    && !excluded.contains(&k)
-                    && !replaced.contains(&(component.uid.as_str(), k))
-            });
-            moments
-        } else {
-            vec![component.start]
+        let changes = changes.get(component.uid.as_str());
+        // A later change can move occurrences into the window from outside it.
+        let reach = changes
+            .into_iter()
+            .flatten()
+            .map(|c| c.shift.abs())
+            .max()
+            .unwrap_or_else(Duration::zero);
+        let wide = Window {
+            from: window.from - reach,
+            to: window.to + reach,
         };
+        let mut moments = match &component.rule {
+            Some(rule) => match starts(component, rule, wide) {
+                Some(moments) => moments,
+                None => {
+                    unreadable += 1;
+                    continue;
+                }
+            },
+            None => vec![component.start],
+        };
+        moments.extend(component.extra.iter().copied());
+        let excluded: HashSet<i64> = component.excluded.iter().map(key).collect();
+        let mut seen = HashSet::new();
         for start in moments {
-            let when = when(start, component.length);
-            if window.overlaps(&when) {
-                found.push(CalendarEvent {
-                    title: component.title.clone(),
-                    location: component.location.clone(),
-                    calendar: calendar.to_string(),
-                    when,
-                });
+            let k = key(&start);
+            if !seen.insert(k)
+                || excluded.contains(&k)
+                || replaced.contains(&(component.uid.as_str(), k))
+            {
+                continue;
+            }
+            let change = changes
+                .into_iter()
+                .flatten()
+                .filter(|c| c.from < k)
+                .max_by_key(|c| c.from);
+            match change {
+                Some(c) if c.by.cancelled => {}
+                Some(c) => add(
+                    c.by,
+                    match start {
+                        Moment::Date(date) => Moment::Date(date + c.shift),
+                        Moment::Time(time) => Moment::Time(time + c.shift),
+                    },
+                ),
+                None => add(component, start),
             }
         }
     }
-    Ok(found)
+    Read {
+        events: found,
+        unreadable,
+    }
 }
 
 #[cfg(test)]
@@ -427,7 +500,7 @@ mod tests {
             to: utc(to),
         };
         let mut found: Vec<(String, String)> = read_ics(&text, "c", window, VIENNA)
-            .unwrap()
+            .events
             .into_iter()
             .map(|e| {
                 let start = match e.when {
@@ -462,6 +535,37 @@ mod tests {
                 ("28 09:00", "Dentist, do not forget"),
             ])
         );
+    }
+
+    #[test]
+    fn changes_from_an_occurrence_on_hold_for_the_later_ones() {
+        let body = "BEGIN:VEVENT\r\nUID:s\r\nSUMMARY:Old\r\nDTSTART:20261228T090000Z\r\n\
+            RRULE:FREQ=DAILY\r\nEND:VEVENT\r\n\
+            BEGIN:VEVENT\r\nUID:s\r\nSUMMARY:New\r\nRECURRENCE-ID;RANGE=THISANDFUTURE:20261229T090000Z\r\n\
+            DTSTART:20261229T110000Z\r\nEND:VEVENT\r\n";
+        assert_eq!(
+            read(body, "2026-12-28T00:00:00Z", "2026-12-31T00:00:00Z"),
+            pairs(&[
+                ("28 09:00", "Old"),
+                ("29 11:00", "New"),
+                ("30 11:00", "New")
+            ])
+        );
+    }
+
+    #[test]
+    fn unreadable_entries_are_counted_not_dropped_silently() {
+        let body =
+            "BEGIN:VEVENT\r\nUID:1\r\nSUMMARY:Good\r\nDTSTART:20261228T090000Z\r\nEND:VEVENT\r\n\
+            BEGIN:VEVENT\r\nUID:2\r\nSUMMARY:Bad\r\nDTSTART:soon\r\nEND:VEVENT\r\n\
+            BEGIN:VEVENT\r\nUID:3\r\nSUMMARY:Endless\r\nDTSTART:19700101T000000Z\r\n\
+            RRULE:FREQ=SECONDLY\r\nEND:VEVENT\r\n";
+        let window = Window {
+            from: utc("2026-12-28T00:00:00Z"),
+            to: utc("2026-12-29T00:00:00Z"),
+        };
+        let read = read_ics(body, "c", window, VIENNA);
+        assert_eq!((read.events.len(), read.unreadable), (1, 2));
     }
 
     #[test]

@@ -41,7 +41,7 @@ struct CalendarView: View {
                         .foregroundStyle(.secondary)
                 }
                 ForEach(day.events) { event in
-                    EventRow(event: event)
+                    EventRow(event: event, day: day.date)
                 }
             }
         }
@@ -60,6 +60,15 @@ struct CalendarView: View {
 
 private struct EventRow: View {
     let event: AgendaEvent
+    let day: String
+
+    /// An event that began the day before shows when it ends, not when it began.
+    private var time: String {
+        guard let start = event.startTime else { return "All day" }
+        guard let began = event.startDate, CalendarDates.day(began) < day else { return start }
+        let end = event.endDate?.formatted(date: .omitted, time: .shortened) ?? ""
+        return "to \(end)"
+    }
 
     private var over: Bool {
         !event.allDay && (event.endDate ?? .distantFuture) <= Date()
@@ -67,7 +76,7 @@ private struct EventRow: View {
 
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: 12) {
-            Text(event.startTime ?? "All day")
+            Text(time)
                 .font(.subheadline)
                 .monospacedDigit()
                 .foregroundStyle(.secondary)

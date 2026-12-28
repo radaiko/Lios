@@ -73,6 +73,10 @@ private struct UploadedEvent: Encodable {
     }
 }
 
+private struct TooManyEvents: LocalizedError {
+    var errorDescription: String? { "there are too many events to send" }
+}
+
 /// What the phone's calendars hold from yesterday on.
 private enum PhoneCalendars {
     static let store = EKEventStore()
@@ -86,14 +90,16 @@ private enum PhoneCalendars {
         guard let from = calendar.date(byAdding: .day, value: -1, to: today),
               let to = calendar.date(byAdding: .day, value: 8, to: today) else { return nil }
         let predicate = store.predicateForEvents(withStart: from, end: to, calendars: nil)
-        return store.events(matching: predicate)
+        let events = store.events(matching: predicate)
             .filter { event in
                 let declined = event.attendees?.contains {
                     $0.isCurrentUser && $0.participantStatus == .declined
                 } ?? false
                 return event.status != .canceled && !declined
             }
-            .prefix(limit)
+        // Cutting the list would pass a part off as everything.
+        guard events.count <= limit else { throw TooManyEvents() }
+        return events
             .map { event in
                 var start = LiosJSON.format(event.startDate)
                 var end = LiosJSON.format(event.endDate)

@@ -106,23 +106,40 @@ impl CalendarService {
             caldav::fetch(&self.http, endpoint, window, self.tz),
         )
         .await;
+        // The account was changed while it was read.
+        if self.registry.caldav().as_ref() != Some(endpoint) {
+            return;
+        }
         let stored = match fetched {
-            Ok(Ok(caldav::Fetched { mut events, unread })) => {
+            Ok(Ok(caldav::Fetched {
+                mut events,
+                unread,
+                keep,
+                unreadable,
+            })) => {
                 info!(
                     events = events.len(),
                     unread = unread.len(),
+                    unreadable,
                     "calendar read over CalDAV"
                 );
                 // What an unread calendar held before is still the best known.
-                if !unread.is_empty() {
+                if !keep.is_empty() {
                     match self.store.calendar_events(CALENDAR_CALDAV) {
-                        Ok(before) => events
-                            .extend(before.into_iter().filter(|e| unread.contains(&e.calendar))),
+                        Ok(before) => {
+                            events.extend(before.into_iter().filter(|e| keep.contains(&e.calendar)))
+                        }
                         Err(e) => warn!(error = %e, "failed to read the stored calendar"),
                     }
                 }
-                let error = (!unread.is_empty())
-                    .then(|| format!("could not be read: {}", unread.join(", ")));
+                let mut problems = Vec::new();
+                if !unread.is_empty() {
+                    problems.push(format!("could not be read: {}", unread.join(", ")));
+                }
+                if unreadable > 0 {
+                    problems.push(format!("entries that could not be read: {unreadable}"));
+                }
+                let error = (!problems.is_empty()).then(|| problems.join("; "));
                 let daily = daily_counts(&events, today, self.tz);
                 self.store
                     .replace_calendar(CALENDAR_CALDAV, &events, &daily, now, error.as_deref())

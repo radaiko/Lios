@@ -4,6 +4,7 @@
 //! The password goes only to the configured server, and over HTTPS to sibling hosts of
 //! it, which iCloud redirects to.
 
+use std::collections::HashSet;
 use std::time::Duration;
 
 use chrono_tz::Tz;
@@ -11,7 +12,7 @@ use lios_connector_sdk::{ConnectorError, ErrorKind};
 use reqwest::{Method, StatusCode, Url};
 use roxmltree::{Document, Node};
 
-use crate::calendar::{clip, read_ics, CalendarEvent, Window};
+use crate::calendar::{clip, read_ics, CalendarEvent, Read, Window};
 
 const TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_BYTES: usize = 10 * 1024 * 1024;
@@ -21,7 +22,7 @@ const DAV: &str = "DAV:";
 const CALDAV: &str = "urn:ietf:params:xml:ns:caldav";
 
 /// No `Debug`: it holds the password.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct CalDavEndpoint {
     url: Url,
     username: String,
@@ -64,15 +65,12 @@ fn trusted(base: &Url, to: &Url) -> bool {
     if base.origin() == to.origin() {
         return true;
     }
-    let parent = |url: &Url| {
-        let host = url.domain()?;
-        let labels: Vec<&str> = host.rsplit('.').take(2).collect();
-        (labels.len() == 2).then(|| format!("{}.{}", labels[1], labels[0]))
-    };
+    // The domain someone registered: `co.uk` or `github.io` are shared by strangers.
+    let owner = |url: &Url| url.domain().and_then(psl::domain_str).map(str::to_string);
     base.scheme() == "https"
         && to.scheme() == "https"
-        && parent(base).is_some()
-        && parent(base) == parent(to)
+        && owner(base).is_some()
+        && owner(base) == owner(to)
 }
 
 struct Dav<'a> {
@@ -240,6 +238,10 @@ pub struct Fetched {
     pub events: Vec<CalendarEvent>,
     /// Calendars that could not be read; their events are unknown, not gone.
     pub unread: Vec<String>,
+    /// Those of them whose name no other calendar has, so earlier events can be told apart.
+    pub keep: Vec<String>,
+    /// Entries that could not be read in calendars that could.
+    pub unreadable: usize,
 }
 
 /// Every event of every calendar in the window. A calendar that cannot be read is named;
@@ -266,20 +268,36 @@ pub async fn fetch(
     let calendars = discover(&dav).await?;
     let total = calendars.len();
     let mut events = Vec::new();
+    let mut unreadable = 0;
     let mut unread = Vec::new();
+    let mut names = HashSet::new();
     let mut error = None;
     for calendar in calendars {
         match read(&dav, &calendar, report.clone(), window, local).await {
-            Ok(found) => events.extend(found),
+            Ok(found) => {
+                events.extend(found.events);
+                unreadable += found.unreadable;
+                names.insert(calendar.name);
+            }
             Err(e) => {
                 unread.push(calendar.name);
                 error = Some(e);
             }
         }
     }
+    let keep = unread
+        .iter()
+        .filter(|name| !names.contains(*name))
+        .cloned()
+        .collect();
     match error {
         Some(e) if unread.len() == total => Err(e),
-        _ => Ok(Fetched { events, unread }),
+        _ => Ok(Fetched {
+            events,
+            unread,
+            keep,
+            unreadable,
+        }),
     }
 }
 
@@ -289,19 +307,21 @@ async fn read(
     report: String,
     window: Window,
     local: Tz,
-) -> Result<Vec<CalendarEvent>, ConnectorError> {
+) -> Result<Read, ConnectorError> {
     let (text, _) = dav
         .send("REPORT", calendar.url.clone(), "1", report)
         .await?;
-    let mut events = Vec::new();
+    let mut found = Read::default();
     for data in xml(&text)?
         .descendants()
         .filter(|n| n.has_tag_name((CALDAV, "calendar-data")))
         .filter_map(|n| n.text())
     {
-        events.extend(read_ics(data, &calendar.name, window, local)?);
+        let entry = read_ics(data, &calendar.name, window, local);
+        found.events.extend(entry.events);
+        found.unreadable += entry.unreadable;
     }
-    Ok(events)
+    Ok(found)
 }
 
 #[cfg(test)]
@@ -316,6 +336,10 @@ mod tests {
         assert!(trusted(&base, &url("https://p12.cloud.example/x")));
         assert!(!trusted(&base, &url("http://p12.cloud.example/x")));
         assert!(!trusted(&base, &url("https://cloud.other.example.org/x")));
+        let shared = url("https://calendar.example.co.uk/");
+        assert!(!trusted(&shared, &url("https://stranger.co.uk/")));
+        let pages = url("https://one.github.io/");
+        assert!(!trusted(&pages, &url("https://two.github.io/")));
         let local = url("http://192.168.1.5:5232/");
         assert!(trusted(&local, &url("http://192.168.1.5:5232/u/")));
         assert!(!trusted(&local, &url("http://192.168.1.6:5232/u/")));

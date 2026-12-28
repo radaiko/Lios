@@ -21,6 +21,7 @@ futures-util = { version = "0.3", default-features = false, features = ["sink", 
 feed-rs = "2"
 reqwest = { version = "0.12", default-features = false, features = ["gzip", "json", "rustls-tls"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
+psl = "2"
 roxmltree = "0.21"
 rrule = "0.13"
 serde = { version = "1", features = ["derive"] }
