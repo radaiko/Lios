@@ -50,6 +50,9 @@ fn defaults(dir: &Path, openrouter_url: &str) -> ConnectorDefaults {
         ai_key: None,
         ai_model: None,
         ha_instances: Vec::new(),
+        caldav_url: None,
+        caldav_username: None,
+        caldav_password: None,
         news_prompt: None,
         news_feeds: Vec::new(),
     }

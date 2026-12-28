@@ -252,6 +252,9 @@ fn environment(url: &str, accounts: &[&str]) -> ConnectorDefaults {
         ai_key: value("ai-key"),
         ai_model: None,
         ha_instances: Vec::new(),
+        caldav_url: None,
+        caldav_username: None,
+        caldav_password: None,
         news_prompt: None,
         news_feeds: Vec::new(),
     }

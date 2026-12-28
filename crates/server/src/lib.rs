@@ -1,6 +1,9 @@
 //! Lios server core: append-only snapshot history, scheduler and the app API.
 
 pub mod api;
+pub mod calendar;
+pub mod calendar_api;
+pub mod calendar_store;
 pub mod claude_connect;
 pub mod codex_connect;
 pub mod config;

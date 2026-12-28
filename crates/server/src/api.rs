@@ -14,11 +14,14 @@ use lios_connectors::ha;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use crate::calendar::CalendarService;
+use crate::calendar_api;
 use crate::claude_connect::{ClaudeConnectManager, FLOW_TIMEOUT_SECONDS};
 use crate::codex_connect::{CodexConnectManager, ConnectStatus};
 use crate::connectors::{
     descriptor, Change, Descriptor, FieldKind, ModelChange, Registry, UpdateError, APPLE_HEALTH,
-    CONNECTORS, HOME_ASSISTANT, INSTANCE_FIELDS, LITELLM, MAIL, NEWS,
+    CALENDAR_CALDAV, CALENDAR_IPHONE, CONNECTORS, HOME_ASSISTANT, INSTANCE_FIELDS, LITELLM, MAIL,
+    NEWS,
 };
 use crate::home::HomeService;
 use crate::home_api;
@@ -46,6 +49,7 @@ pub struct AppState {
     pub mail: Option<Arc<MailService>>,
     pub home: Option<Arc<HomeService>>,
     pub news: Option<Arc<NewsService>>,
+    pub calendar: Option<Arc<CalendarService>>,
     pub registry: Option<Arc<Registry>>,
 }
 
@@ -64,6 +68,7 @@ impl AppState {
             mail: None,
             home: None,
             news: None,
+            calendar: None,
             registry: None,
         }
     }
@@ -103,6 +108,11 @@ impl AppState {
         self
     }
 
+    pub fn with_calendar(mut self, calendar: Arc<CalendarService>) -> Self {
+        self.calendar = Some(calendar);
+        self
+    }
+
     pub fn with_registry(mut self, registry: Arc<Registry>) -> Self {
         self.registry = Some(registry);
         self
@@ -139,6 +149,7 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/mail/read", post(mail_api::mark_read))
         .route("/v1/mail/action", post(mail_api::act))
         .route("/v1/mail/bucket", post(mail_api::correct_bucket))
+        .route("/v1/calendar", get(calendar_api::get_calendar))
         .route("/v1/news", get(news_api::get_news))
         .route("/v1/news/seen", post(news_api::mark_seen))
         .route("/v1/news/rerank", post(news_api::rerank))
@@ -322,6 +333,9 @@ async fn upload(
     if let Err(resp) = authorize(&state, &headers) {
         return resp;
     }
+    if kind == "calendar" {
+        return calendar_api::upload(&state, &body);
+    }
     if kind != crate::health::HEALTH_KIND {
         return (
             StatusCode::NOT_FOUND,
@@ -449,6 +463,10 @@ async fn connector_json(
         home_status(state, registry)?
     } else if connector.id == NEWS {
         news_status(state, registry)?
+    } else if connector.id == CALENDAR_IPHONE || connector.id == CALENDAR_CALDAV {
+        let (status, reason, _) =
+            calendar_api::source_status(state, connector.id, state.stale_after, Utc::now())?;
+        (json!(status), json!(reason))
     } else {
         let source = build_source(state, connector.id, Utc::now())?;
         (source["status"].clone(), source["error"].clone())
@@ -850,6 +868,7 @@ async fn connector_update(
     let Ok(change) = serde_json::from_str::<Change>(&body) else {
         return error_response(StatusCode::BAD_REQUEST, "invalid settings request");
     };
+    let changes_values = !change.values.is_empty();
     if let Err(e) = registry.update(connector, change) {
         return update_error(e);
     }
@@ -866,6 +885,18 @@ async fn connector_update(
         if let Some(home) = &state.home {
             home.clone().recheck().await;
         }
+    } else if connector.id == CALENDAR_CALDAV {
+        // What another account delivered must not stay.
+        if changes_values {
+            if let Err(e) = state.store.forget_calendar(CALENDAR_CALDAV) {
+                tracing::warn!(error = %e, "failed to drop the stored calendar");
+            }
+        }
+        if let Some(calendar) = &state.calendar {
+            calendar.clone().recheck().await;
+        }
+    } else if connector.id == CALENDAR_IPHONE {
+        // Nothing to fetch: the app sends it.
     } else if connector.id == NEWS {
         if let Some(news) = &state.news {
             news.clone().recheck().await;

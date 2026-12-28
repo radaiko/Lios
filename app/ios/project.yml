@@ -20,6 +20,7 @@ targets:
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: true
         NSLocalNetworkUsageDescription: Lios connects to your own self-hosted server on your LAN or VPN.
+        NSCalendarsFullAccessUsageDescription: Lios reads today's and the coming days' events and sends them to your own server.
         NSHealthShareUsageDescription: Lios reads body weight, steps and sleep from Apple Health to compare today with your usual.
     entitlements:
       path: LiosApp.entitlements

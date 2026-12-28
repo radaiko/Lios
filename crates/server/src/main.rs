@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use lios_server::api::{router, AppState};
+use lios_server::calendar::CalendarService;
 use lios_server::claude_connect::ClaudeConnectManager;
 use lios_server::codex_connect::CodexConnectManager;
 use lios_server::config::Config;
@@ -130,13 +131,23 @@ async fn main() {
     ));
     tokio::spawn(news.clone().run_loop(config.snapshot_interval));
 
+    let calendar = match CalendarService::new(registry.clone(), store.clone(), config.tz) {
+        Ok(c) => Arc::new(c),
+        Err(e) => {
+            eprintln!("lios-server: cannot build HTTP client: {e}");
+            std::process::exit(2);
+        }
+    };
+    tokio::spawn(calendar.clone().run_loop(config.snapshot_interval));
+
     let state = AppState::new(store, config.app_token, config.stale_after, config.tz)
         .with_codex_connect(codex_connect, http)
         .with_claude(claude_connect, Arc::new(defaults.claude.clone()))
         .with_registry(registry)
         .with_mail(mail)
         .with_home(home)
-        .with_news(news);
+        .with_news(news)
+        .with_calendar(calendar);
     let app = router(state);
     let listener = match tokio::net::TcpListener::bind(&config.bind).await {
         Ok(l) => l,
