@@ -1,8 +1,10 @@
 import SwiftUI
 
-/// T3 Code token usage pushed by the developer machines, shown below the
+/// Token usage pushed by machines (T3 Code, Hermes Agent), shown below the
 /// subscription limits on the AI Usage tab.
-struct T3UsageSection: View {
+struct PushedUsageSection: View {
+    /// "T3 usage" or "Hermes usage".
+    let title: String
     let response: T3UsageResponse
     let refreshError: String?
     @State private var period = "today"
@@ -30,94 +32,99 @@ struct T3UsageSection: View {
         Section {
             if let refreshError {
                 Label {
-                    Text("T3 usage is not current: \(refreshError). Showing the last loaded values.")
+                    Text("\(title) is not current: \(refreshError). Showing the last loaded values.")
                 } icon: {
                     Image(systemName: "exclamationmark.triangle.fill")
                 }
                 .foregroundStyle(.orange)
             }
 
-            ForEach(staleMachines) { machine in
-                Label {
-                    Text("\(machine.name) is stale — last upload \(lastUploadText(machine.lastUploadedAt))")
-                } icon: {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                }
-                .font(.footnote)
-                .foregroundStyle(.orange)
-            }
-
-            Picker("Period", selection: $period) {
-                Text("Today").tag("today")
-                Text("7 days").tag("7_days")
-                Text("30 days").tag("30_days")
-            }
-            .pickerStyle(.segmented)
-
-            let selected = selectedPeriod
-            let incomplete =
-                selected?.costIncomplete == true
-                || (selected?.unpricedTokens ?? 0) > 0
-            row("Tokens", compactTokens(selected?.displayTokens))
-            row("Output tokens", compactTokens(selected?.outputTokens))
-            row(
-                "Estimated cost",
-                costText(
-                    cost: selected?.costUsd,
-                    unpricedTokens: selected?.unpricedTokens,
-                    incomplete: incomplete
-                )
-            )
-
-            if incomplete {
-                Label(
-                    "Cost is incomplete: some usage has no API price.",
-                    systemImage: "exclamationmark.triangle.fill"
-                )
-                .font(.footnote)
-                .foregroundStyle(.orange)
-            }
-
-            let models = selected?.models ?? []
-            if !models.isEmpty {
-                Text("By model")
-                    .font(.caption.weight(.semibold))
+            if machines.isEmpty {
+                Text("No machine has uploaded yet.")
                     .foregroundStyle(.secondary)
-                ForEach(models) { model in
-                    HStack(alignment: .firstTextBaseline) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(model.model)
-                                .lineLimit(1)
-                            Text(model.provider)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                            if isEstimated(model) {
-                                Text("Estimated from LiteLLM rates")
+            } else {
+                ForEach(staleMachines) { machine in
+                    Label {
+                        Text("\(machine.name) is stale — last upload \(lastUploadText(machine.lastUploadedAt))")
+                    } icon: {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                    }
+                    .font(.footnote)
+                    .foregroundStyle(.orange)
+                }
+
+                Picker("Period", selection: $period) {
+                    Text("Today").tag("today")
+                    Text("7 days").tag("7_days")
+                    Text("30 days").tag("30_days")
+                }
+                .pickerStyle(.segmented)
+
+                let selected = selectedPeriod
+                let incomplete =
+                    selected?.costIncomplete == true
+                    || (selected?.unpricedTokens ?? 0) > 0
+                row("Tokens", compactTokens(selected?.displayTokens))
+                row("Output tokens", compactTokens(selected?.outputTokens))
+                row(
+                    "Estimated cost",
+                    costText(
+                        cost: selected?.costUsd,
+                        unpricedTokens: selected?.unpricedTokens,
+                        incomplete: incomplete
+                    )
+                )
+
+                if incomplete {
+                    Label(
+                        "Cost is incomplete: some usage has no API price.",
+                        systemImage: "exclamationmark.triangle.fill"
+                    )
+                    .font(.footnote)
+                    .foregroundStyle(.orange)
+                }
+
+                let models = selected?.models ?? []
+                if !models.isEmpty {
+                    Text("By model")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    ForEach(models) { model in
+                        HStack(alignment: .firstTextBaseline) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(model.model)
+                                    .lineLimit(1)
+                                Text(model.provider)
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
+                                if isEstimated(model) {
+                                    Text("Estimated from LiteLLM rates")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
                             }
-                        }
-                        Spacer()
-                        VStack(alignment: .trailing, spacing: 2) {
-                            Text(compactTokens(model.tokens))
+                            Spacer()
+                            VStack(alignment: .trailing, spacing: 2) {
+                                Text(compactTokens(model.tokens))
+                                    .monospacedDigit()
+                                Text(
+                                    (isEstimated(model) ? "≈ " : "")
+                                        + costText(
+                                            cost: model.costUsd,
+                                            unpricedTokens: model.unpricedTokens,
+                                            incomplete: (model.unpricedTokens ?? 0) > 0
+                                        )
+                                )
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
                                 .monospacedDigit()
-                            Text(
-                                (isEstimated(model) ? "≈ " : "")
-                                    + costText(
-                                        cost: model.costUsd,
-                                        unpricedTokens: model.unpricedTokens,
-                                        incomplete: (model.unpricedTokens ?? 0) > 0
-                                    )
-                            )
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .monospacedDigit()
+                            }
                         }
                     }
                 }
             }
         } header: {
-            Text("T3 usage")
+            Text(title)
         } footer: {
             Text("Estimated at API prices — not a subscription charge. Reasoning tokens are already part of output tokens.")
         }

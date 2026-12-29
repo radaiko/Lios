@@ -60,6 +60,12 @@ spec:
                   name: lios-secret
                   key: LIOS_T3_UPLOAD_TOKEN
                   optional: true
+            - name: LIOS_HERMES_UPLOAD_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: lios-secret
+                  key: LIOS_HERMES_UPLOAD_TOKEN
+                  optional: true
             - name: OPENROUTER_API_KEY
               valueFrom:
                 secretKeyRef:

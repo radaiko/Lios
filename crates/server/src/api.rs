@@ -46,7 +46,8 @@ pub struct AppState {
     pub store: Arc<Store>,
     pub app_token: Arc<String>,
     pub t3_upload_token: Option<Arc<String>>,
-    /// Prices T3 usage of LiteLLM aliases; `None` leaves it unpriced.
+    pub hermes_upload_token: Option<Arc<String>>,
+    /// Prices T3 and Hermes usage of LiteLLM aliases; `None` leaves it unpriced.
     pub litellm_pricing: Option<Arc<LiteLlmPricing>>,
     pub stale_after: Duration,
     /// Timezone for server-side day and month boundaries (env LIOS_TZ).
@@ -71,6 +72,7 @@ impl AppState {
             store,
             app_token: Arc::new(app_token),
             t3_upload_token: None,
+            hermes_upload_token: None,
             litellm_pricing: None,
             stale_after,
             tz,
@@ -87,6 +89,11 @@ impl AppState {
             infra: None,
             registry: None,
         }
+    }
+
+    pub fn with_hermes_upload_token(mut self, token: Option<String>) -> Self {
+        self.hermes_upload_token = token.map(Arc::new);
+        self
     }
 
     pub fn with_t3_upload_token(mut self, token: Option<String>) -> Self {
@@ -184,6 +191,14 @@ pub fn router(state: AppState) -> Router {
                 .post(crate::t3_usage_api::upload)
                 .layer(DefaultBodyLimit::max(
                     crate::t3_usage::MAX_UPLOAD_BODY_BYTES,
+                )),
+        )
+        .route(
+            "/v1/hermes-usage",
+            get(crate::hermes_usage_api::get)
+                .post(crate::hermes_usage_api::upload)
+                .layer(DefaultBodyLimit::max(
+                    crate::hermes_usage::MAX_UPLOAD_BODY_BYTES,
                 )),
         )
         .route("/v1/car", get(home_api::car))

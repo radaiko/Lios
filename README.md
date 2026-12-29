@@ -38,6 +38,7 @@ Environment variables:
 |---|---|---|---|
 | `LIOS_APP_TOKEN` | yes | — | bearer token the app sends (min 16 chars) |
 | `LIOS_T3_UPLOAD_TOKEN` | no | — | token developer machines use for `POST /v1/t3-usage` (min 16 chars, must differ from `LIOS_APP_TOKEN`; unset makes `/v1/t3-usage` answer 404) |
+| `LIOS_HERMES_UPLOAD_TOKEN` | no | — | token Hermes hosts use for `POST /v1/hermes-usage` (min 16 chars, must differ from `LIOS_APP_TOKEN`; unset makes `/v1/hermes-usage` answer 404) |
 | `LIOS_BIND` | no | `0.0.0.0:8080` | listen address |
 | `LIOS_DB_PATH` | no | `/data/lios.db` | SQLite history path (append-only) |
 | `LIOS_SETTINGS_PATH` | no | `connector-settings.json` next to the database | connector settings changed in the app (mode 0600) |
@@ -53,7 +54,7 @@ Environment variables:
 | `LIOS_CODEX_USAGE_URL` | no | `https://chatgpt.com/backend-api/wham/usage` | Codex usage endpoint override (fixture/E2E runs) |
 | `LITELLM_BASE_URL` | no | — | LiteLLM proxy base URL; with `LITELLM_API_KEY`, per-day request/token counts are kept in history only (not shown in the Codex UI) |
 | `LITELLM_API_KEY` | no | — | dedicated key allowed to read `GET /user/daily/activity` |
-| `LIOS_LITELLM_PRICING_KEY` | no | — | read-only LiteLLM key allowed to call only `GET /model/info`; with `LITELLM_BASE_URL`, estimates the cost of T3 usage of `litellm/` models |
+| `LIOS_LITELLM_PRICING_KEY` | no | — | read-only LiteLLM key allowed to call only `GET /model/info`; with `LITELLM_BASE_URL`, estimates the cost of T3 usage of `litellm/` models and of Hermes usage without a cost |
 | `LIOS_MAIL_ACCOUNTS` | no | — | comma list of account names on the mail MCP server; one activation (`mail:<account>`) each. Accounts can be added, switched off and removed in the app |
 | `MAIL_MCP_URL` | no | — | mail MCP server (Streamable HTTP); `/mcp` is added to a URL without a path |
 | `MAIL_MCP_TOKEN` | no | — | bearer token for it |
@@ -123,6 +124,12 @@ Endpoints (all except `/healthz` require `Authorization: Bearer <LIOS_...>`):
   descending; `estimated_cost_usd` is the part of `cost_usd` estimated from LiteLLM
   rates, and a model with such a part has `cost_source: "litellm_estimated"`; `machines` lists each machine with `last_uploaded_at` and `stale` after
   one hour without an upload. Empty when no machine ever uploaded.
+- `POST /v1/hermes-usage` — upload token only (`LIOS_HERMES_UPLOAD_TOKEN`); body
+  `{"machine", "since_day", "until_day", "buckets": [{"day", "provider", "model", "input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens", "reasoning_tokens", "estimated_cost_usd", "actual_cost_usd", "cost_status", "cost_source"}]}`.
+  No other fields; one bucket per day, provider, model, status and source. Replaces that
+  machine's rows in the day range like `/v1/t3-usage`.
+- `GET /v1/hermes-usage` — app token; the same `periods` and `machines` shape as
+  `GET /v1/t3-usage`.
 - `GET /v1/health/latest` — latest weight with its measurement time, changes for
   `today` / `7_days` / `30_days` / `longer` (each `delta`, `from`, `to` or `null` when
   there is no baseline), the latest weight per day for the last 30 days (`trend`), and a
@@ -409,6 +416,53 @@ The database tables are `t3_usage_buckets` and `t3_usage_machines`; like the res
 the SQLite file they are covered by a whole-file backup. The append-only snapshot
 history is not changed.
 
+### Hermes Agent usage
+
+The AI Usage tab shows the token usage of Hermes Agent hosts in a section of its own.
+
+1. Set `LIOS_HERMES_UPLOAD_TOKEN` in the server secret (same rules as the T3 token).
+2. On each Hermes host, as the user that runs Hermes, copy `scripts/lios-hermes-usage.py`
+   to `~/.local/bin/` and `scripts/lios-hermes-usage.{service,timer}` to
+   `~/.config/systemd/user/`.
+3. Create `~/.config/lios/hermes-usage.env` (mode 0600):
+
+   ```sh
+   LIOS_URL=https://lios.example
+   LIOS_HERMES_UPLOAD_TOKEN=replace-with-the-upload-token
+   LIOS_HERMES_MACHINE=agent-host
+   ```
+
+   `LIOS_HERMES_UPLOAD_TOKEN_FILE` can name a file with the token instead.
+   `LIOS_HERMES_MACHINE` is required; there is no hostname fallback.
+4. Check with `set -a; . ~/.config/lios/hermes-usage.env; set +a;
+   python3 ~/.local/bin/lios-hermes-usage.py --dry-run`, then enable the timer:
+
+   ```sh
+   systemctl --user daemon-reload
+   systemctl --user enable --now lios-hermes-usage.timer
+   journalctl --user -u lios-hermes-usage.service
+   ```
+
+   A user timer only runs while the user has a session, unless lingering is on
+   (`loginctl enable-linger`).
+
+Every 15 minutes the collector reads `~/.hermes/state.db` and every
+`~/.hermes/profiles/<name>/state.db` read-only, and uploads the last 7 UTC days
+(`--days 1..400`; use `--days 30` once to backfill). All profiles count as one machine.
+`HERMES_PROFILE` (a name or comma list; the root database is `default`) limits the upload,
+which then replaces the machine's days with only those profiles. If a database cannot be
+read, nothing is uploaded; unreadable rows are skipped with a count. Only day, provider,
+model, token counts and cost fields leave the host.
+
+A session's usage counts on the UTC day it was last used, so a long session moves to its
+newest day with its whole total. See `docs/design.md` for the limit of this.
+
+Hermes writes a cost of 0 for models it cannot price. A cost is used only when Hermes
+names both its status and its source; everything else is priced by the server from
+LiteLLM's `/model/info` as for T3, marked as an estimate, or left unpriced.
+
+The database tables are `hermes_usage_buckets` and `hermes_usage_machines`.
+
 ### Connector settings
 
 Settings → Connectors in the app lists every data source, grouped by area (AI usage,
@@ -499,7 +553,9 @@ estimated cost clearly marked as at API prices (not a subscription charge) and t
 per-model breakdown, summed across machines. Incomplete cost and stale machines are
 flagged with the machine name and last upload time. The section stays hidden when no
 machine has uploaded or the server answers 404, and a failed T3 refresh keeps the last
-loaded values marked as not current without affecting the rest of the tab. Missing
+loaded values marked as not current without affecting the rest of the tab. The Hermes
+usage section works the same, but stays with a note while no machine has uploaded; it is
+hidden only when the server answers 404. Missing
 values are shown as "—", never 0.
 
 ## License

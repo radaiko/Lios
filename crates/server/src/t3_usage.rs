@@ -8,7 +8,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::store::Store;
-use crate::t3_usage_store::T3UsageRow;
+use crate::t3_usage_store::{T3MachineRecord, T3UsageRow};
 
 pub const MAX_BUCKETS: usize = 5000;
 pub const MAX_NAME_LEN: usize = 200;
@@ -65,7 +65,7 @@ struct RawBucket {
     unpriced_tokens: i64,
 }
 
-fn parse_day(field: &str, raw: &str) -> Result<NaiveDate, String> {
+pub(crate) fn parse_day(field: &str, raw: &str) -> Result<NaiveDate, String> {
     let day = NaiveDate::parse_from_str(raw, "%Y-%m-%d")
         .map_err(|_| format!("{field} must be a valid YYYY-MM-DD date"))?;
     if day.format("%Y-%m-%d").to_string() != raw {
@@ -74,7 +74,7 @@ fn parse_day(field: &str, raw: &str) -> Result<NaiveDate, String> {
     Ok(day)
 }
 
-fn validate_name(field: &str, value: &str) -> Result<String, String> {
+pub(crate) fn validate_name(field: &str, value: &str) -> Result<String, String> {
     if value.chars().any(char::is_control) {
         return Err(format!("{field} must not contain control characters"));
     }
@@ -90,7 +90,7 @@ fn validate_name(field: &str, value: &str) -> Result<String, String> {
     Ok(trimmed.to_string())
 }
 
-fn nonneg(name: &str, value: i64) -> Result<u64, String> {
+pub(crate) fn nonneg(name: &str, value: i64) -> Result<u64, String> {
     if value < 0 {
         return Err(format!("{name} must not be negative"));
     }
@@ -259,14 +259,30 @@ fn period_json(rows: &[T3UsageRow], from: NaiveDate, to: NaiveDate) -> Value {
 
 /// Build the app's `GET /v1/t3-usage` response from the stored uploads.
 pub fn build_usage(store: &Store, now: DateTime<Utc>) -> Result<Value, rusqlite::Error> {
+    let (from, to) = usage_range(now);
+    let rows = store.t3_usage_rows(&from, &to)?;
+    Ok(usage_json(&rows, store.t3_usage_machines()?, now))
+}
+
+/// The inclusive day range the longest period covers.
+pub(crate) fn usage_range(now: DateTime<Utc>) -> (String, String) {
+    let today = now.date_naive();
+    let month_start = today - chrono::Duration::days(29);
+    (
+        month_start.format("%Y-%m-%d").to_string(),
+        today.format("%Y-%m-%d").to_string(),
+    )
+}
+
+/// The periods and machines of a pushed-usage response (T3 and Hermes).
+pub(crate) fn usage_json(
+    rows: &[T3UsageRow],
+    machines: Vec<T3MachineRecord>,
+    now: DateTime<Utc>,
+) -> Value {
     let today = now.date_naive();
     let week_start = today - chrono::Duration::days(6);
     let month_start = today - chrono::Duration::days(29);
-    let rows = store.t3_usage_rows(
-        &month_start.format("%Y-%m-%d").to_string(),
-        &today.format("%Y-%m-%d").to_string(),
-    )?;
-    let machines = store.t3_usage_machines()?;
     let machines_json: Vec<Value> = machines
         .into_iter()
         .map(|machine| {
@@ -284,15 +300,15 @@ pub fn build_usage(store: &Store, now: DateTime<Utc>) -> Result<Value, rusqlite:
             })
         })
         .collect();
-    Ok(json!({
+    json!({
         "generated_at": now.to_rfc3339(),
         "periods": {
-            "today": period_json(&rows, today, today),
-            "7_days": period_json(&rows, week_start, today),
-            "30_days": period_json(&rows, month_start, today),
+            "today": period_json(rows, today, today),
+            "7_days": period_json(rows, week_start, today),
+            "30_days": period_json(rows, month_start, today),
         },
         "machines": machines_json,
-    }))
+    })
 }
 
 #[cfg(test)]

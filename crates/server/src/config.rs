@@ -24,6 +24,7 @@ pub struct Config {
     pub db_path: String,
     pub app_token: String,
     pub t3_upload_token: Option<String>,
+    pub hermes_upload_token: Option<String>,
     /// LiteLLM key that may only read `GET /model/info` (env LIOS_LITELLM_PRICING_KEY).
     pub litellm_pricing_key: Option<String>,
     pub snapshot_interval: Duration,
@@ -96,15 +97,19 @@ fn parse_ha_instances(
     Ok(instances)
 }
 
-fn validate_t3_token(app_token: &str, token: Option<String>) -> Result<Option<String>, String> {
+fn validate_upload_token(
+    name: &str,
+    app_token: &str,
+    token: Option<String>,
+) -> Result<Option<String>, String> {
     match token {
         None => Ok(None),
         Some(token) => {
             if token.len() < 16 {
-                return Err("LIOS_T3_UPLOAD_TOKEN must be at least 16 characters".to_string());
+                return Err(format!("{name} must be at least 16 characters"));
             }
             if token == app_token {
-                return Err("LIOS_T3_UPLOAD_TOKEN must differ from LIOS_APP_TOKEN".to_string());
+                return Err(format!("{name} must differ from LIOS_APP_TOKEN"));
             }
             Ok(Some(token))
         }
@@ -119,7 +124,9 @@ impl Config {
         if app_token.len() < 16 {
             return Err("LIOS_APP_TOKEN must be at least 16 characters".to_string());
         }
-        let t3_upload_token = validate_t3_token(&app_token, env_nonempty("LIOS_T3_UPLOAD_TOKEN"))?;
+        let upload_token = |name: &str| validate_upload_token(name, &app_token, env_nonempty(name));
+        let t3_upload_token = upload_token("LIOS_T3_UPLOAD_TOKEN")?;
+        let hermes_upload_token = upload_token("LIOS_HERMES_UPLOAD_TOKEN")?;
         let bind = env_nonempty("LIOS_BIND").unwrap_or_else(|| DEFAULT_BIND.to_string());
         let db_path = env_nonempty("LIOS_DB_PATH").unwrap_or_else(|| DEFAULT_DB_PATH.to_string());
         let interval_secs = env_u64("LIOS_SNAPSHOT_INTERVAL_SECS", DEFAULT_INTERVAL_SECS)?;
@@ -198,6 +205,7 @@ impl Config {
                 db_path,
                 app_token,
                 t3_upload_token,
+                hermes_upload_token,
                 litellm_pricing_key: env_nonempty("LIOS_LITELLM_PRICING_KEY"),
                 snapshot_interval: Duration::from_secs(interval_secs),
                 stale_after: Duration::from_secs(stale_after_secs),
@@ -217,11 +225,11 @@ mod tests {
     #[test]
     fn t3_upload_token_is_optional_but_must_be_long_and_distinct() {
         let app = "app-token-0123456789abcdef";
-        assert_eq!(validate_t3_token(app, None).unwrap(), None);
-        assert!(validate_t3_token(app, Some("short".to_string())).is_err());
-        assert!(validate_t3_token(app, Some(app.to_string())).is_err());
+        assert_eq!(validate_upload_token("T", app, None).unwrap(), None);
+        assert!(validate_upload_token("T", app, Some("short".to_string())).is_err());
+        assert!(validate_upload_token("T", app, Some(app.to_string())).is_err());
         assert_eq!(
-            validate_t3_token(app, Some("upload-token-0123456789".to_string())).unwrap(),
+            validate_upload_token("T", app, Some("upload-token-0123456789".to_string())).unwrap(),
             Some("upload-token-0123456789".to_string())
         );
     }

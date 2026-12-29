@@ -7,6 +7,8 @@ final class UsageModel: ObservableObject {
     @Published var errorText: String?
     @Published var t3Usage: T3UsageResponse?
     @Published var t3ErrorText: String?
+    @Published var hermesUsage: T3UsageResponse?
+    @Published var hermesErrorText: String?
     @Published var isLoading = false
     @Published var lastLoadedAt: Date?
 
@@ -23,6 +25,7 @@ final class UsageModel: ObservableObject {
             errorText = error.localizedDescription
         }
         await loadT3Usage()
+        await loadHermesUsage()
     }
 
     /// T3 usage is optional and separate: a failure keeps the last loaded
@@ -36,6 +39,19 @@ final class UsageModel: ObservableObject {
             t3ErrorText = nil
         } catch {
             t3ErrorText = error.localizedDescription
+        }
+    }
+
+    /// Same rules as T3 usage; the response has the same shape.
+    func loadHermesUsage() async {
+        do {
+            hermesUsage = try await client.fetchHermesUsage()
+            hermesErrorText = nil
+        } catch ApiError.server(let code) where code == 404 {
+            hermesUsage = nil
+            hermesErrorText = nil
+        } catch {
+            hermesErrorText = error.localizedDescription
         }
     }
 }
@@ -93,7 +109,15 @@ struct AIUsageView: View {
                 }
 
                 if let t3Usage = model.t3Usage, !(t3Usage.machines ?? []).isEmpty {
-                    T3UsageSection(response: t3Usage, refreshError: model.t3ErrorText)
+                    PushedUsageSection(
+                        title: "T3 usage", response: t3Usage, refreshError: model.t3ErrorText)
+                }
+
+                // Shown without uploads too; a server without Hermes answers 404.
+                if let hermesUsage = model.hermesUsage {
+                    PushedUsageSection(
+                        title: "Hermes usage", response: hermesUsage,
+                        refreshError: model.hermesErrorText)
                 }
             }
             .toolbar(.hidden, for: .navigationBar)

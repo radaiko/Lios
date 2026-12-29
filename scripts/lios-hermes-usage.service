@@ -1,0 +1,10 @@
+[Unit]
+Description=Upload Hermes Agent token usage to Lios
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+EnvironmentFile=%h/.config/lios/hermes-usage.env
+ExecStart=/usr/bin/env python3 %h/.local/bin/lios-hermes-usage.py
