@@ -92,8 +92,21 @@ struct SleepSection: View {
             VStack(alignment: .leading, spacing: 4) {
                 heading("Sleep · \(sleep.nights.count) \(sleep.nights.count == 1 ? "night" : "nights")")
                 if let night = sleep.lastNight {
-                    Text(duration(night.asleepMinutes))
-                        .font(.title2.weight(.bold))
+                    HStack {
+                        Text(duration(night.asleepMinutes))
+                            .font(.title2.weight(.bold))
+                        Spacer()
+                        if let score = night.score {
+                            Text("\(score)")
+                                .font(.title.weight(.bold))
+                                .monospacedDigit()
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 4)
+                                .background(.indigo, in: RoundedRectangle(cornerRadius: 10))
+                                .accessibilityLabel("Sleep score \(score)")
+                        }
+                    }
                     Text(stages(night))
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
@@ -103,13 +116,44 @@ struct SleepSection: View {
                         .foregroundStyle(.secondary)
                 }
                 chart
-                if sleep.usual != nil {
-                    Text("Dotted lines: your usual bedtime and wake-up.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
+                Text(legend)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            ForEach(sleep.nights.reversed()) { night in
+                row(night)
             }
         }
+    }
+
+    private var legend: String {
+        let score = "Above each night: its sleep score, 0 to 100, computed by Lios."
+        return sleep.usual == nil ? score : "\(score) Dotted lines: your usual bedtime and wake-up."
+    }
+
+    private func row(_ night: SleepNight) -> some View {
+        HStack {
+            VStack(alignment: .leading) {
+                Text(dayLabel(night.date))
+                Text("\(clockTime(night.bedOffset)) to \(clockTime(night.wakeOffset)) · \(duration(night.asleepMinutes))")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+            Text(night.score.map(String.init) ?? "—")
+                .font(.headline)
+                .monospacedDigit()
+        }
+        .accessibilityElement(children: .combine)
+    }
+
+    /// "2026-12-29" as "Tue, Dec 29" in the phone's language.
+    private func dayLabel(_ date: String) -> String {
+        guard let day = try? Date(date, strategy: .iso8601.year().month().day()) else { return date }
+        var style = Date.FormatStyle.dateTime.weekday(.abbreviated).month(.abbreviated).day()
+        // The date was read as midnight UTC.
+        style.timeZone = .gmt
+        return day.formatted(style)
     }
 
     private func stages(_ night: SleepNight) -> String {
@@ -132,7 +176,15 @@ struct SleepSection: View {
                 .clipShape(Capsule())
                 .foregroundStyle(.indigo.opacity(night.date == sleep.lastNight?.date ? 1 : 0.45))
                 .accessibilityLabel(night.date)
-                .accessibilityValue("\(duration(night.asleepMinutes)) asleep")
+                .accessibilityValue(
+                    "\(duration(night.asleepMinutes)) asleep"
+                        + (night.score.map { ", sleep score \($0)" } ?? ""))
+                .annotation(position: .top, spacing: 2) {
+                    Text(night.score.map(String.init) ?? "")
+                        .font(.system(size: 10, weight: .semibold))
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                }
             }
             if let usual = sleep.usual {
                 ForEach([usual.bedOffset, usual.wakeOffset], id: \.self) { offset in
@@ -158,7 +210,8 @@ struct SleepSection: View {
         let earliest = sleep.nights.map(\.bedOffset).min() ?? 600
         let latest = sleep.nights.map(\.wakeOffset).max() ?? 1140
         // Whole three hours, so the axis shows round times.
-        return (-((latest + 179) / 180 * 180))...(-(earliest / 180 * 180))
+        // Room above the earliest bedtime for its score.
+        return (-((latest + 179) / 180 * 180))...(-(max(earliest - 90, 0) / 180 * 180))
     }
 }
 

@@ -395,6 +395,37 @@ Apple Health and weight exist only on the phone, so the app uploads them:
   30 days / longer, the last 30 days of daily values, and status `pending`, `ok` or
   `stale`. Missing values are `null`, never 0.
 
+### Sleep score
+
+Apple's Sleep Score has no HealthKit API, so Lios computes its own for every night
+(`sleep.nights[].score`, `sleep.last_night.score`, 0 to 100) from the uploaded asleep
+samples. Each part is scaled from 0 to 1 and weighted:
+
+| Part | Weight | Full marks | Zero |
+|---|---|---|---|
+| Time asleep | 60 | 7 to 9 h | 4 h or less, 13 h or more (linear in between) |
+| Continuity: minutes between falling asleep and waking up that no sample covers | 20 | 10 min or less | 70 min or more |
+| Deep share of the minutes with a stage | 10 | 13 % or more | 0 % |
+| REM share of the minutes with a stage | 10 | 20 % or more | 0 % |
+
+The score is the weighted sum, rounded. A night without any stage sample (core, deep, REM)
+uses time asleep and continuity only, scaled up to 100. Under 3 h asleep, `score` is `null`;
+a night without asleep samples does not exist. "Asleep" means any of the four asleep
+categories: an Apple Watch records stages instead of the unspecified `sleep_asleep`.
+
+Limits of the continuity part: awake samples are not uploaded, so only gaps are seen. A
+second source that reports one unbroken stretch (for example the iPhone next to a Watch)
+hides them. A gap of more than 90 minutes splits a sleep. The longest part per wake-up
+date is kept, so parts ending on different dates (for example 20:00–23:00 and
+01:00–06:00) become two nights.
+
+### What the Health tab shows
+
+Settings → Health has a switch each for weight, sleep and steps, all on by default. They are
+kept on the phone (`UserDefaults`) and only change the display: uploads, the server and the
+Daily tab are unaffected. The server picks the headline from all data, so the app leaves out
+a headline about a hidden section instead of choosing another one.
+
 ## API
 
 HTTPS/JSON, reached over VPN/LAN only, authenticated with a bearer token from the

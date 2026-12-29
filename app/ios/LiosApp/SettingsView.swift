@@ -31,6 +31,9 @@ struct SettingsView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var url = LiosConfig.serverUrl
     @State private var token = LiosConfig.token
+    @AppStorage(HealthVisibility.weightKey) private var showWeight = true
+    @AppStorage(HealthVisibility.sleepKey) private var showSleep = true
+    @AppStorage(HealthVisibility.stepsKey) private var showSteps = true
 
     var body: some View {
         NavigationStack {
@@ -53,6 +56,16 @@ struct SettingsView: View {
                     Text("Server")
                 } footer: {
                     Text("Saved automatically on this device. Use the LAN or VPN address of your Lios server.")
+                }
+
+                Section {
+                    Toggle("Weight", isOn: $showWeight)
+                    Toggle("Sleep", isOn: $showSleep)
+                    Toggle("Steps", isOn: $showSteps)
+                } header: {
+                    Text("Health")
+                } footer: {
+                    Text("What the Health tab shows. Apple Health is read and uploaded as before.")
                 }
 
                 Section {
