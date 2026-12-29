@@ -421,7 +421,7 @@ date is kept, so parts ending on different dates (for example 20:00–23:00 and
 
 ### What the Health tab shows
 
-Settings → Health has a switch each for weight, sleep and steps, all on by default. They are
+The Apple Health connector page (Settings → Connectors) has a switch each for weight, sleep and steps, all on by default. They are
 kept on the phone (`UserDefaults`) and only change the display: uploads, the server and the
 Daily tab are unaffected. The server picks the headline from all data, so the app leaves out
 a headline about a hidden section instead of choosing another one.

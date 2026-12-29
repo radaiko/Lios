@@ -553,9 +553,9 @@ on pull to refresh. Weight follows a HealthKit anchor: the first time all histor
 only new and deleted samples. Steps (hourly totals, already de-duplicated by Health) and
 time asleep are sent for the last 35 days and replace what the server holds for that time.
 
-Settings → Health chooses which of weight, sleep and steps the tab shows (display only, all on
-by default). Each night has a sleep score, shown for last night, in the chart and in a row per
-night.
+Settings → Connectors → Apple Health chooses which of weight, sleep and steps the tab shows
+(display only, all on by default). Each night has a sleep score, shown for last night and in the
+chart.
 
 On top is the one thing worth saying about today: a short or long night, a quiet or active
 day, or a real move in weight, each against your own usual (the last 28 days), not a fixed

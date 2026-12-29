@@ -160,11 +160,11 @@ struct HealthView: View {
         let latest = showWeight ? response.latest : nil
         let nothingUploaded = response.latest == nil && response.sleep == nil && response.steps == nil
         if !showWeight && !showSleep && !showSteps {
-            hint("Everything on this tab is hidden. Turn sections on under Settings → Health (gear on Daily).")
+            hint("Everything on this tab is hidden. Turn sections on under Settings → Connectors → Apple Health (gear on Daily).")
         } else if nothingUploaded {
             hint("Nothing has been uploaded from Apple Health yet. Keep Lios open with the server reachable.")
         } else if sleep == nil && steps == nil && latest == nil {
-            hint("Nothing to show for the sections that are on. Others can be turned on under Settings → Health (gear on Daily).")
+            hint("Nothing to show for the sections that are on. Others can be turned on under Settings → Connectors → Apple Health (gear on Daily).")
         } else {
             if showsHeadline(response, status: status) {
                 HeadlineSection(response: response, status: status)
