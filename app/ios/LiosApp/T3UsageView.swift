@@ -36,21 +36,11 @@ struct PushedUsagePage: View {
     let hermesUsage: T3UsageResponse?
     let t3Error: String?
     let hermesError: String?
+    let isLoading: Bool
     @Binding var period: String
     @Binding var chosenSource: UsageSource?
 
     @State private var showAllModels = false
-
-    private struct ModelRow: Identifiable {
-        let id: String
-        let name: String
-        let caption: String
-        let provider: String
-        let tokens: Int?
-        let costUsd: Double?
-        let unpricedTokens: Int?
-        let estimated: Bool
-    }
 
     private var hasT3Data: Bool {
         !(t3Usage?.machines ?? []).isEmpty
@@ -118,15 +108,15 @@ struct PushedUsagePage: View {
             })
     }
 
-    private var sectionTitle: String {
+    private var sectionTitle: String? {
         if availableSources.count > 1 {
-            return "Usage"
+            return nil
         }
         if let only = availableSources.first {
             return only.sectionTitle
         }
         if t3Usage != nil && hermesUsage != nil {
-            return "Usage"
+            return nil
         }
         if t3Usage != nil {
             return "T3 usage"
@@ -134,7 +124,7 @@ struct PushedUsagePage: View {
         if hermesUsage != nil {
             return "Hermes usage"
         }
-        return "Usage"
+        return nil
     }
 
     private var t3Period: T3UsagePeriod? {
@@ -176,10 +166,10 @@ struct PushedUsagePage: View {
         if t3Usage != nil || hermesUsage != nil {
             Section {
                 if let t3Error {
-                    errorRow("T3", t3Error)
+                    errorRow("T3", t3Error, hasLoaded: t3Usage != nil)
                 }
                 if let hermesError {
-                    errorRow("Hermes", hermesError)
+                    errorRow("Hermes", hermesError, hasLoaded: hermesUsage != nil)
                 }
 
                 if availableSources.isEmpty {
@@ -187,20 +177,22 @@ struct PushedUsagePage: View {
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 } else {
-                    Picker("Period", selection: periodBinding) {
-                        Text("Today").tag("today")
-                        Text("7 days").tag("7_days")
-                        Text("30 days").tag("30_days")
-                    }
-                    .pickerStyle(.segmented)
-
-                    if availableSources.count > 1 {
-                        Picker("Source", selection: sourceBinding) {
-                            ForEach(availableSources) { source in
-                                Text(source.title).tag(source)
-                            }
+                    VStack(alignment: .leading, spacing: 8) {
+                        Picker("Period", selection: periodBinding) {
+                            Text("Today").tag("today")
+                            Text("7 days").tag("7_days")
+                            Text("30 days").tag("30_days")
                         }
                         .pickerStyle(.segmented)
+
+                        if availableSources.count > 1 {
+                            Picker("Source", selection: sourceBinding) {
+                                ForEach(availableSources) { source in
+                                    Text(source.title).tag(source)
+                                }
+                            }
+                            .pickerStyle(.segmented)
+                        }
                     }
 
                     staleMachines
@@ -245,7 +237,9 @@ struct PushedUsagePage: View {
                     }
                 }
             } header: {
-                Text(sectionTitle)
+                if let sectionTitle {
+                    Text(sectionTitle)
+                }
             } footer: {
                 if metric == .cost {
                     Text("≈ marks a LiteLLM estimate.")
@@ -254,6 +248,23 @@ struct PushedUsagePage: View {
             .onChange(of: availableSources) { _, sources in
                 if let chosenSource, !sources.contains(chosenSource) {
                     self.chosenSource = nil
+                }
+            }
+        } else if !isLoading {
+            if t3Error != nil || hermesError != nil {
+                Section {
+                    if let t3Error {
+                        errorRow("T3", t3Error, hasLoaded: false)
+                    }
+                    if let hermesError {
+                        errorRow("Hermes", hermesError, hasLoaded: false)
+                    }
+                }
+            } else {
+                Section {
+                    Text("No usage data.")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
                 }
             }
         }
@@ -294,10 +305,10 @@ struct PushedUsagePage: View {
             valueText = costText(
                 cost: sourcePeriod?.costUsd, unpricedTokens: sourcePeriod?.unpricedTokens)
             let tokens = compactTokens(sourcePeriod?.displayTokens)
-            if let pct = sharePercentCost(
+            if let share = shareLabelCost(
                 value: sourcePeriod?.costUsd, total: totalPeriod?.costUsd)
             {
-                caption = "\(pct)% of cost · \(tokens) tokens"
+                caption = "\(share) of cost · \(tokens) tokens"
             } else {
                 caption = "\(tokens) tokens"
             }
@@ -305,10 +316,10 @@ struct PushedUsagePage: View {
             valueText = compactTokens(sourcePeriod?.displayTokens)
             let cost = costText(
                 cost: sourcePeriod?.costUsd, unpricedTokens: sourcePeriod?.unpricedTokens)
-            if let pct = sharePercentTokens(
+            if let share = shareLabelTokens(
                 value: sourcePeriod?.displayTokens, total: totalPeriod?.displayTokens)
             {
-                caption = "\(pct)% of tokens · \(cost)"
+                caption = "\(share) of tokens · \(cost)"
             } else {
                 caption = cost
             }
@@ -331,7 +342,9 @@ struct PushedUsagePage: View {
         }
     }
 
-    private func modelRow(rank: Int, model: ModelRow, totalPeriod: T3UsagePeriod?) -> some View {
+    private func modelRow(
+        rank: Int, model: T3ModelUsage, totalPeriod: T3UsagePeriod?
+    ) -> some View {
         let share = modelShare(model, totalPeriod: totalPeriod)
         return VStack(alignment: .leading, spacing: 4) {
             HStack(alignment: .center, spacing: 8) {
@@ -340,10 +353,10 @@ struct PushedUsagePage: View {
                     .foregroundStyle(.secondary)
                     .frame(width: 16, alignment: .leading)
                 VStack(alignment: .leading, spacing: 1) {
-                    Text(model.name)
+                    Text(model.model)
                         .font(.subheadline)
                         .lineLimit(1)
-                    Text(model.caption)
+                    Text(modelCaption(model))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
@@ -366,7 +379,7 @@ struct PushedUsagePage: View {
                     ZStack(alignment: .leading) {
                         Capsule().fill(.quaternary)
                         Capsule()
-                            .fill(providerColor(model.provider))
+                            .fill(providerColor(model))
                             .frame(width: max(area.size.width * fraction, fraction > 0 ? 2 : 0))
                     }
                 }
@@ -376,65 +389,11 @@ struct PushedUsagePage: View {
         }
     }
 
-    private var rankedModels: [ModelRow] {
-        switch selectedSource {
-        case .t3:
-            return sortedRows(singleSourceModels(t3Period, sourceName: "T3"))
-        case .hermes:
-            return sortedRows(singleSourceModels(hermesPeriod, sourceName: "Hermes"))
-        case .total:
-            return sortedRows(totalModels())
-        }
+    private var rankedModels: [T3ModelUsage] {
+        sortedModels(selectedPeriod?.models ?? [])
     }
 
-    private func singleSourceModels(_ period: T3UsagePeriod?, sourceName: String) -> [ModelRow] {
-        (period?.models ?? []).map { model in
-            let provider = model.provider
-            let caption = provider.isEmpty ? sourceName : provider
-            return ModelRow(
-                id: "\(provider)/\(model.model)",
-                name: model.model,
-                caption: caption,
-                provider: provider,
-                tokens: model.tokens,
-                costUsd: model.costUsd,
-                unpricedTokens: model.unpricedTokens,
-                estimated: model.costSource == "litellm_estimated")
-        }
-    }
-
-    private func totalModels() -> [ModelRow] {
-        let t3Rows = (t3Period?.models ?? []).map { (source: "T3", model: $0) }
-        let hermesRows = (hermesPeriod?.models ?? []).map { (source: "Hermes", model: $0) }
-        let rows = t3Rows + hermesRows
-        let grouped = Dictionary(grouping: rows) { row -> String in
-            // T3 names a LiteLLM alias "litellm/x", Hermes usually "x".
-            let name = row.model.model
-            return name.hasPrefix("litellm/") ? String(name.dropFirst("litellm/".count)) : name
-        }
-        return grouped.map { name, group in
-            let providers = uniqueStrings(group.map { $0.model.provider })
-            let sources = ["T3", "Hermes"].filter { source in
-                group.contains { $0.source == source }
-            }
-            var captionParts = providers
-            for source in sources where !captionParts.contains(source) {
-                captionParts.append(source)
-            }
-            let caption = captionParts.joined(separator: " · ")
-            return ModelRow(
-                id: name,
-                name: name,
-                caption: caption.isEmpty ? "unknown" : caption,
-                provider: providers.joined(separator: " "),
-                tokens: sumInt(group.map { $0.model.tokens }),
-                costUsd: sumDouble(group.map { $0.model.costUsd }),
-                unpricedTokens: sumInt(group.map { $0.model.unpricedTokens }),
-                estimated: group.contains { $0.model.costSource == "litellm_estimated" })
-        }
-    }
-
-    private func sortedRows(_ models: [ModelRow]) -> [ModelRow] {
+    private func sortedModels(_ models: [T3ModelUsage]) -> [T3ModelUsage] {
         models.sorted { a, b in
             switch metric {
             case .cost:
@@ -452,70 +411,73 @@ struct PushedUsagePage: View {
                 let bv = b.costUsd ?? -1
                 if av != bv { return av > bv }
             }
-            return a.name.localizedCaseInsensitiveCompare(b.name) == .orderedAscending
+            let order = a.model.localizedCaseInsensitiveCompare(b.model)
+            if order != .orderedSame { return order == .orderedAscending }
+            return a.provider.localizedCaseInsensitiveCompare(b.provider) == .orderedAscending
         }
     }
 
-    private func uniqueStrings(_ values: [String]) -> [String] {
-        var seen = Set<String>()
-        var result: [String] = []
-        for value in values where !value.isEmpty {
-            if seen.insert(value).inserted {
-                result.append(value)
-            }
+    private func modelCaption(_ model: T3ModelUsage) -> String {
+        var parts: [String] = []
+        if !model.provider.isEmpty {
+            parts.append(model.provider)
         }
-        return result
-    }
-
-    // Token counts come from the server unbounded: cap them instead of trapping.
-    private func sumInt(_ values: [Int?]) -> Int? {
-        let known = values.compactMap { $0 }
-        guard !known.isEmpty else { return nil }
-        return known.reduce(0) { total, value in
-            let (result, overflow) = total.addingReportingOverflow(value)
-            return overflow ? Int.max : result
+        if model.costSource == "litellm_spend" {
+            parts.append("LiteLLM spend")
         }
+        return parts.isEmpty ? "unknown" : parts.joined(separator: " · ")
     }
 
-    private func sumDouble(_ values: [Double?]) -> Double? {
-        let known = values.compactMap { $0 }.filter { $0.isFinite }
-        return known.isEmpty ? nil : known.reduce(0, +)
-    }
-
-    private func modelValue(_ model: ModelRow) -> String {
+    private func modelValue(_ model: T3ModelUsage) -> String {
         switch metric {
         case .cost:
             let value = costText(cost: model.costUsd, unpricedTokens: model.unpricedTokens)
-            return model.estimated && value != "—" ? "≈ " + value : value
+            return isEstimated(model) && value != "—" ? "≈ " + value : value
         case .tokens:
             return compactTokens(model.tokens)
         }
     }
 
+    private func isEstimated(_ model: T3ModelUsage) -> Bool {
+        model.costSource == "litellm_estimated"
+    }
+
     private func modelShare(
-        _ model: ModelRow, totalPeriod: T3UsagePeriod?
+        _ model: T3ModelUsage, totalPeriod: T3UsagePeriod?
     ) -> (text: String?, fraction: Double?) {
         switch metric {
         case .cost:
-            guard let pct = sharePercentCost(
+            guard let label = shareLabelCost(
                 value: model.costUsd, total: totalPeriod?.costUsd),
                 let fraction = shareFractionCost(
                     value: model.costUsd, total: totalPeriod?.costUsd)
             else { return (nil, nil) }
-            return ("\(pct)%", fraction)
+            return (label, fraction)
         case .tokens:
-            guard let pct = sharePercentTokens(
+            guard let label = shareLabelTokens(
                 value: model.tokens, total: totalPeriod?.displayTokens),
                 let fraction = shareFractionTokens(
                     value: model.tokens, total: totalPeriod?.displayTokens)
             else { return (nil, nil) }
-            return ("\(pct)%", fraction)
+            return (label, fraction)
         }
     }
 
-    private func sharePercentCost(value: Double?, total: Double?) -> Int? {
+    private func shareLabelCost(value: Double?, total: Double?) -> String? {
         guard let value, let total, value.isFinite, total.isFinite, total > 0 else { return nil }
-        return Int((max(value, 0) / total * 100).rounded())
+        return shareLabel(max(value, 0) / total * 100)
+    }
+
+    private func shareLabelTokens(value: Int?, total: Int?) -> String? {
+        guard let value, let total, total > 0 else { return nil }
+        return shareLabel(Double(max(value, 0)) / Double(total) * 100)
+    }
+
+    private func shareLabel(_ percent: Double) -> String {
+        if percent > 0 && Int(percent.rounded()) == 0 {
+            return "<1%"
+        }
+        return "\(Int(percent.rounded()))%"
     }
 
     private func shareFractionCost(value: Double?, total: Double?) -> Double? {
@@ -523,22 +485,19 @@ struct PushedUsagePage: View {
         return min(max(value / total, 0), 1)
     }
 
-    private func sharePercentTokens(value: Int?, total: Int?) -> Int? {
-        guard let value, let total, total > 0 else { return nil }
-        return Int((Double(max(value, 0)) / Double(total) * 100).rounded())
-    }
-
     private func shareFractionTokens(value: Int?, total: Int?) -> Double? {
         guard let value, let total, total > 0 else { return nil }
         return min(max(Double(value) / Double(total), 0), 1)
     }
 
-    private func providerColor(_ provider: String) -> Color {
-        let lowered = provider.lowercased()
-        let anthropic = lowered.contains("anthropic")
-        let openai = lowered.contains("openai")
-        if anthropic && !openai { return .orange }
-        if openai && !anthropic { return .blue }
+    private func providerColor(_ model: T3ModelUsage) -> Color {
+        let combined = "\(model.model) \(model.provider)".lowercased()
+        if combined.contains("claude") || combined.contains("anthropic") {
+            return .orange
+        }
+        if combined.contains("gpt") || combined.contains("codex") || combined.contains("openai") {
+            return .blue
+        }
         return .teal
     }
 
@@ -573,10 +532,12 @@ struct PushedUsagePage: View {
         }
     }
 
-    private func errorRow(_ name: String, _ message: String) -> some View {
+    private func errorRow(_ name: String, _ message: String, hasLoaded: Bool) -> some View {
         VStack(alignment: .leading, spacing: 2) {
             Label(
-                "\(name) is not current — showing the last loaded values.",
+                hasLoaded
+                    ? "\(name) is not current — showing the last loaded values."
+                    : "\(name) is not current.",
                 systemImage: "exclamationmark.triangle.fill"
             )
             .font(.footnote)

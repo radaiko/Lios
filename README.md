@@ -567,10 +567,11 @@ has data when its response has machines. Total is offered only when both T3 and 
 data and were loaded for the same day; with a single source the switcher is hidden and the
 section header names the source. Stale machines are flagged with the machine name and last
 upload time (more than one behind a disclosure); a failed refresh keeps the last loaded values
-with per-source errors in collapsible details. The section is hidden when both responses are
-404; a source that answered with no machines shows "No machine has uploaded yet.", and a
-period with no usage shows an empty state without hiding the switcher. Missing values are
-shown as "—", never 0.
+with per-source errors in collapsible details. When both responses are 404 the pages show the
+per-source errors if any, otherwise "No usage data." (nothing while the first load runs); a
+source that answered with no machines shows "No machine has uploaded yet.", and a period with
+no usage shows an empty state without hiding the switcher. Missing values are shown as "—",
+never 0.
 
 ## License
 

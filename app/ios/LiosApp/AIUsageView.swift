@@ -114,6 +114,7 @@ struct AIUsageView: View {
                             hermesUsage: model.hermesUsage,
                             t3Error: model.t3ErrorText,
                             hermesError: model.hermesErrorText,
+                            isLoading: model.isLoading,
                             period: $usagePeriod,
                             chosenSource: $chosenUsageSource
                         )
@@ -246,6 +247,7 @@ struct SourceSection: View {
                 Button(status == "failed" ? "Reconnect Claude" : "Connect Claude") {
                     showClaudeConnect = true
                 }
+                .buttonStyle(.borderless)
                 .sheet(isPresented: $showClaudeConnect) {
                     ClaudeConnectView(onConnected: onRefresh)
                 }
@@ -255,6 +257,7 @@ struct SourceSection: View {
                 Button("Connect Codex") {
                     showCodexConnect = true
                 }
+                .buttonStyle(.borderless)
                 .sheet(isPresented: $showCodexConnect) {
                     CodexConnectView(onConnected: onRefresh)
                 }
