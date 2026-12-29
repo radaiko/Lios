@@ -27,6 +27,8 @@ pub struct Config {
     pub hermes_upload_token: Option<String>,
     /// LiteLLM key that may only read `GET /model/info` (env LIOS_LITELLM_PRICING_KEY).
     pub litellm_pricing_key: Option<String>,
+    /// Machine name to LiteLLM key hash prefixes, unparsed (env LIOS_LITELLM_SPEND_KEYS).
+    pub litellm_spend_keys: Option<String>,
     pub snapshot_interval: Duration,
     pub stale_after: Duration,
     /// Timezone for server-side day/month boundaries (env LIOS_TZ).
@@ -207,6 +209,7 @@ impl Config {
                 t3_upload_token,
                 hermes_upload_token,
                 litellm_pricing_key: env_nonempty("LIOS_LITELLM_PRICING_KEY"),
+                litellm_spend_keys: env_nonempty("LIOS_LITELLM_SPEND_KEYS"),
                 snapshot_interval: Duration::from_secs(interval_secs),
                 stale_after: Duration::from_secs(stale_after_secs),
                 tz,

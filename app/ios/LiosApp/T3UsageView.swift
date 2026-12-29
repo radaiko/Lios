@@ -101,6 +101,10 @@ struct PushedUsageSection: View {
                                     Text("Estimated from LiteLLM rates")
                                         .font(.caption)
                                         .foregroundStyle(.secondary)
+                                } else if model.costSource == "litellm_spend" {
+                                    Text("LiteLLM spend")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
                                 }
                             }
                             Spacer()
@@ -126,7 +130,7 @@ struct PushedUsageSection: View {
         } header: {
             Text(title)
         } footer: {
-            Text("Estimated at API prices — not a subscription charge. Reasoning tokens are already part of output tokens.")
+            Text("Estimated at API prices — not a subscription charge. Rows marked LiteLLM spend are what LiteLLM charged. Reasoning tokens are already part of output tokens.")
         }
     }
 

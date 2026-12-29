@@ -99,6 +99,7 @@ fn stored_bucket(day: &str, provider: &str, model: &str, tokens: u64, cost: f64)
         cost_usd: cost,
         unpriced_tokens: 0,
         estimated_cost_usd: None,
+        litellm_spend_usd: None,
     }
 }
 
@@ -383,7 +384,15 @@ async fn upload_accepts_max_buckets_with_max_length_names() {
     let day = "2030-01-02";
     let long_name = "m".repeat(200);
     let buckets: Vec<Value> = (0..5000)
-        .map(|_| bucket(day, &long_name, &long_name, 1, 0.0))
+        .map(|i| {
+            bucket(
+                day,
+                &long_name,
+                &format!("{}{i:04}", "m".repeat(196)),
+                1,
+                0.0,
+            )
+        })
         .collect();
     let payload = upload_body("laptop", day, day, buckets);
     let text = payload.to_string();
