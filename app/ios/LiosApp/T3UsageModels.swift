@@ -120,10 +120,20 @@ extension T3UsagePeriod {
     fileprivate static func total(_ parts: [(source: String, period: T3UsagePeriod)])
         -> T3UsagePeriod
     {
-        /// Nil when no source has the value, so that it shows as "—" and not as 0.
-        func sum<N: AdditiveArithmetic>(_ values: [N?]) -> N? {
+        // Nil when no source has the value, so that it shows as "—" and not as 0.
+        func sum(_ values: [Double?]) -> Double? {
             let known = values.compactMap { $0 }
-            return known.isEmpty ? nil : known.reduce(.zero, +)
+            return known.isEmpty ? nil : known.reduce(0, +)
+        }
+        // Token counts come from the server unbounded: cap them instead of trapping.
+        func sum(_ values: [Int?]) -> Int? {
+            let known = values.compactMap { $0 }
+            return known.isEmpty
+                ? nil
+                : known.reduce(0) { total, value in
+                    let (result, overflow) = total.addingReportingOverflow(value)
+                    return overflow ? Int.max : result
+                }
         }
         let periods = parts.map(\.period)
 

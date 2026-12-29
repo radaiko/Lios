@@ -174,6 +174,37 @@ class CollectTests(Base):
             self.assertEqual(done.returncode, 1, done.stdout)
             self.assertIn("cannot", done.stderr)
 
+    def test_a_broken_database_entry_uploads_nothing(self):
+        make_db(self.hermes / "state.db", [row()])
+        profiles = self.hermes / "profiles"
+        profiles.mkdir()
+        gone = self.home / "gone"
+        # A file between the profiles is no profile.
+        (profiles / ".DS_Store").write_text("")
+        self.assertEqual(len(self.payload()["buckets"]), 1)
+
+        for broken, create in (
+            (profiles / "dev" / "state.db", lambda p: p.symlink_to(gone)),
+            (profiles / "dev" / "state.db", lambda p: p.mkdir()),
+            (profiles / "dev", lambda p: p.symlink_to(gone)),
+        ):
+            broken.parent.mkdir(exist_ok=True)
+            if broken.is_dir():
+                broken.rmdir()
+            create(broken)
+            done = self.run_script("--dry-run")
+            self.assertEqual(done.returncode, 1, done.stdout)
+            self.assertIn("cannot access", done.stderr)
+            if broken.is_symlink():
+                broken.unlink()
+            else:
+                broken.rmdir()
+
+        (profiles / ".DS_Store").unlink()
+        profiles.rmdir()
+        profiles.symlink_to(gone)
+        self.assertEqual(self.run_script("--dry-run").returncode, 1)
+
     def test_cost_variants_stay_apart(self):
         make_db(
             self.hermes / "state.db",
@@ -244,7 +275,25 @@ class CollectTests(Base):
 
 
 class UploadTests(Base):
-    def serve(self, status, accept=True, error="nope"):
+    def serve_raw(self, reply):
+        """A server that answers with exactly these bytes."""
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                self.rfile.read(int(self.headers["Content-Length"]))
+                self.wfile.write(reply)
+                self.close_connection = True
+
+            def log_message(self, *args):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return f"http://127.0.0.1:{server.server_port}"
+
+    def serve(self, status, accept=True):
         received = []
 
         class Handler(BaseHTTPRequestHandler):
@@ -252,7 +301,7 @@ class UploadTests(Base):
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 received.append((self.path, self.headers["Authorization"], body))
                 reply = json.dumps(
-                    {"accepted": len(body["buckets"]) if accept else 0, "error": error}
+                    {"accepted": len(body["buckets"]) if accept else 0, "error": "nope"}
                 ).encode()
                 self.send_response(status)
                 self.send_header("Content-Length", str(len(reply)))
@@ -289,15 +338,33 @@ class UploadTests(Base):
             self.assertEqual(done.returncode, 1, status)
             self.assertNotIn(TOKEN, done.stdout + done.stderr)
 
-    def test_the_token_stays_out_of_errors(self):
+    def test_nothing_the_server_sends_is_printed(self):
         make_db(self.hermes / "state.db", [row()])
-        url, _ = self.serve(401, error=f"bad header: Bearer {TOKEN}")
-        done = self.run_script(LIOS_URL=url, LIOS_HERMES_UPLOAD_TOKEN=TOKEN)
-        self.assertEqual(done.returncode, 1)
-        self.assertNotIn(TOKEN, done.stderr)
+        header = f"Bearer {TOKEN}"
+        encoded = "".join(f"%{ord(ch):02x}" for ch in header)
+        escaped = "".join(f"\\u{ord(ch):04x}" for ch in header)
+        replies = [
+            f'HTTP/1.1 401 No\r\n\r\n{{"error": "{header}"}}',
+            f"HTTP/1.1 401 No\r\n\r\n{encoded}",
+            f'HTTP/1.1 500 No\r\n\r\n{{"error": "{escaped}"}}',
+            f'HTTP/1.1 200 OK\r\n\r\n{{"accepted": "{header}"}}',
+            f"{header}\r\n\r\n",
+            f"HTTP/1.1 {header}\r\n\r\n",
+        ]
+        for reply in replies:
+            url = self.serve_raw(reply.encode())
+            done = self.run_script(LIOS_URL=url, LIOS_HERMES_UPLOAD_TOKEN=TOKEN)
+            self.assertEqual(done.returncode, 1, reply)
+            for secret in (TOKEN, encoded[21:], escaped[42:], "Traceback"):
+                self.assertNotIn(secret, done.stdout + done.stderr, reply)
+
+    def test_a_token_over_two_lines_is_refused_unprinted(self):
+        make_db(self.hermes / "state.db", [row()])
         two_lines = self.home / "token"
         two_lines.write_text(f"{TOKEN}\n{TOKEN}\n")
-        done = self.run_script(LIOS_URL=url, LIOS_HERMES_UPLOAD_TOKEN_FILE=str(two_lines))
+        done = self.run_script(
+            LIOS_URL="http://127.0.0.1:9", LIOS_HERMES_UPLOAD_TOKEN_FILE=str(two_lines)
+        )
         self.assertEqual(done.returncode, 1)
         self.assertNotIn(TOKEN, done.stderr)
 

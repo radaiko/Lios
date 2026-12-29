@@ -12,6 +12,7 @@ covers the last 30 days, so that the day a row moved away from is replaced too.
 """
 
 import argparse
+import http.client
 import json
 import math
 import os
@@ -62,25 +63,47 @@ def warn(message):
     print(f"lios-hermes-usage: warning: {message}", file=sys.stderr)
 
 
-def is_file(path):
-    """Like Path.is_file, but an unreadable path is an error and not "no file"."""
+def access_error(path, reason):
+    # A partial upload would erase the days of what was left out.
+    return CollectorError(f"cannot access {path}: {reason}")
+
+
+def look_up(path):
+    """stat() of `path`, or None only when nothing is there, not even a broken link."""
     try:
-        return stat.S_ISREG(os.stat(path).st_mode)
+        os.lstat(path)
     except (FileNotFoundError, NotADirectoryError):
-        return False
+        return None
     except OSError as e:
-        # A partial upload would erase this profile's days.
-        raise CollectorError(f"cannot access {path}: {e.strerror}") from None
+        raise access_error(path, e.strerror) from None
+    try:
+        return os.stat(path)
+    except OSError as e:
+        raise access_error(path, e.strerror) from None
+
+
+def is_database(path):
+    found = look_up(path)
+    if found is None:
+        return False
+    if not stat.S_ISREG(found.st_mode):
+        raise access_error(path, "not a file")
+    return True
 
 
 def profile_names(home):
-    try:
-        with os.scandir(home / "profiles") as entries:
-            return sorted(entry.name for entry in entries)
-    except FileNotFoundError:
+    profiles = home / "profiles"
+    if look_up(profiles) is None:
         return []
+    try:
+        with os.scandir(profiles) as entries:
+            names = sorted(entry.name for entry in entries)
     except OSError as e:
         raise CollectorError(f"cannot list Hermes profiles: {e.strerror}") from None
+    for name in names:
+        # A broken link to a profile would otherwise look like one without a database.
+        look_up(profiles / name)
+    return names
 
 
 def discover(home, wanted):
@@ -90,7 +113,7 @@ def discover(home, wanted):
     found = {
         name: path
         for name, path in candidates
-        if (not wanted or name in wanted) and is_file(path)
+        if (not wanted or name in wanted) and is_database(path)
     }
     missing = sorted(set(wanted) - set(found))
     if missing:
@@ -302,29 +325,15 @@ def send_payload(payload, url, token):
             status = response.status
             raw = response.read()
     except urllib.error.HTTPError as e:
-        detail = ""
-        try:
-            text = e.read().decode("utf-8", "replace").strip()
-            # A proxy or debug server may echo the request headers.
-            text = text.replace(token, "[token]")
-            if text:
-                try:
-                    parsed = json.loads(text)
-                    if isinstance(parsed, dict) and isinstance(parsed.get("error"), str):
-                        detail = f": {parsed['error'].replace(token, '[token]')[:200]}"
-                    else:
-                        detail = f": {text[:200]}"
-                except json.JSONDecodeError:
-                    detail = f": {text[:200]}"
-        except OSError:
-            pass
-        finally:
-            e.close()
-        raise CollectorError(f"upload failed: HTTP {e.code}{detail}") from None
+        e.close()
+        raise CollectorError(f"upload failed: HTTP {e.code}") from None
     except urllib.error.URLError as e:
-        raise CollectorError(f"upload failed: {e.reason}") from None
+        reason = getattr(e.reason, "strerror", None) or type(e.reason).__name__
+        raise CollectorError(f"upload failed: {reason}") from None
     except OSError as e:
-        raise CollectorError(f"upload failed: {e.strerror or e}") from None
+        raise CollectorError(f"upload failed: {e.strerror or type(e).__name__}") from None
+    except (http.client.HTTPException, ValueError) as e:
+        raise CollectorError(f"upload failed: {type(e).__name__}") from None
     if status != 200:
         raise CollectorError(f"upload failed: HTTP {status}")
     try:
@@ -340,7 +349,7 @@ def send_payload(payload, url, token):
         or accepted != expected
     ):
         raise CollectorError(
-            f"upload failed: server accepted {accepted!r} of {expected} bucket(s)"
+            f"upload failed: the server did not accept all {expected} bucket(s)"
         )
 
 
