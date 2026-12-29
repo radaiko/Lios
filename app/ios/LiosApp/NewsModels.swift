@@ -95,7 +95,7 @@ final class NewsModel: ObservableObject {
 
     private let client = ApiClient()
     /// Items marked seen here, so a load that started earlier cannot make them unread.
-    private var markedSeen: Set<Int> = []
+    private var markedSeen: Set<String> = []
 
     func load() async {
         let all = showAll
@@ -103,7 +103,7 @@ final class NewsModel: ObservableObject {
             var loaded = try await client.fetchNews(all: all)
             // The filter may have been switched while this was on its way.
             guard all == showAll else { return }
-            for index in loaded.items.indices where markedSeen.contains(loaded.items[index].id) {
+            for index in loaded.items.indices where markedSeen.contains(loaded.items[index].url) {
                 loaded.items[index].seen = true
             }
             response = loaded
@@ -119,12 +119,12 @@ final class NewsModel: ObservableObject {
             if response?.items[index].seen == true { return }
             response?.items[index].seen = true
         }
-        markedSeen.insert(item.id)
+        markedSeen.insert(item.url)
+        actionErrorText = nil
         do {
             try await client.markNewsSeen(item.id)
-            actionErrorText = nil
         } catch {
-            markedSeen.remove(item.id)
+            markedSeen.remove(item.url)
             if let index = response?.items.firstIndex(where: { $0.id == item.id }) {
                 response?.items[index].seen = false
             }
@@ -132,10 +132,14 @@ final class NewsModel: ObservableObject {
         }
     }
 
+    func refresh() async {
+        actionErrorText = nil
+        await load()
+    }
+
     func rerank() async {
         do {
             try await client.rerankNews()
-            actionErrorText = nil
             await load()
         } catch {
             errorText = error.localizedDescription

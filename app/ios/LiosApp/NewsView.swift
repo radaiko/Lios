@@ -21,7 +21,7 @@ struct NewsView: View {
                 }
             }
             .navigationTitle("News")
-            .refreshable { await model.load() }
+            .refreshable { await model.refresh() }
         }
         .onAppear {
             visible = true
