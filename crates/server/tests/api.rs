@@ -1795,4 +1795,35 @@ async fn health_takes_steps_and_sleep_and_replaces_a_window() {
     .await;
     assert!(body["steps"].is_object());
     assert!(body["headline"].is_string());
+    // Half an hour of sleep is too short to score.
+    let night = &body["sleep"]["nights"][0];
+    assert_eq!(night["asleep_minutes"], 30);
+    assert!(night.as_object().unwrap().contains_key("score"));
+    assert!(night["score"].is_null());
+}
+
+#[test]
+fn health_latest_scores_every_night_and_last_night() {
+    let store = Store::open_in_memory().unwrap();
+    let now: chrono::DateTime<Utc> = "2026-03-20T12:00:00Z".parse().unwrap();
+    let night = |id: &str, start: &str, minutes: f64| NewHealthMeasurement {
+        client_id: id.to_string(),
+        metric: "sleep_asleep".to_string(),
+        value: minutes,
+        unit: "min".to_string(),
+        measured_at: start.parse().unwrap(),
+    };
+    store
+        .upsert_health_measurements(
+            health::HEALTH_KIND,
+            &[
+                night("a", "2026-03-18T23:00:00Z", 480.0),
+                night("b", "2026-03-19T23:00:00Z", 330.0),
+            ],
+        )
+        .unwrap();
+    let body = health::build_latest(&store, now, Duration::from_secs(1800), Tz::UTC).unwrap();
+    assert_eq!(body["sleep"]["nights"][0]["score"], 100);
+    assert_eq!(body["sleep"]["nights"][1]["score"], 63);
+    assert_eq!(body["sleep"]["last_night"]["score"], 63);
 }

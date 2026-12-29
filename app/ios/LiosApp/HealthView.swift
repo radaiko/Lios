@@ -13,6 +13,9 @@ func healthFormatWeight(_ value: Double) -> String {
 struct HealthView: View {
     @ObservedObject var model: HealthModel
     @State private var clock = Date()
+    @AppStorage(HealthVisibility.weightKey) private var showWeight = true
+    @AppStorage(HealthVisibility.sleepKey) private var showSleep = true
+    @AppStorage(HealthVisibility.stepsKey) private var showSteps = true
 
     var body: some View {
         NavigationStack {
@@ -106,7 +109,7 @@ struct HealthView: View {
                 }
             }
         case .noData:
-            if model.response?.sleep == nil && model.response?.steps == nil && model.response?.latest == nil {
+            if showWeight && model.response?.sleep == nil && model.response?.steps == nil && model.response?.latest == nil {
             Section {
                 Label(
                     "No weight data read from Apple Health. Access may be denied or no weight is recorded in Health.",
@@ -149,23 +152,48 @@ struct HealthView: View {
     @ViewBuilder
     private func serverSections(_ response: HealthResponse) -> some View {
         let status = model.effectiveStatus(response, at: clock)
-        let empty = response.latest == nil && response.sleep == nil && response.steps == nil
-        if empty {
-            Section {
-                Text("Nothing has been uploaded from Apple Health yet. Keep Lios open with the server reachable.")
-                    .foregroundStyle(.secondary)
-            }
+        let sleep = showSleep ? response.sleep : nil
+        let steps = showSteps ? response.steps : nil
+        let latest = showWeight ? response.latest : nil
+        let nothingUploaded = response.latest == nil && response.sleep == nil && response.steps == nil
+        if !showWeight && !showSleep && !showSteps {
+            hint("Everything on this tab is hidden. Turn sections on under Settings → Health (gear on Daily).")
+        } else if nothingUploaded {
+            hint("Nothing has been uploaded from Apple Health yet. Keep Lios open with the server reachable.")
+        } else if sleep == nil && steps == nil && latest == nil {
+            hint("Nothing to show for the sections that are on. Others can be turned on under Settings → Health (gear on Daily).")
         } else {
-            HeadlineSection(response: response, status: status)
-            if let sleep = response.sleep {
+            if showsHeadline(response, status: status) {
+                HeadlineSection(response: response, status: status)
+            }
+            if let sleep {
                 SleepSection(sleep: sleep)
             }
-            if let steps = response.steps {
+            if let steps {
                 StepsSection(steps: steps)
             }
-            if let latest = response.latest {
+            if let latest {
                 WeightSection(latest: latest, trend: response.weightTrend, points: response.trend)
             }
+        }
+    }
+
+    private func hint(_ text: String) -> some View {
+        Section {
+            Text(text)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    /// The server picks the headline from everything; one about a hidden section is left out.
+    private func showsHeadline(_ response: HealthResponse, status: String) -> Bool {
+        guard status == "ok" else { return true }
+        switch response.headline {
+        case "short_night", "long_night": return showSleep
+        case "quiet_day", "active_day": return showSteps
+        case "weight_down", "weight_up": return showWeight
+        case nil: return false
+        default: return true
         }
     }
 

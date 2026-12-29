@@ -16,6 +16,8 @@ const MIN_USUAL_DAYS: usize = 7;
 /// Sleep samples closer together than this belong to one sleep.
 const SLEEP_GAP_MINUTES: i64 = 90;
 const CHART_NIGHTS: usize = 14;
+/// Less time asleep than this gets no score.
+const MIN_SCORED_MINUTES: i64 = 180;
 
 pub const STEPS_METRIC: &str = "steps";
 pub const SLEEP_METRICS: [&str; 4] = ["sleep_asleep", "sleep_core", "sleep_deep", "sleep_rem"];
@@ -30,6 +32,8 @@ pub struct Night {
     pub asleep_minutes: i64,
     pub deep_minutes: Option<i64>,
     pub rem_minutes: Option<i64>,
+    /// 0 to 100, computed by Lios; `None` for a night too short to judge.
+    pub score: Option<u8>,
 }
 
 #[derive(Debug, Serialize)]
@@ -115,6 +119,30 @@ fn union_minutes(mut intervals: Vec<(DateTime<Utc>, DateTime<Utc>)>) -> i64 {
     total.num_minutes()
 }
 
+/// Lios's own sleep score (docs/design.md, "Sleep score"). Each part is 0 to 1:
+/// time asleep (weight 60): 0 at 4 h, full from 7 to 9 h, 0 again at 13 h;
+/// continuity (20): full up to 10 min of gaps, 0 from 70 min;
+/// deep and REM (10 each): full from 13 % and 20 % of the minutes with a stage.
+/// Without stage data the first two are scaled up to 100.
+/// `stages` are `(staged, deep, rem)` minutes.
+fn score(asleep: i64, gaps: i64, stages: Option<(i64, i64, i64)>) -> Option<u8> {
+    if asleep < MIN_SCORED_MINUTES {
+        return None;
+    }
+    let part = |value: f64| value.clamp(0.0, 1.0);
+    let minutes = asleep as f64;
+    let duration = part((minutes - 240.0) / 180.0).min(part((780.0 - minutes) / 240.0));
+    let continuity = part((70.0 - gaps as f64) / 60.0);
+    let mut points = 60.0 * duration + 20.0 * continuity;
+    let mut of = 80.0;
+    if let Some((staged, deep, rem)) = stages.filter(|s| s.0 > 0) {
+        points += 10.0 * part(deep as f64 / staged as f64 / 0.13);
+        points += 10.0 * part(rem as f64 / staged as f64 / 0.20);
+        of += 20.0;
+    }
+    Some((100.0 * points / of).round() as u8)
+}
+
 type Sample<'a> = (DateTime<Utc>, DateTime<Utc>, &'a str);
 
 /// One night per wake-up date: the longest sleep whose middle is at night, so that
@@ -146,22 +174,30 @@ pub(crate) fn nights(samples: &[HealthMeasurement], tz: Tz) -> Vec<Night> {
             continue;
         }
         let date = end.with_timezone(&tz).date_naive();
-        let minutes_of = |metric: Option<&str>| {
+        let minutes_of = |metrics: &[&str]| {
             union_minutes(
                 parts
                     .iter()
-                    .filter(|p| metric.is_none_or(|m| p.2 == m))
+                    .filter(|p| metrics.contains(&p.2))
                     .map(|p| (p.0, p.1))
                     .collect(),
             )
         };
+        let asleep = minutes_of(&SLEEP_METRICS);
+        let deep = minutes_of(&["sleep_deep"]);
+        let rem = minutes_of(&["sleep_rem"]);
+        let staged = minutes_of(&["sleep_core", "sleep_deep", "sleep_rem"]);
+        // Time between falling asleep and waking up that no sample covers. Awake
+        // samples are not uploaded, so this is all there is to see of interruptions.
+        let gaps = (end - start).num_minutes() - asleep;
         let night = Night {
             date,
             bed_offset: offset(start, date, tz),
             wake_offset: offset(end, date, tz),
-            asleep_minutes: minutes_of(None),
-            deep_minutes: Some(minutes_of(Some("sleep_deep"))).filter(|m| *m > 0),
-            rem_minutes: Some(minutes_of(Some("sleep_rem"))).filter(|m| *m > 0),
+            asleep_minutes: asleep,
+            deep_minutes: Some(deep).filter(|m| *m > 0),
+            rem_minutes: Some(rem).filter(|m| *m > 0),
+            score: score(asleep, gaps, Some((staged, deep, rem))),
         };
         if per_date
             .get(&date)
@@ -392,6 +428,9 @@ mod tests {
         let usual = result.usual.as_ref().unwrap();
         assert_eq!((usual.bed_offset, usual.asleep_minutes), (660, 480));
         assert_eq!(result.last_night.as_ref().unwrap().asleep_minutes, 330);
+        assert_eq!(result.last_night.as_ref().unwrap().score, Some(63));
+        assert_eq!(result.nights.last().unwrap().score, Some(63));
+        assert_eq!(result.nights[0].score, Some(100));
         assert_eq!(
             headline(Some(&result), None, None),
             Some(Headline::ShortNight)
@@ -410,6 +449,53 @@ mod tests {
         assert_eq!(result.nights[0].asleep_minutes, 420);
         assert_eq!(result.nights[0].deep_minutes, Some(60));
         assert!(result.usual.is_none());
+    }
+
+    /// A night of consecutive `(metric, minutes)` blocks, a metric of "" being a gap.
+    fn scored(blocks: &[(&str, i64)]) -> Option<u8> {
+        let mut start = at("2026-03-19T22:00:00Z");
+        let mut samples = Vec::new();
+        for &(metric, minutes) in blocks {
+            if !metric.is_empty() {
+                samples.push(sample(metric, start, minutes as f64));
+            }
+            start += Duration::minutes(minutes);
+        }
+        nights(&samples, Tz::UTC)[0].score
+    }
+
+    #[test]
+    fn scores_the_length_of_a_night() {
+        let of = |minutes| scored(&[("sleep_asleep", minutes)]);
+        assert_eq!(of(179), None);
+        assert_eq!(of(180), Some(25)); // continuity alone
+        assert_eq!(of(240), Some(25));
+        assert_eq!(of(330), Some(63));
+        assert_eq!(of(420), Some(100));
+        assert_eq!(of(540), Some(100));
+        assert_eq!(of(660), Some(63));
+        assert_eq!(of(780), Some(25));
+    }
+
+    #[test]
+    fn scores_deep_and_rem_shares_when_there_are_stages() {
+        let full = [("sleep_core", 320), ("sleep_deep", 60), ("sleep_rem", 100)];
+        assert_eq!(scored(&full), Some(100));
+        assert_eq!(scored(&[("sleep_core", 380), ("sleep_rem", 100)]), Some(90));
+        assert_eq!(scored(&[("sleep_core", 420), ("sleep_deep", 60)]), Some(90));
+        assert_eq!(scored(&[("sleep_core", 480)]), Some(80));
+        // Half the deep share that counts as full.
+        let little = [("sleep_core", 334), ("sleep_deep", 26), ("sleep_rem", 40)];
+        assert_eq!(scored(&little), Some(83));
+    }
+
+    #[test]
+    fn scores_gaps_within_a_night() {
+        let broken = |gap| scored(&[("sleep_asleep", 240), ("", gap), ("sleep_asleep", 240)]);
+        assert_eq!(broken(10), Some(100));
+        assert_eq!(broken(40), Some(88));
+        assert_eq!(broken(70), Some(75));
+        assert_eq!(broken(90), Some(75));
     }
 
     #[test]

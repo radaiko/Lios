@@ -135,7 +135,9 @@ Endpoints (all except `/healthz` require `Authorization: Bearer <LIOS_...>`):
   there is no baseline), the latest weight per day for the last 30 days (`trend`), and a
   `status`: `pending` (nothing uploaded yet), `ok` (last upload within the stale
   window) or `stale` (last upload older than the stale window). Missing values stay
-  `null`; the API never reports a missing measurement as 0.
+  `null`; the API never reports a missing measurement as 0. Each entry of `sleep.nights` and
+  `sleep.last_night` has a `score` (0 to 100, `null` under 3 h asleep), computed by Lios as
+  described in [docs/design.md](docs/design.md#sleep-score).
 
 - `GET /v1/recap?period=month|year&value=2026-12|2026` — how a month or year was, computed from
   the stored history (bearer token like the rest): `money`, `health`, `car` and `activity`
@@ -526,6 +528,10 @@ read-only; the `com.apple.developer.healthkit` entitlement and
 on pull to refresh. Weight follows a HealthKit anchor: the first time all history, later
 only new and deleted samples. Steps (hourly totals, already de-duplicated by Health) and
 time asleep are sent for the last 35 days and replace what the server holds for that time.
+
+Settings → Health chooses which of weight, sleep and steps the tab shows (display only, all on
+by default). Each night has a sleep score, shown for last night, in the chart and in a row per
+night.
 
 On top is the one thing worth saying about today: a short or long night, a quiet or active
 day, or a real move in weight, each against your own usual (the last 28 days), not a fixed

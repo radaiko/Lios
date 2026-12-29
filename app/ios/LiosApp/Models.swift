@@ -296,6 +296,8 @@ struct SleepNight: Decodable, Identifiable {
     let asleepMinutes: Int
     let deepMinutes: Int?
     let remMinutes: Int?
+    /// 0 to 100; nil for a night too short to score, or from an older server.
+    let score: Int?
 
     var id: String { date }
 
@@ -306,6 +308,7 @@ struct SleepNight: Decodable, Identifiable {
         case asleepMinutes = "asleep_minutes"
         case deepMinutes = "deep_minutes"
         case remMinutes = "rem_minutes"
+        case score
     }
 }
 
@@ -371,6 +374,13 @@ struct HealthTrendPoint: Decodable, Identifiable {
         case smoothed
         case measuredAt = "measured_at"
     }
+}
+
+/// Which parts of the Health tab are shown (Settings). Display only, uploads are not affected.
+enum HealthVisibility {
+    static let weightKey = "lios.health.showWeight"
+    static let sleepKey = "lios.health.showSleep"
+    static let stepsKey = "lios.health.showSteps"
 }
 
 struct HealthResponse: Decodable {
