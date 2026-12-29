@@ -13,51 +13,116 @@ private func dayTime(_ date: Date) -> String {
     date.formatted(.dateTime.weekday(.abbreviated).hour().minute())
 }
 
-/// Claude and Codex together: what to use, both weeks in one graph, and the sessions.
+private func countdownText(_ date: Date, from now: Date) -> String {
+    let seconds = Int(date.timeIntervalSince(now))
+    guard seconds > 0 else { return "now" }
+    let days = seconds / 86_400
+    let hours = (seconds % 86_400) / 3_600
+    let minutes = (seconds % 3_600) / 60
+    if days > 0 {
+        return hours > 0 ? "\(days)d \(hours)h" : "\(days)d"
+    }
+    if hours > 0 {
+        return minutes > 0 ? "\(hours)h \(minutes)m" : "\(hours)h"
+    }
+    return "\(max(minutes, 1))m"
+}
+
+/// Claude and Codex together: advice, each provider's limits, and the week trend.
 struct OverviewSections: View {
     let overview: Overview
     /// Status per provider as the app sees it (a failed refresh makes "ok" stale).
     let statuses: [String: String]
+    let now: Date
+
+    private struct LimitItem: Identifiable {
+        let id: String
+        let title: String
+        let limit: Limit
+    }
 
     var body: some View {
         if !overview.providers.isEmpty {
-            Section {
-                if sentence != nil || budget != nil {
-                    VStack(alignment: .leading, spacing: 6) {
+            if sentence != nil || budget != nil {
+                Section {
+                    VStack(alignment: .leading, spacing: 4) {
                         if let sentence {
                             Text(sentence)
+                                .font(.footnote)
                         }
                         if let budget {
                             Text(budget)
-                                .font(.subheadline)
+                                .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
                     }
-                }
-                if overview.providers.contains(where: { $0.week?.elapsed != nil }) {
-                    WeekChart(providers: overview.providers, statuses: statuses)
-                    Text(resets)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
                 }
             }
 
-            let limits = overview.providers.flatMap { provider -> [(OverviewProvider, Limit, String, String)] in
-                let session = provider.session.map { [(provider, $0, "session", "\(provider.provider) session")] } ?? []
-                return session + provider.extra.map { (provider, $0, $0.label, "\(provider.provider) \($0.label)") }
+            ForEach(overview.providers) { provider in
+                providerSection(provider)
             }
-            if !limits.isEmpty {
+
+            if hasWeekTrend {
                 Section {
-                    ForEach(limits, id: \.3) { provider, limit, name, _ in
-                        LimitRow(
-                            title: "\(displayName(provider.provider)) \(name)",
-                            limit: limit,
-                            dimmed: statuses[provider.provider] != "ok"
-                        )
+                    DisclosureGroup("Week trend") {
+                        VStack(alignment: .leading, spacing: 4) {
+                            if hasChart {
+                                WeekChart(providers: overview.providers, statuses: statuses)
+                            }
+                            if let resets {
+                                Text(resets)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
                     }
+                    .font(.footnote.weight(.medium))
+                    .listRowInsets(EdgeInsets(top: 5, leading: 16, bottom: 5, trailing: 16))
                 }
             }
         }
+    }
+
+    @ViewBuilder
+    private func providerSection(_ provider: OverviewProvider) -> some View {
+        let items = windows(for: provider)
+        if !items.isEmpty {
+            Section {
+                ForEach(items) { item in
+                    LimitRow(
+                        title: item.title,
+                        limit: item.limit,
+                        provider: provider.provider,
+                        dimmed: statuses[provider.provider] != "ok",
+                        now: now
+                    )
+                    .listRowInsets(EdgeInsets(top: 5, leading: 16, bottom: 5, trailing: 16))
+                }
+            } header: {
+                Text(displayName(provider.provider))
+            }
+        }
+    }
+
+    private func windows(for provider: OverviewProvider) -> [LimitItem] {
+        var items: [LimitItem] = []
+        if let session = provider.session {
+            items.append(
+                LimitItem(
+                    id: "\(provider.provider)-session", title: "Session", limit: session))
+        }
+        if let week = provider.week {
+            items.append(
+                LimitItem(id: "\(provider.provider)-week", title: "Weekly", limit: week))
+        }
+        for (index, extra) in provider.extra.enumerated() {
+            items.append(
+                LimitItem(
+                    id: "\(provider.provider)-extra-\(index)", title: extra.label, limit: extra))
+        }
+        return items
     }
 
     /// Advice only when everything it rests on is still current.
@@ -114,11 +179,19 @@ struct OverviewSections: View {
         return lines.isEmpty ? nil : lines.joined(separator: " ")
     }
 
-    private var resets: String {
+    private var hasChart: Bool {
+        overview.providers.contains { $0.week?.elapsed != nil }
+    }
+
+    private var hasWeekTrend: Bool {
+        hasChart || resets != nil
+    }
+
+    private var resets: String? {
         let parts = overview.providers.compactMap { provider in
             provider.week?.resetsAt.map { "\(displayName(provider.provider)) \(dayTime($0))" }
         }
-        return "Week resets: " + parts.joined(separator: " · ")
+        return parts.isEmpty ? nil : "Week resets: " + parts.joined(separator: " · ")
     }
 }
 
@@ -193,8 +266,8 @@ struct WeekChart: View {
             }
         }
         .chartLegend(.hidden)
-        .frame(height: 200)
-        .padding(.vertical, 8)
+        .frame(height: 125)
+        .padding(.vertical, 2)
     }
 
     /// The stored readings, ending at the current value. Nothing is made up for
@@ -210,48 +283,99 @@ struct WeekChart: View {
     }
 }
 
-/// One short limit: a verdict, and a bar with a mark for the share of time gone.
+/// One window: remaining percentage, verdict, bar to the remaining share, time marker and countdown.
 struct LimitRow: View {
     let title: String
     let limit: Limit
+    let provider: String
     let dimmed: Bool
+    let now: Date
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(alignment: .firstTextBaseline) {
-                Text(title)
-                Spacer()
-                Text(verdict)
-                    .font(.title3.weight(.semibold))
-                    .foregroundStyle(dimmed ? .secondary : tint)
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(title)
+                        .font(.subheadline.weight(.medium))
+                    verdictLine
+                }
+                Spacer(minLength: 0)
+                Text(remainingText)
+                    .font(.title2.weight(.semibold))
+                    .monospacedDigit()
+                    .foregroundStyle(inactive ? .secondary : .primary)
             }
-            GeometryReader { area in
-                ZStack(alignment: .leading) {
-                    Capsule().fill(.quaternary)
-                    Capsule()
-                        .fill(dimmed ? .gray : tint)
-                        .frame(width: area.size.width * min(max(limit.usedPercent, 0), 100) / 100)
-                    if let elapsed = limit.elapsed {
-                        Rectangle()
-                            .fill(.primary)
-                            .frame(width: 2, height: 16)
-                            .offset(x: (area.size.width - 2) * elapsed)
+            HStack(alignment: .center, spacing: 8) {
+                GeometryReader { area in
+                    ZStack(alignment: .leading) {
+                        Capsule().fill(.quaternary)
+                        Capsule()
+                            .fill(inactive ? .gray : color(provider))
+                            .frame(width: area.size.width * remainingShare)
+                        if let elapsed = limit.elapsed {
+                            Rectangle()
+                                .fill(.primary)
+                                .frame(width: 2, height: 12)
+                                .offset(
+                                    x: (area.size.width - 2)
+                                        * (1 - min(max(elapsed, 0), 1))
+                                )
+                        }
                     }
                 }
-            }
-            .frame(height: 8)
-            .padding(.vertical, 4)
-            HStack {
-                Text("\(Int(limit.usedPercent.rounded()))% used")
-                Spacer()
-                if let resetsAt = limit.resetsAt {
-                    Text("resets \(dayTime(resetsAt))")
+                .frame(height: 12)
+                if let resetsAt = limit.resetsAt, resetsAt > now {
+                    Text(countdownText(resetsAt, from: now))
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(.quaternary, in: Capsule())
                 }
             }
-            .font(.caption)
-            .foregroundStyle(.secondary)
         }
         .accessibilityElement(children: .combine)
+    }
+
+    @ViewBuilder
+    private var verdictLine: some View {
+        if resetPassed, let resetsAt = limit.resetsAt {
+            Text("reset passed \(dayTime(resetsAt)) · not current")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        } else {
+            HStack(alignment: .firstTextBaseline, spacing: 4) {
+                Text(verdict)
+                    .font(.caption)
+                    .foregroundStyle(inactive ? .secondary : tint)
+                if let resetsAt = limit.resetsAt {
+                    Text("· resets \(dayTime(resetsAt))")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
+
+    private var resetPassed: Bool {
+        guard let resetsAt = limit.resetsAt else { return false }
+        return resetsAt <= now
+    }
+
+    private var inactive: Bool {
+        dimmed || resetPassed
+    }
+
+    private var remainingPercent: Double {
+        min(max(100 - limit.usedPercent, 0), 100)
+    }
+
+    private var remainingShare: Double {
+        remainingPercent / 100
+    }
+
+    private var remainingText: String {
+        "\(Int(remainingPercent.rounded()))% left"
     }
 
     private var verdict: String {

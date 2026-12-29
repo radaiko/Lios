@@ -56,91 +56,143 @@ final class UsageModel: ObservableObject {
     }
 }
 
+enum AIUsagePage: String, CaseIterable, Identifiable {
+    case limits
+    case cost
+    case tokens
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .limits: return "Limits"
+        case .cost: return "Cost"
+        case .tokens: return "Tokens"
+        }
+    }
+}
+
 struct AIUsageView: View {
     @StateObject private var model = UsageModel()
     @State private var clock = Date()
+    @State private var page: AIUsagePage = .limits
+    @State private var usagePeriod = "today"
+    @State private var chosenUsageSource: UsageSource?
 
     var body: some View {
         NavigationStack {
-            List {
-                if let errorText = model.errorText {
-                    Section {
-                        Label {
-                            Text("Could not refresh: \(errorText)")
-                        } icon: {
-                            Image(systemName: "exclamationmark.triangle.fill")
-                        }
-                        .foregroundStyle(.orange)
+            VStack(spacing: 0) {
+                Picker("Page", selection: $page) {
+                    ForEach(AIUsagePage.allCases) { item in
+                        Text(item.title).tag(item)
                     }
                 }
+                .pickerStyle(.segmented)
+                .padding(.horizontal, 16)
+                .padding(.top, 8)
+                .padding(.bottom, 4)
 
-                if let response = model.response {
-                    if response.sources.isEmpty {
+                List {
+                    if let errorText = model.errorText {
+                        refreshAlertSection(errorText)
+                    }
+
+                    if page == .limits && model.response == nil && !model.isLoading {
                         Section {
-                            Text("All AI connectors are turned off in Settings.")
+                            Text("No data yet. Set the server URL and token in Settings, then pull to refresh.")
+                                .font(.footnote)
                                 .foregroundStyle(.secondary)
                         }
                     }
 
-                    let statuses = Dictionary(
-                        uniqueKeysWithValues: response.sources.map {
-                            ($0.provider, effectiveStatus($0, response: response))
-                        })
-
-                    OverviewSections(overview: response.overview, statuses: statuses)
-
-                    // Claude and Codex are in the overview; they need their own
-                    // section only when something is wrong.
-                    ForEach(response.sources) { source in
-                        let status = statuses[source.provider] ?? source.status
-                        if source.provider == "openrouter" || status != "ok" {
-                            SourceSection(
-                                source: source,
-                                status: status,
-                                onRefresh: { Task { await model.load() } }
-                            )
-                        }
-                    }
-                } else if !model.isLoading {
-                    Section {
-                        Text("No data yet. Set the server URL and token in Settings, then pull to refresh.")
-                            .foregroundStyle(.secondary)
+                    if page == .limits {
+                        limitsContent
+                    } else {
+                        PushedUsagePage(
+                            metric: page == .cost ? .cost : .tokens,
+                            t3Usage: model.t3Usage,
+                            hermesUsage: model.hermesUsage,
+                            t3Error: model.t3ErrorText,
+                            hermesError: model.hermesErrorText,
+                            isLoading: model.isLoading,
+                            period: $usagePeriod,
+                            chosenSource: $chosenUsageSource
+                        )
                     }
                 }
-
-                // With one source only, the total would repeat its section.
-                if let t3Usage = model.t3Usage, !(t3Usage.machines ?? []).isEmpty,
-                    let hermesUsage = model.hermesUsage, !(hermesUsage.machines ?? []).isEmpty,
-                    // After a failed refresh across midnight the days differ.
-                    t3Usage.periods?.today?.untilDay == hermesUsage.periods?.today?.untilDay
-                {
-                    PushedUsageSection(
-                        title: "Total usage",
-                        response: .total(t3: t3Usage, hermes: hermesUsage),
-                        refreshError: model.t3ErrorText ?? model.hermesErrorText)
-                }
-
-                if let t3Usage = model.t3Usage, !(t3Usage.machines ?? []).isEmpty {
-                    PushedUsageSection(
-                        title: "T3 usage", response: t3Usage, refreshError: model.t3ErrorText)
-                }
-
-                // Shown without uploads too; a server without Hermes answers 404.
-                if let hermesUsage = model.hermesUsage {
-                    PushedUsageSection(
-                        title: "Hermes usage", response: hermesUsage,
-                        refreshError: model.hermesErrorText)
+                .listSectionSpacing(.compact)
+                .refreshable {
+                    await model.load()
                 }
             }
             .toolbar(.hidden, for: .navigationBar)
-            .refreshable {
-                await model.load()
-            }
             .task {
                 await model.load()
             }
             .onReceive(Timer.publish(every: 15, on: .main, in: .common).autoconnect()) { _ in
                 clock = Date()
+            }
+        }
+    }
+
+    private func refreshAlertSection(_ errorText: String) -> some View {
+        Section {
+            VStack(alignment: .leading, spacing: 2) {
+                Label {
+                    Text("Could not refresh")
+                } icon: {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                }
+                .font(.footnote)
+                .foregroundStyle(.orange)
+                DisclosureGroup("Details") {
+                    Text(errorText)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .font(.caption)
+            }
+            .listRowInsets(EdgeInsets(top: 5, leading: 16, bottom: 5, trailing: 16))
+        }
+    }
+
+    @ViewBuilder
+    private var limitsContent: some View {
+        if let response = model.response {
+            if response.sources.isEmpty {
+                Section {
+                    Text("All AI connectors are turned off in Settings.")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            let statuses = Dictionary(
+                uniqueKeysWithValues: response.sources.map {
+                    ($0.provider, effectiveStatus($0, response: response))
+                })
+
+            OverviewSections(overview: response.overview, statuses: statuses, now: clock)
+
+            // Claude and Codex are in the overview; they need their own
+            // row only when something is wrong. OpenRouter is always shown.
+            let connectorSources = response.sources.filter { source in
+                let status = statuses[source.provider] ?? source.status
+                return source.provider == "openrouter" || status != "ok"
+            }
+            if !connectorSources.isEmpty {
+                Section {
+                    ForEach(connectorSources) { source in
+                        SourceSection(
+                            source: source,
+                            status: statuses[source.provider] ?? source.status,
+                            onRefresh: { Task { await model.load() } }
+                        )
+                        .listRowInsets(EdgeInsets(top: 5, leading: 16, bottom: 5, trailing: 16))
+                    }
+                } header: {
+                    Text("Connectors")
+                }
             }
         }
     }
@@ -159,26 +211,6 @@ struct AIUsageView: View {
         }
         return source.status
     }
-
-    private func staleLimitText(_ seconds: Int) -> String {
-        if seconds < 60 {
-            return seconds == 1 ? "1 second" : "\(seconds) seconds"
-        }
-        let minutes = seconds / 60
-        let rest = seconds % 60
-        let minuteText = minutes == 1 ? "1 minute" : "\(minutes) minutes"
-        if rest == 0 {
-            return minuteText
-        }
-        return "\(minuteText) \(rest) s"
-    }
-
-    private func dateText(_ date: Date) -> String {
-        let formatter = DateFormatter()
-        formatter.dateStyle = .none
-        formatter.timeStyle = .medium
-        return formatter.string(from: date)
-    }
 }
 
 struct SourceSection: View {
@@ -188,15 +220,19 @@ struct SourceSection: View {
     @State private var showCodexConnect = false
     @State private var showClaudeConnect = false
 
+    private var hasDetails: Bool {
+        source.error != nil || source.lastAttemptAt != nil
+    }
+
     var body: some View {
-        Section {
-            HStack {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
                 Text(source.displayName)
                     .font(.headline)
                 if status != "ok" {
-                    Spacer()
                     StatusBadge(status: status)
                 }
+                Spacer(minLength: 0)
             }
 
             // Times are only of interest when the values are not current.
@@ -206,30 +242,12 @@ struct SourceSection: View {
                     .foregroundStyle(.secondary)
             }
 
-            if status == "failed" || status == "stale" {
-                if let attempt = source.lastAttemptAt {
-                    Text("Last attempt \(attempt.formatted(date: .abbreviated, time: .shortened))")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                if let error = source.error {
-                    Text(error)
-                        .font(.footnote)
-                        .foregroundStyle(.red)
-                }
-            }
-
-            if let error = source.error, status == "not_connected" {
-                Text(error)
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-            }
-
             // "failed" too: an expired login shows up as unreadable usage.
             if source.provider == "claude" && (status == "not_connected" || status == "failed") {
                 Button(status == "failed" ? "Reconnect Claude" : "Connect Claude") {
                     showClaudeConnect = true
                 }
+                .buttonStyle(.borderless)
                 .sheet(isPresented: $showClaudeConnect) {
                     ClaudeConnectView(onConnected: onRefresh)
                 }
@@ -239,9 +257,30 @@ struct SourceSection: View {
                 Button("Connect Codex") {
                     showCodexConnect = true
                 }
+                .buttonStyle(.borderless)
                 .sheet(isPresented: $showCodexConnect) {
                     CodexConnectView(onConnected: onRefresh)
                 }
+            }
+
+            if status != "ok" && hasDetails {
+                DisclosureGroup("Details") {
+                    VStack(alignment: .leading, spacing: 2) {
+                        if let attempt = source.lastAttemptAt {
+                            Text("Last attempt \(attempt.formatted(date: .abbreviated, time: .shortened))")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        if let error = source.error {
+                            Text(error)
+                                .font(.caption)
+                                .foregroundStyle(
+                                    status == "failed" || status == "stale"
+                                        ? Color.red : Color.secondary)
+                        }
+                    }
+                }
+                .font(.caption)
             }
 
             if source.provider == "openrouter" {
@@ -250,6 +289,7 @@ struct SourceSection: View {
                         .opacity(status == "ok" ? 1 : 0.5)
                 } else if status == "ok" || status == "stale" {
                     Text("No values in snapshot")
+                        .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
             }
@@ -261,36 +301,53 @@ struct OpenRouterRows: View {
     let values: ProviderValues
     let derived: Derived?
 
+    private var activityLines: [String] {
+        (values.details ?? []).filter { $0.hasPrefix("Activity unavailable") }
+    }
+
+    // Request counts need a management key; without one there is nothing to show.
+    private var showRequests: Bool {
+        derived?.needsManagementKey != true
+    }
+
     var body: some View {
-        VStack(spacing: 4) {
-            HStack(alignment: .firstTextBaseline) {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
                 Text("Balance left")
-                Spacer()
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
                 Text(values.balance.map { money($0.amount) } ?? "—")
                     .font(.title3.weight(.semibold))
                     .monospacedDigit()
+                Spacer(minLength: 0)
+                if let perDay = derived?.spendPerDay, let balance = values.balance {
+                    Text("~\(Int(max(balance.amount / perDay, 0))) days · \(money(perDay)) a day")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             }
-            if let perDay = derived?.spendPerDay, let balance = values.balance {
-                HStack {
-                    Text("About \(Int(max(balance.amount / perDay, 0))) days left")
-                    Spacer()
-                    Text("\(money(perDay)) a day")
+            if showRequests || !activityLines.isEmpty {
+                DisclosureGroup(showRequests ? "Requests" : "Activity") {
+                    VStack(alignment: .leading, spacing: 2) {
+                        if showRequests {
+                            row(
+                                "Requests, 7 days",
+                                derived?.requestsWeek.map { formatNumber($0.requests) } ?? "—")
+                            let month = derived?.requestsMonth
+                            let suffix = month?.complete == false ? " (incomplete)" : ""
+                            row(
+                                "Requests, this month",
+                                month.map { formatNumber($0.requests) + suffix } ?? "—")
+                        }
+                        ForEach(activityLines, id: \.self) { line in
+                            Text(line)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
                 }
                 .font(.caption)
-                .foregroundStyle(.secondary)
             }
-        }
-        // Request counts need a management key; without one there is nothing to show.
-        if derived?.needsManagementKey != true {
-            row("Requests, 7 days", derived?.requestsWeek.map { formatNumber($0.requests) } ?? "—")
-            let month = derived?.requestsMonth
-            let suffix = month?.complete == false ? " (incomplete)" : ""
-            row("Requests, this month", month.map { formatNumber($0.requests) + suffix } ?? "—")
-        }
-        ForEach((values.details ?? []).filter { $0.hasPrefix("Activity unavailable") }, id: \.self) { line in
-            Text(line)
-                .font(.caption)
-                .foregroundStyle(.secondary)
         }
     }
 
@@ -302,6 +359,7 @@ struct OpenRouterRows: View {
                 .monospacedDigit()
                 .foregroundStyle(.secondary)
         }
+        .font(.caption)
     }
 
     private func money(_ amount: Double) -> String {
