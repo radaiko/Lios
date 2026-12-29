@@ -447,15 +447,17 @@ The AI Usage tab shows the token usage of Hermes Agent hosts in a section of its
    (`loginctl enable-linger`).
 
 Every 15 minutes the collector reads `~/.hermes/state.db` and every
-`~/.hermes/profiles/<name>/state.db` read-only, and uploads the last 7 UTC days
-(`--days 1..400`; use `--days 30` once to backfill). All profiles count as one machine.
+`~/.hermes/profiles/<name>/state.db` read-only, and uploads the last 30 UTC days
+(`--days 1..400`), so the first run fills every period the app shows. All profiles count as
+one machine.
 `HERMES_PROFILE` (a name or comma list; the root database is `default`) limits the upload,
 which then replaces the machine's days with only those profiles. If a database cannot be
 read, nothing is uploaded; unreadable rows are skipped with a count. Only day, provider,
 model, token counts and cost fields leave the host.
 
 A session's usage counts on the UTC day it was last used, so a long session moves to its
-newest day with its whole total. See `docs/design.md` for the limit of this.
+newest day with its whole total. The 30-day upload replaces the day it moved away from;
+with a shorter `--days`, a resumed session can be counted twice (see `docs/design.md`).
 
 Hermes writes a cost of 0 for models it cannot price. A cost is used only when Hermes
 names both its status and its source; everything else is priced by the server from

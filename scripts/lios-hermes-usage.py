@@ -7,7 +7,8 @@ model and cost status, and posts it to POST /v1/hermes-usage with the dedicated
 upload token. Python standard library only.
 
 A usage row counts on the UTC day of its `last_seen`: Hermes keeps one running
-total per session, model and task, so a row cannot be split over days.
+total per session, model and task, so a row cannot be split over days. The upload
+covers the last 30 days, so that the day a row moved away from is replaced too.
 """
 
 import argparse
@@ -23,7 +24,8 @@ import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone
 
-DEFAULT_DAYS = 7
+# The app's longest period: a session that moves to a new day leaves no visible copy.
+DEFAULT_DAYS = 30
 MAX_DAYS = 400
 MAX_NAME_LEN = 200
 MAX_BUCKETS = 5000

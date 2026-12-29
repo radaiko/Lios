@@ -177,10 +177,17 @@ Summing and the response shape are shared with T3.
 **Day.** Hermes keeps one running total per session, model, provider and task, with
 `first_seen` and `last_seen`. The whole row counts on the UTC day of `last_seen`. This needs
 no state on the host and re-uploads are stable, because an upload replaces its day range.
-The limit: when a session is used again and its last use is older than the upload window
-(7 UTC days, so from a little over 6 days idle), its earlier total stays on the old day and
-is counted again on the new one. Uploading with `--days 30` again corrects the periods the
-app shows.
+
+**Window.** The collector uploads 30 days, the app's longest period. A session that is used
+again moves to a new day, and the upload replaces the day it left. A day older than the
+window keeps its copy, but no period shows it. With a 7-day window, a session resumed after
+a little over 6 days was counted twice. The same still holds for a shorter `--days`. Each
+upload also reprices all 30 days, so while LiteLLM is unreachable every period loses its
+estimates until the next upload.
+
+**Total with T3.** The app adds T3 and Hermes and assumes they do not overlap. They would if
+one host reported both and Hermes ran a tool whose logs T3 reads, such as the Claude Code
+CLI. Hermes's own API calls are not in those logs.
 
 **Sessions.** Every usage row counts, also of archived or hidden sessions: the tokens were
 spent. The `sessions` table is not read. A session that Hermes deletes leaves the totals of

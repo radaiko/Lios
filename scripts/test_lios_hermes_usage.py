@@ -128,24 +128,25 @@ class CollectTests(Base):
         make_db(
             self.hermes / "state.db",
             [
-                row(model="first-second", last_seen=at(6, time(0, 0, 0))),
-                row(model="before", last_seen=at(7, time(23, 59, 59))),
-                row(model="long-session", first_seen=at(20), last_seen=at(0)),
+                row(model="first-second", last_seen=at(29, time(0, 0, 0))),
+                row(model="before", last_seen=at(30, time(23, 59, 59))),
+                row(model="long-session", first_seen=at(60), last_seen=at(0)),
                 row(model="no-last-seen", first_seen=at(1), last_seen=None),
             ],
         )
         payload = self.payload()
-        self.assertEqual(payload["since_day"], (TODAY - timedelta(days=6)).isoformat())
+        self.assertEqual(payload["since_day"], (TODAY - timedelta(days=29)).isoformat())
         self.assertEqual(payload["until_day"], TODAY.isoformat())
         self.assertEqual(
             {b["model"]: b["day"] for b in payload["buckets"]},
             {
-                "first-second": (TODAY - timedelta(days=6)).isoformat(),
+                "first-second": (TODAY - timedelta(days=29)).isoformat(),
                 "long-session": TODAY.isoformat(),
                 "no-last-seen": (TODAY - timedelta(days=1)).isoformat(),
             },
         )
-        self.assertEqual(len(self.payload("--days", "30")["buckets"]), 4)
+        self.assertEqual(len(self.payload("--days", "31")["buckets"]), 4)
+        self.assertEqual(len(self.payload("--days", "1")["buckets"]), 1)
 
     def test_the_billed_cost_is_chosen_row_by_row(self):
         labels = {"cost_status": "actual", "cost_source": "provider_cost_api"}
