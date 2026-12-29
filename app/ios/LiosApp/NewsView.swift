@@ -13,12 +13,15 @@ struct NewsView: View {
                 if let error = model.errorText {
                     Section { warning("Could not refresh: \(error)") }
                 }
+                if let error = model.actionErrorText {
+                    Section { warning(error) }
+                }
                 if let response = model.response {
                     content(response)
                 }
             }
             .navigationTitle("News")
-            .refreshable { await model.load() }
+            .refreshable { await model.refresh() }
         }
         .onAppear {
             visible = true
@@ -63,6 +66,14 @@ struct NewsView: View {
                         NewsRow(item: item, ranked: response.ai.status != "off")
                     }
                     .buttonStyle(.plain)
+                    .swipeActions(edge: .leading, allowsFullSwipe: true) {
+                        if !item.seen {
+                            Button("Read", systemImage: "checkmark") {
+                                Task { await model.markSeen(item) }
+                            }
+                            .tint(.accentColor)
+                        }
+                    }
                 }
             }
         }
