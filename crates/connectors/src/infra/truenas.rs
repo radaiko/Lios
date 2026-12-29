@@ -1,17 +1,23 @@
-//! TrueNAS over its REST API (`/api/v2.0`): pool health and usage, disks, alerts and
-//! SMART results. The REST API is deprecated since 25.04 and gone in TrueNAS 26.
+//! TrueNAS over its JSON-RPC 2.0 WebSocket API (`/api/current`, since 25.04): pool
+//! health and usage, disks, alerts and, before 25.10, SMART results. Only the login
+//! and query methods are ever called.
+//!
+//! TrueNAS' error texts never appear in errors.
 
 use chrono::{DateTime, TimeZone, Utc};
-use lios_connector_sdk::{ConnectorError, FindingKind, Severity};
-use serde_json::Value;
+use futures_util::{SinkExt, StreamExt};
+use lios_connector_sdk::{ConnectorError, ErrorKind, FindingKind, Severity};
+use serde_json::{json, Value};
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::WebSocketStream;
 
-use super::{list, percent, Api, Client, Collector, Report};
+use super::{list, percent, Api, Client, Collector, Report, REQUEST_TIMEOUT};
 
 pub const SOURCE: &str = "truenas";
 
-pub fn authorization(api_key: &str) -> String {
-    format!("Bearer {api_key}")
-}
+const PATH: &str = "/api/current";
+/// JSON-RPC: the server has no method of that name.
+const METHOD_NOT_FOUND: i64 = -32601;
 
 /// TrueNAS revokes an API key that arrives unencrypted.
 pub fn safe_address(url: &str) -> bool {
@@ -21,25 +27,133 @@ pub fn safe_address(url: &str) -> bool {
     url.scheme() == "https" || matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))
 }
 
+/// An authenticated JSON-RPC session, for one read.
+struct Session {
+    socket: WebSocketStream<reqwest::Upgraded>,
+    next_id: u64,
+}
+
+impl Session {
+    /// `api.authorization` is the API key. Failures to connect are named after
+    /// `what`, the first thing that is then missing.
+    async fn open(api: &Api, what: &str) -> Result<Self, ConnectorError> {
+        let socket = Client::new(api)?
+            .websocket(PATH, what)
+            .await
+            .map_err(|mut e| {
+                if e.status == Some(404) {
+                    e.message =
+                        format!("{what}: no JSON-RPC API here (TrueNAS 25.04 or newer is needed)");
+                }
+                e
+            })?;
+        let mut session = Self { socket, next_id: 0 };
+        let accepted = session
+            .call(
+                "auth.login_with_api_key",
+                json!([api.authorization]),
+                "login",
+            )
+            .await?;
+        if accepted != true {
+            return Err(ConnectorError::new(
+                ErrorKind::NotConnected,
+                Some(401),
+                "login: the API key was rejected",
+            ));
+        }
+        Ok(session)
+    }
+
+    /// The result of one method. A method the server lacks fails with status 404.
+    async fn call(
+        &mut self,
+        method: &str,
+        params: Value,
+        what: &str,
+    ) -> Result<Value, ConnectorError> {
+        tokio::time::timeout(REQUEST_TIMEOUT, self.exchange(method, params, what))
+            .await
+            .map_err(|_| ConnectorError::network(format!("{what}: timed out")))?
+    }
+
+    async fn exchange(
+        &mut self,
+        method: &str,
+        params: Value,
+        what: &str,
+    ) -> Result<Value, ConnectorError> {
+        let lost = || ConnectorError::network(format!("{what}: the connection was lost"));
+        self.next_id += 1;
+        let id = self.next_id;
+        let request = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
+        self.socket
+            .send(Message::text(request.to_string()))
+            .await
+            .map_err(|_| lost())?;
+        loop {
+            let message = self
+                .socket
+                .next()
+                .await
+                .ok_or_else(lost)?
+                .map_err(|_| lost())?;
+            let Message::Text(text) = message else {
+                continue;
+            };
+            let mut answer: Value = serde_json::from_str(&text).map_err(|_| {
+                ConnectorError::parse(format!("{what}: the answer is not valid JSON"))
+            })?;
+            let error = answer.get("error").filter(|e| !e.is_null());
+            // A request the server cannot read is refused without an id. Anything
+            // else with another id is a notification.
+            if answer["id"] != id && !(answer["id"].is_null() && error.is_some()) {
+                continue;
+            }
+            if let Some(error) = error {
+                return Err(call_error(error, what));
+            }
+            return answer
+                .get_mut("result")
+                .map(Value::take)
+                .ok_or_else(|| ConnectorError::parse(format!("{what}: the answer has no result")));
+        }
+    }
+
+    async fn close(mut self) {
+        let _ = tokio::time::timeout(REQUEST_TIMEOUT, self.socket.close(None)).await;
+    }
+}
+
+fn call_error(error: &Value, what: &str) -> ConnectorError {
+    if error["code"] == METHOD_NOT_FOUND {
+        return ConnectorError::http(404, what);
+    }
+    if error["data"]["errname"] == "EACCES" {
+        return ConnectorError::new(
+            ErrorKind::Forbidden,
+            Some(403),
+            format!("{what}: the API key is not allowed to read this"),
+        );
+    }
+    ConnectorError::new(
+        ErrorKind::Http,
+        None,
+        format!("{what}: TrueNAS could not answer"),
+    )
+}
+
 pub async fn read(api: &Api, threshold: f64, now: DateTime<Utc>) -> Result<Report, ConnectorError> {
     if !safe_address(&api.url) {
         return Err(ConnectorError::new(
-            lios_connector_sdk::ErrorKind::NotConnected,
+            ErrorKind::NotConnected,
             None,
             "use https: TrueNAS revokes an API key sent over http",
         ));
     }
-    let client = Client::new(api)?;
+    let mut session = Session::open(api, "pools").await?;
     let mut out = Collector::new(SOURCE, now);
-    let body = client
-        .get("/api/v2.0/pool", "pools")
-        .await
-        .map_err(|mut e| {
-            if e.status == Some(404) {
-                e.message = "pools: no REST API here (TrueNAS 26 removed it)".to_string();
-            }
-            e
-        })?;
+    let body = session.call("pool.query", json!([]), "pools").await?;
     let pools = list(&body, None, "pools")?;
     if pools.is_empty() {
         out.gap(
@@ -52,7 +166,7 @@ pub async fn read(api: &Api, threshold: f64, now: DateTime<Utc>) -> Result<Repor
     }
     if let Some(body) = out.part(
         &[FindingKind::Storage, FindingKind::Disk],
-        client.get("/api/v2.0/alert/list", "alerts").await,
+        session.call("alert.list", json!([]), "alerts").await,
     ) {
         if let Some(alerts) = out.part(
             &[FindingKind::Storage, FindingKind::Disk],
@@ -63,8 +177,8 @@ pub async fn read(api: &Api, threshold: f64, now: DateTime<Utc>) -> Result<Repor
             }
         }
     }
-    match client
-        .get("/api/v2.0/smart/test/results", "SMART results")
+    match session
+        .call("smart.test.results", json!([]), "SMART results")
         .await
     {
         Ok(body) => {
@@ -79,6 +193,7 @@ pub async fn read(api: &Api, threshold: f64, now: DateTime<Utc>) -> Result<Repor
         Err(e) if e.status == Some(404) => {}
         Err(e) => out.gap(&[FindingKind::Disk], e.message),
     }
+    session.close().await;
     Ok(out.report)
 }
 

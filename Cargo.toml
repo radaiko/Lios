@@ -22,6 +22,9 @@ feed-rs = "2"
 reqwest = { version = "0.12", default-features = false, features = ["gzip", "json", "rustls-tls"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 psl = "2"
+# tungstenite logs close-frame reasons at debug, which may echo a key or token.
+# This removes debug and trace records from the build, whatever RUST_LOG says.
+log = { version = "0.4", features = ["max_level_info"] }
 roxmltree = "0.21"
 rrule = "0.13"
 serde = { version = "1", features = ["derive"] }

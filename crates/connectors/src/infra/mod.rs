@@ -1,5 +1,6 @@
 //! The infrastructure sources: service checks, Proxmox VE, Proxmox Backup Server,
-//! Kubernetes and TrueNAS. All of them only send `GET` requests.
+//! Kubernetes and TrueNAS. All of them only read: `GET` requests, and for TrueNAS
+//! query methods over its JSON-RPC WebSocket.
 //!
 //! Addresses, tokens and response bodies never appear in errors.
 
@@ -14,6 +15,10 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use lios_connector_sdk::{ConnectorError, ErrorKind, FindingKind, InfraFinding, Severity};
 use serde_json::Value;
+use tokio_tungstenite::tungstenite::handshake::client::generate_key;
+use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
+use tokio_tungstenite::tungstenite::protocol::Role;
+use tokio_tungstenite::WebSocketStream;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_DETAIL_CHARS: usize = 160;
@@ -104,7 +109,8 @@ fn short(text: &str) -> String {
 #[derive(Clone)]
 pub struct Api {
     pub url: String,
-    /// The whole `Authorization` header.
+    /// The whole `Authorization` header. For TrueNAS the bare API key, which goes
+    /// into the login call instead of a header.
     pub authorization: String,
     /// Accept a certificate nobody vouches for.
     pub insecure: bool,
@@ -123,6 +129,8 @@ impl<'a> Client<'a> {
     fn new(api: &'a Api) -> Result<Self, ConnectorError> {
         let mut builder = reqwest::Client::builder()
             .user_agent("lios-server")
+            // A WebSocket upgrade does not exist in HTTP/2.
+            .http1_only()
             .timeout(REQUEST_TIMEOUT)
             .redirect(reqwest::redirect::Policy::none())
             .danger_accept_invalid_certs(api.insecure);
@@ -135,6 +143,65 @@ impl<'a> Client<'a> {
             .build()
             .map_err(|_| ConnectorError::parse("the CA certificate cannot be used"))?;
         Ok(Self { http, api })
+    }
+
+    /// Turns `path` into a WebSocket, with the same certificate and redirect rules
+    /// as every other request. No credential goes into the handshake.
+    async fn websocket(
+        &self,
+        path: &str,
+        what: &str,
+    ) -> Result<WebSocketStream<reqwest::Upgraded>, ConnectorError> {
+        let url = format!("{}{path}", self.api.url.trim_end_matches('/'));
+        let failed = |e: reqwest::Error| {
+            ConnectorError::network(format!("{what}: {}", transport_reason(&e)))
+        };
+        let key = generate_key();
+        let response = self
+            .http
+            .get(url)
+            .header("Connection", "Upgrade")
+            .header("Upgrade", "websocket")
+            .header("Sec-WebSocket-Version", "13")
+            .header("Sec-WebSocket-Key", &key)
+            .send()
+            .await
+            .map_err(failed)?;
+        let status = response.status();
+        if status != reqwest::StatusCode::SWITCHING_PROTOCOLS {
+            return Err(ConnectorError::http(status.as_u16(), what));
+        }
+        let headers = response.headers();
+        let connection_upgrade = headers.get_all("Connection").iter().any(|value| {
+            value.to_str().is_ok_and(|value| {
+                value
+                    .split(',')
+                    .any(|token| token.trim().eq_ignore_ascii_case("upgrade"))
+            })
+        });
+        let mut accepts = headers.get_all("Sec-WebSocket-Accept").iter();
+        let accept = match (accepts.next(), accepts.next()) {
+            (Some(value), None) => value.to_str().ok(),
+            _ => None,
+        };
+        let mut upgrades = headers.get_all("Upgrade").iter();
+        let upgrade = match (upgrades.next(), upgrades.next()) {
+            (Some(value), None) => value.to_str().ok(),
+            _ => None,
+        };
+        let expected = derive_accept_key(key.as_bytes());
+        let accepted = connection_upgrade
+            && upgrade.is_some_and(|v| v.eq_ignore_ascii_case("websocket"))
+            && accept == Some(expected.as_str())
+            && !headers.contains_key("Sec-WebSocket-Extensions")
+            && !headers.contains_key("Sec-WebSocket-Protocol");
+        if !accepted {
+            return Err(ConnectorError::parse(format!(
+                "{what}: the answer is not a WebSocket"
+            )));
+        }
+        let upgraded = response.upgrade().await.map_err(failed)?;
+        Ok(WebSocketStream::from_raw_socket(upgraded, Role::Client, None).await)
     }
 
     async fn get(&self, path: &str, what: &str) -> Result<Value, ConnectorError> {
