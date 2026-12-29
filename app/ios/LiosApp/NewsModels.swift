@@ -90,16 +90,22 @@ extension ApiClient {
 final class NewsModel: ObservableObject {
     @Published var response: NewsResponse?
     @Published var errorText: String?
+    @Published var actionErrorText: String?
     @Published var showAll = false
 
     private let client = ApiClient()
+    /// Items marked seen here, so a load that started earlier cannot make them unread.
+    private var markedSeen: Set<Int> = []
 
     func load() async {
         let all = showAll
         do {
-            let loaded = try await client.fetchNews(all: all)
+            var loaded = try await client.fetchNews(all: all)
             // The filter may have been switched while this was on its way.
             guard all == showAll else { return }
+            for index in loaded.items.indices where markedSeen.contains(loaded.items[index].id) {
+                loaded.items[index].seen = true
+            }
             response = loaded
             errorText = nil
         } catch {
@@ -110,18 +116,26 @@ final class NewsModel: ObservableObject {
     func markSeen(_ item: NewsItem) async {
         guard !item.seen else { return }
         if let index = response?.items.firstIndex(where: { $0.id == item.id }) {
+            if response?.items[index].seen == true { return }
             response?.items[index].seen = true
         }
+        markedSeen.insert(item.id)
         do {
             try await client.markNewsSeen(item.id)
+            actionErrorText = nil
         } catch {
-            errorText = error.localizedDescription
+            markedSeen.remove(item.id)
+            if let index = response?.items.firstIndex(where: { $0.id == item.id }) {
+                response?.items[index].seen = false
+            }
+            actionErrorText = "Could not mark as read: \(error.localizedDescription)"
         }
     }
 
     func rerank() async {
         do {
             try await client.rerankNews()
+            actionErrorText = nil
             await load()
         } catch {
             errorText = error.localizedDescription
