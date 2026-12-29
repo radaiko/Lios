@@ -27,7 +27,6 @@ struct T3UsagePeriod: Decodable {
     let totalTokens: Int?
     let outputTokens: Int?
     let costUsd: Double?
-    let costIncomplete: Bool?
     let unpricedTokens: Int?
     let models: [T3ModelUsage]?
 
@@ -40,7 +39,6 @@ struct T3UsagePeriod: Decodable {
         case totalTokens = "total_tokens"
         case outputTokens = "output_tokens"
         case costUsd = "cost_usd"
-        case costIncomplete = "cost_incomplete"
         case unpricedTokens = "unpriced_tokens"
         case models
     }
@@ -171,7 +169,6 @@ extension T3UsagePeriod {
             totalTokens: nil,
             outputTokens: sum(periods.map(\.outputTokens)),
             costUsd: sum(periods.map(\.costUsd)),
-            costIncomplete: periods.contains { $0.costIncomplete == true },
             unpricedTokens: sum(periods.map(\.unpricedTokens)),
             models: models
         )

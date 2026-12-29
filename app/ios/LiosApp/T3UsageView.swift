@@ -3,136 +3,306 @@ import SwiftUI
 /// Token usage pushed by machines (T3 Code, Hermes Agent), shown below the
 /// subscription limits on the AI Usage tab.
 struct PushedUsageSection: View {
-    /// "Total usage", "T3 usage" or "Hermes usage".
-    let title: String
-    let response: T3UsageResponse
-    let refreshError: String?
-    @State private var period = "today"
+    let t3Usage: T3UsageResponse?
+    let hermesUsage: T3UsageResponse?
+    let t3Error: String?
+    let hermesError: String?
 
-    private var machines: [T3Machine] {
-        response.machines ?? []
+    @State private var period = "today"
+    @State private var chosenSource: UsageSource?
+    @State private var showAllModels = false
+
+    enum UsageSource: String, CaseIterable, Identifiable, Hashable {
+        case total
+        case t3
+        case hermes
+
+        var id: String { rawValue }
+
+        var title: String {
+            switch self {
+            case .total: return "Total"
+            case .t3: return "T3"
+            case .hermes: return "Hermes"
+            }
+        }
+
+        var sectionTitle: String {
+            switch self {
+            case .total: return "Total usage"
+            case .t3: return "T3 usage"
+            case .hermes: return "Hermes usage"
+            }
+        }
     }
 
-    private var staleMachines: [T3Machine] {
-        machines.filter { $0.stale == true }
+    private var hasT3Data: Bool {
+        !(t3Usage?.machines ?? []).isEmpty
+    }
+
+    private var hasHermesData: Bool {
+        !(hermesUsage?.machines ?? []).isEmpty
+    }
+
+    private var totalAvailable: Bool {
+        hasT3Data && hasHermesData
+            // After a failed refresh across midnight the days differ.
+            && t3Usage?.periods?.today?.untilDay == hermesUsage?.periods?.today?.untilDay
+    }
+
+    private var availableSources: [UsageSource] {
+        var sources: [UsageSource] = []
+        if totalAvailable {
+            sources.append(.total)
+        }
+        if hasT3Data {
+            sources.append(.t3)
+        }
+        if hasHermesData {
+            sources.append(.hermes)
+        }
+        return sources
+    }
+
+    private var defaultSource: UsageSource {
+        if availableSources.contains(.total) {
+            return .total
+        }
+        if let first = availableSources.first {
+            return first
+        }
+        if hermesUsage != nil && t3Usage == nil {
+            return .hermes
+        }
+        return .t3
+    }
+
+    private var selectedSource: UsageSource {
+        if let chosenSource, availableSources.contains(chosenSource) {
+            return chosenSource
+        }
+        return defaultSource
+    }
+
+    private var sourceBinding: Binding<UsageSource> {
+        Binding(
+            get: { selectedSource },
+            set: { value in
+                chosenSource = value
+                showAllModels = false
+            })
+    }
+
+    private var periodBinding: Binding<String> {
+        Binding(
+            get: { period },
+            set: { value in
+                period = value
+                showAllModels = false
+            })
+    }
+
+    private var sectionTitle: String {
+        if availableSources.count > 1 {
+            return "Usage"
+        }
+        if let only = availableSources.first {
+            return only.sectionTitle
+        }
+        if t3Usage != nil && hermesUsage != nil {
+            return "Usage"
+        }
+        if t3Usage != nil {
+            return "T3 usage"
+        }
+        if hermesUsage != nil {
+            return "Hermes usage"
+        }
+        return "Usage"
+    }
+
+    private var selectedResponse: T3UsageResponse? {
+        switch selectedSource {
+        case .total:
+            guard let t3Usage, let hermesUsage else { return nil }
+            return T3UsageResponse.total(t3: t3Usage, hermes: hermesUsage)
+        case .t3:
+            return t3Usage
+        case .hermes:
+            return hermesUsage
+        }
     }
 
     private var selectedPeriod: T3UsagePeriod? {
+        let response = selectedResponse
         switch period {
         case "7_days":
-            return response.periods?.sevenDays
+            return response?.periods?.sevenDays
         case "30_days":
-            return response.periods?.thirtyDays
+            return response?.periods?.thirtyDays
         default:
-            return response.periods?.today
+            return response?.periods?.today
         }
     }
 
     var body: some View {
         Section {
-            if let refreshError {
-                Label {
-                    Text("\(title) is not current: \(refreshError). Showing the last loaded values.")
-                } icon: {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                }
-                .foregroundStyle(.orange)
+            if let t3Error {
+                errorRow("T3", t3Error)
+            }
+            if let hermesError {
+                errorRow("Hermes", hermesError)
             }
 
-            if machines.isEmpty {
+            if availableSources.isEmpty {
                 Text("No machine has uploaded yet.")
+                    .font(.footnote)
                     .foregroundStyle(.secondary)
             } else {
-                ForEach(staleMachines) { machine in
-                    Label {
-                        Text("\(machine.name) is stale — last upload \(lastUploadText(machine.lastUploadedAt))")
-                    } icon: {
-                        Image(systemName: "exclamationmark.triangle.fill")
+                if availableSources.count > 1 {
+                    Picker("Source", selection: sourceBinding) {
+                        ForEach(availableSources) { source in
+                            Text(source.title).tag(source)
+                        }
                     }
-                    .font(.footnote)
-                    .foregroundStyle(.orange)
+                    .pickerStyle(.segmented)
                 }
 
-                Picker("Period", selection: $period) {
+                Picker("Period", selection: periodBinding) {
                     Text("Today").tag("today")
                     Text("7 days").tag("7_days")
                     Text("30 days").tag("30_days")
                 }
                 .pickerStyle(.segmented)
 
-                let selected = selectedPeriod
-                let incomplete =
-                    selected?.costIncomplete == true
-                    || (selected?.unpricedTokens ?? 0) > 0
-                row("Tokens", compactTokens(selected?.displayTokens))
-                row("Output tokens", compactTokens(selected?.outputTokens))
-                row(
-                    "Estimated cost",
-                    costText(
-                        cost: selected?.costUsd,
-                        unpricedTokens: selected?.unpricedTokens,
-                        incomplete: incomplete
-                    )
-                )
+                staleMachines
 
-                if incomplete {
-                    Label(
-                        "Cost is incomplete: some usage has no API price.",
-                        systemImage: "exclamationmark.triangle.fill"
-                    )
-                    .font(.footnote)
-                    .foregroundStyle(.orange)
-                }
-
-                let models = selected?.models ?? []
-                if !models.isEmpty {
-                    Text("By model")
-                        .font(.caption.weight(.semibold))
+                let current = selectedPeriod
+                if !hasUsage(current) {
+                    Text("No usage in this period.")
+                        .font(.footnote)
                         .foregroundStyle(.secondary)
-                    ForEach(models) { model in
-                        HStack(alignment: .firstTextBaseline) {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(model.model)
-                                    .lineLimit(1)
-                                Text(model.provider)
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                if isEstimated(model) {
-                                    Text("Estimated from LiteLLM rates")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                }
+                } else {
+                    row("Tokens", compactTokens(current?.displayTokens))
+                    row("Output tokens", compactTokens(current?.outputTokens))
+                    row(
+                        "Estimated cost",
+                        costText(
+                            cost: current?.costUsd,
+                            unpricedTokens: current?.unpricedTokens
+                        )
+                    )
+
+                    let models = current?.models ?? []
+                    if !models.isEmpty {
+                        Text("By model")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                        let visibleModels =
+                            showAllModels ? models : Array(models.prefix(5))
+                        ForEach(visibleModels) { model in
+                            modelRow(model)
+                        }
+                        if models.count > 5 {
+                            Button(
+                                showAllModels
+                                    ? "Show fewer" : "Show all \(models.count) models"
+                            ) {
+                                showAllModels.toggle()
                             }
-                            Spacer()
-                            VStack(alignment: .trailing, spacing: 2) {
-                                Text(compactTokens(model.tokens))
-                                    .monospacedDigit()
-                                Text(
-                                    (isEstimated(model) ? "≈ " : "")
-                                        + costText(
-                                            cost: model.costUsd,
-                                            unpricedTokens: model.unpricedTokens,
-                                            incomplete: (model.unpricedTokens ?? 0) > 0
-                                        )
-                                )
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .monospacedDigit()
-                            }
+                            .font(.footnote)
+                            .buttonStyle(.plain)
+                            .foregroundStyle(.tint)
                         }
                     }
                 }
             }
         } header: {
-            Text(title)
+            Text(sectionTitle)
         } footer: {
-            Text("Estimated at API prices — not a subscription charge. Reasoning tokens are already part of output tokens.")
+            Text("At API prices, not a subscription charge. ≈ estimated.")
+        }
+        .onChange(of: availableSources) { _, sources in
+            if let chosenSource, !sources.contains(chosenSource) {
+                self.chosenSource = nil
+            }
         }
     }
 
-    /// Part of the model's cost comes from the server's LiteLLM rates, not from T3.
-    private func isEstimated(_ model: T3ModelUsage) -> Bool {
-        model.costSource == "litellm_estimated"
+    @ViewBuilder
+    private var staleMachines: some View {
+        let stale = (selectedResponse?.machines ?? []).filter { $0.stale == true }
+        if stale.count == 1, let machine = stale.first {
+            Label(
+                "\(machine.name) is stale — last upload \(lastUploadText(machine.lastUploadedAt))",
+                systemImage: "exclamationmark.triangle.fill"
+            )
+            .font(.footnote)
+            .foregroundStyle(.orange)
+        } else if stale.count > 1 {
+            DisclosureGroup {
+                ForEach(stale) { machine in
+                    Text(
+                        "\(machine.name) — last upload \(lastUploadText(machine.lastUploadedAt))"
+                    )
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                }
+            } label: {
+                Label(
+                    "\(stale.count) machines stale",
+                    systemImage: "exclamationmark.triangle.fill"
+                )
+                .font(.footnote)
+                .foregroundStyle(.orange)
+            }
+            .font(.footnote)
+        }
+    }
+
+    private func errorRow(_ name: String, _ message: String) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Label(
+                "\(name) is not current — showing the last loaded values.",
+                systemImage: "exclamationmark.triangle.fill"
+            )
+            .font(.footnote)
+            .foregroundStyle(.orange)
+            DisclosureGroup("Details") {
+                Text(message)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .font(.caption)
+        }
+    }
+
+    @ViewBuilder
+    private func modelRow(_ model: T3ModelUsage) -> some View {
+        HStack(alignment: .firstTextBaseline) {
+            VStack(alignment: .leading, spacing: 1) {
+                Text(model.model)
+                    .lineLimit(1)
+                Text(model.provider)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+            VStack(alignment: .trailing, spacing: 1) {
+                Text(compactTokens(model.tokens))
+                    .monospacedDigit()
+                Text(
+                    (isEstimated(model) ? "≈ " : "")
+                        + costText(
+                            cost: model.costUsd,
+                            unpricedTokens: model.unpricedTokens
+                        )
+                )
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .monospacedDigit()
+            }
+        }
     }
 
     private func row(_ label: String, _ value: String) -> some View {
@@ -142,6 +312,18 @@ struct PushedUsageSection: View {
             Text(value)
                 .monospacedDigit()
         }
+    }
+
+    private func hasUsage(_ period: T3UsagePeriod?) -> Bool {
+        guard let period else { return false }
+        return (period.displayTokens ?? 0) > 0
+            || !(period.models ?? []).isEmpty
+            || (period.costUsd ?? 0) > 0
+    }
+
+    /// Part of the model's cost comes from the server's LiteLLM rates, not from T3.
+    private func isEstimated(_ model: T3ModelUsage) -> Bool {
+        model.costSource == "litellm_estimated"
     }
 
     private func lastUploadText(_ date: Date?) -> String {
@@ -172,11 +354,10 @@ struct PushedUsageSection: View {
 
     private func costText(
         cost: Double?,
-        unpricedTokens: Int?,
-        incomplete: Bool
+        unpricedTokens: Int?
     ) -> String {
         guard let cost, cost.isFinite else { return "—" }
-        let hasUnpriced = (unpricedTokens ?? 0) > 0 || incomplete
+        let hasUnpriced = (unpricedTokens ?? 0) > 0
         if cost <= 0 && hasUnpriced {
             return "—"
         }
@@ -186,6 +367,6 @@ struct PushedUsageSection: View {
         } else {
             base = String(format: "$%.2f", cost)
         }
-        return hasUnpriced ? "\(base) (incomplete)" : base
+        return base
     }
 }

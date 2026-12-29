@@ -21,24 +21,27 @@ struct OverviewSections: View {
 
     var body: some View {
         if !overview.providers.isEmpty {
+            let hasChart = overview.providers.contains { $0.week?.elapsed != nil }
             Section {
-                if sentence != nil || budget != nil {
-                    VStack(alignment: .leading, spacing: 6) {
+                if sentence != nil || budget != nil || hasChart {
+                    VStack(alignment: .leading, spacing: 4) {
                         if let sentence {
                             Text(sentence)
+                                .font(.footnote)
                         }
                         if let budget {
                             Text(budget)
-                                .font(.subheadline)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        if hasChart {
+                            WeekChart(providers: overview.providers, statuses: statuses)
+                            Text(resets)
+                                .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
                     }
-                }
-                if overview.providers.contains(where: { $0.week?.elapsed != nil }) {
-                    WeekChart(providers: overview.providers, statuses: statuses)
-                    Text(resets)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
                 }
             }
 
@@ -54,6 +57,7 @@ struct OverviewSections: View {
                             limit: limit,
                             dimmed: statuses[provider.provider] != "ok"
                         )
+                        .listRowInsets(EdgeInsets(top: 5, leading: 16, bottom: 5, trailing: 16))
                     }
                 }
             }
@@ -193,8 +197,8 @@ struct WeekChart: View {
             }
         }
         .chartLegend(.hidden)
-        .frame(height: 200)
-        .padding(.vertical, 8)
+        .frame(height: 125)
+        .padding(.vertical, 2)
     }
 
     /// The stored readings, ending at the current value. Nothing is made up for
@@ -217,14 +221,23 @@ struct LimitRow: View {
     let dimmed: Bool
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 4) {
             HStack(alignment: .firstTextBaseline) {
                 Text(title)
                 Spacer()
                 Text(verdict)
-                    .font(.title3.weight(.semibold))
+                    .font(.subheadline.weight(.semibold))
                     .foregroundStyle(dimmed ? .secondary : tint)
             }
+            HStack(spacing: 4) {
+                Text("\(Int(limit.usedPercent.rounded()))% used")
+                if let resetsAt = limit.resetsAt {
+                    Text("· resets \(dayTime(resetsAt))")
+                }
+                Spacer(minLength: 0)
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
             GeometryReader { area in
                 ZStack(alignment: .leading) {
                     Capsule().fill(.quaternary)
@@ -234,22 +247,12 @@ struct LimitRow: View {
                     if let elapsed = limit.elapsed {
                         Rectangle()
                             .fill(.primary)
-                            .frame(width: 2, height: 16)
+                            .frame(width: 2, height: 6)
                             .offset(x: (area.size.width - 2) * elapsed)
                     }
                 }
             }
-            .frame(height: 8)
-            .padding(.vertical, 4)
-            HStack {
-                Text("\(Int(limit.usedPercent.rounded()))% used")
-                Spacer()
-                if let resetsAt = limit.resetsAt {
-                    Text("resets \(dayTime(resetsAt))")
-                }
-            }
-            .font(.caption)
-            .foregroundStyle(.secondary)
+            .frame(height: 6)
         }
         .accessibilityElement(children: .combine)
     }

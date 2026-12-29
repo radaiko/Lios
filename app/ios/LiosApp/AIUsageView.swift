@@ -65,12 +65,22 @@ struct AIUsageView: View {
             List {
                 if let errorText = model.errorText {
                     Section {
-                        Label {
-                            Text("Could not refresh: \(errorText)")
-                        } icon: {
-                            Image(systemName: "exclamationmark.triangle.fill")
+                        VStack(alignment: .leading, spacing: 2) {
+                            Label {
+                                Text("Could not refresh")
+                            } icon: {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                            }
+                            .font(.footnote)
+                            .foregroundStyle(.orange)
+                            DisclosureGroup("Details") {
+                                Text(errorText)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .font(.caption)
                         }
-                        .foregroundStyle(.orange)
+                        .listRowInsets(EdgeInsets(top: 5, leading: 16, bottom: 5, trailing: 16))
                     }
                 }
 
@@ -78,6 +88,7 @@ struct AIUsageView: View {
                     if response.sources.isEmpty {
                         Section {
                             Text("All AI connectors are turned off in Settings.")
+                                .font(.footnote)
                                 .foregroundStyle(.secondary)
                         }
                     }
@@ -90,48 +101,45 @@ struct AIUsageView: View {
                     OverviewSections(overview: response.overview, statuses: statuses)
 
                     // Claude and Codex are in the overview; they need their own
-                    // section only when something is wrong.
-                    ForEach(response.sources) { source in
+                    // row only when something is wrong. OpenRouter is always shown.
+                    let connectorSources = response.sources.filter { source in
                         let status = statuses[source.provider] ?? source.status
-                        if source.provider == "openrouter" || status != "ok" {
-                            SourceSection(
-                                source: source,
-                                status: status,
-                                onRefresh: { Task { await model.load() } }
-                            )
+                        return source.provider == "openrouter" || status != "ok"
+                    }
+                    if !connectorSources.isEmpty {
+                        Section {
+                            ForEach(connectorSources) { source in
+                                SourceSection(
+                                    source: source,
+                                    status: statuses[source.provider] ?? source.status,
+                                    onRefresh: { Task { await model.load() } }
+                                )
+                                .listRowInsets(
+                                    EdgeInsets(top: 5, leading: 16, bottom: 5, trailing: 16))
+                            }
+                        } header: {
+                            Text("Connectors")
                         }
                     }
                 } else if !model.isLoading {
                     Section {
                         Text("No data yet. Set the server URL and token in Settings, then pull to refresh.")
+                            .font(.footnote)
                             .foregroundStyle(.secondary)
                     }
                 }
 
-                // With one source only, the total would repeat its section.
-                if let t3Usage = model.t3Usage, !(t3Usage.machines ?? []).isEmpty,
-                    let hermesUsage = model.hermesUsage, !(hermesUsage.machines ?? []).isEmpty,
-                    // After a failed refresh across midnight the days differ.
-                    t3Usage.periods?.today?.untilDay == hermesUsage.periods?.today?.untilDay
-                {
+                // Both 404: no section at all. One response with no machines keeps
+                // its "No machine has uploaded yet." note.
+                if model.t3Usage != nil || model.hermesUsage != nil {
                     PushedUsageSection(
-                        title: "Total usage",
-                        response: .total(t3: t3Usage, hermes: hermesUsage),
-                        refreshError: model.t3ErrorText ?? model.hermesErrorText)
-                }
-
-                if let t3Usage = model.t3Usage, !(t3Usage.machines ?? []).isEmpty {
-                    PushedUsageSection(
-                        title: "T3 usage", response: t3Usage, refreshError: model.t3ErrorText)
-                }
-
-                // Shown without uploads too; a server without Hermes answers 404.
-                if let hermesUsage = model.hermesUsage {
-                    PushedUsageSection(
-                        title: "Hermes usage", response: hermesUsage,
-                        refreshError: model.hermesErrorText)
+                        t3Usage: model.t3Usage,
+                        hermesUsage: model.hermesUsage,
+                        t3Error: model.t3ErrorText,
+                        hermesError: model.hermesErrorText)
                 }
             }
+            .listSectionSpacing(.compact)
             .toolbar(.hidden, for: .navigationBar)
             .refreshable {
                 await model.load()
@@ -159,26 +167,6 @@ struct AIUsageView: View {
         }
         return source.status
     }
-
-    private func staleLimitText(_ seconds: Int) -> String {
-        if seconds < 60 {
-            return seconds == 1 ? "1 second" : "\(seconds) seconds"
-        }
-        let minutes = seconds / 60
-        let rest = seconds % 60
-        let minuteText = minutes == 1 ? "1 minute" : "\(minutes) minutes"
-        if rest == 0 {
-            return minuteText
-        }
-        return "\(minuteText) \(rest) s"
-    }
-
-    private func dateText(_ date: Date) -> String {
-        let formatter = DateFormatter()
-        formatter.dateStyle = .none
-        formatter.timeStyle = .medium
-        return formatter.string(from: date)
-    }
 }
 
 struct SourceSection: View {
@@ -188,40 +176,25 @@ struct SourceSection: View {
     @State private var showCodexConnect = false
     @State private var showClaudeConnect = false
 
+    private var hasDetails: Bool {
+        source.error != nil || source.lastAttemptAt != nil
+    }
+
     var body: some View {
-        Section {
-            HStack {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
                 Text(source.displayName)
                     .font(.headline)
                 if status != "ok" {
-                    Spacer()
                     StatusBadge(status: status)
                 }
+                Spacer(minLength: 0)
             }
 
             // Times are only of interest when the values are not current.
             if status != "ok", let fetchedAt = source.fetchedAt {
                 Text("Last good \(fetchedAt.formatted(date: .abbreviated, time: .shortened))")
                     .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-
-            if status == "failed" || status == "stale" {
-                if let attempt = source.lastAttemptAt {
-                    Text("Last attempt \(attempt.formatted(date: .abbreviated, time: .shortened))")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                if let error = source.error {
-                    Text(error)
-                        .font(.footnote)
-                        .foregroundStyle(.red)
-                }
-            }
-
-            if let error = source.error, status == "not_connected" {
-                Text(error)
-                    .font(.footnote)
                     .foregroundStyle(.secondary)
             }
 
@@ -244,12 +217,33 @@ struct SourceSection: View {
                 }
             }
 
+            if status != "ok" && hasDetails {
+                DisclosureGroup("Details") {
+                    VStack(alignment: .leading, spacing: 2) {
+                        if let attempt = source.lastAttemptAt {
+                            Text("Last attempt \(attempt.formatted(date: .abbreviated, time: .shortened))")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        if let error = source.error {
+                            Text(error)
+                                .font(.caption)
+                                .foregroundStyle(
+                                    status == "failed" || status == "stale"
+                                        ? Color.red : Color.secondary)
+                        }
+                    }
+                }
+                .font(.caption)
+            }
+
             if source.provider == "openrouter" {
                 if let values = source.values {
                     OpenRouterRows(values: values, derived: source.derived)
                         .opacity(status == "ok" ? 1 : 0.5)
                 } else if status == "ok" || status == "stale" {
                     Text("No values in snapshot")
+                        .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
             }
@@ -261,36 +255,53 @@ struct OpenRouterRows: View {
     let values: ProviderValues
     let derived: Derived?
 
+    private var activityLines: [String] {
+        (values.details ?? []).filter { $0.hasPrefix("Activity unavailable") }
+    }
+
+    // Request counts need a management key; without one there is nothing to show.
+    private var showRequests: Bool {
+        derived?.needsManagementKey != true
+    }
+
     var body: some View {
-        VStack(spacing: 4) {
-            HStack(alignment: .firstTextBaseline) {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
                 Text("Balance left")
-                Spacer()
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
                 Text(values.balance.map { money($0.amount) } ?? "—")
                     .font(.title3.weight(.semibold))
                     .monospacedDigit()
+                Spacer(minLength: 0)
+                if let perDay = derived?.spendPerDay, let balance = values.balance {
+                    Text("~\(Int(max(balance.amount / perDay, 0))) days · \(money(perDay)) a day")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             }
-            if let perDay = derived?.spendPerDay, let balance = values.balance {
-                HStack {
-                    Text("About \(Int(max(balance.amount / perDay, 0))) days left")
-                    Spacer()
-                    Text("\(money(perDay)) a day")
+            if showRequests || !activityLines.isEmpty {
+                DisclosureGroup(showRequests ? "Requests" : "Activity") {
+                    VStack(alignment: .leading, spacing: 2) {
+                        if showRequests {
+                            row(
+                                "Requests, 7 days",
+                                derived?.requestsWeek.map { formatNumber($0.requests) } ?? "—")
+                            let month = derived?.requestsMonth
+                            let suffix = month?.complete == false ? " (incomplete)" : ""
+                            row(
+                                "Requests, this month",
+                                month.map { formatNumber($0.requests) + suffix } ?? "—")
+                        }
+                        ForEach(activityLines, id: \.self) { line in
+                            Text(line)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
                 }
                 .font(.caption)
-                .foregroundStyle(.secondary)
             }
-        }
-        // Request counts need a management key; without one there is nothing to show.
-        if derived?.needsManagementKey != true {
-            row("Requests, 7 days", derived?.requestsWeek.map { formatNumber($0.requests) } ?? "—")
-            let month = derived?.requestsMonth
-            let suffix = month?.complete == false ? " (incomplete)" : ""
-            row("Requests, this month", month.map { formatNumber($0.requests) + suffix } ?? "—")
-        }
-        ForEach((values.details ?? []).filter { $0.hasPrefix("Activity unavailable") }, id: \.self) { line in
-            Text(line)
-                .font(.caption)
-                .foregroundStyle(.secondary)
         }
     }
 
@@ -302,6 +313,7 @@ struct OpenRouterRows: View {
                 .monospacedDigit()
                 .foregroundStyle(.secondary)
         }
+        .font(.caption)
     }
 
     private func money(_ amount: Double) -> String {
