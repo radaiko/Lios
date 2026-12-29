@@ -236,13 +236,18 @@ struct PushedUsagePage: View {
                         }
                     }
                 }
+
+                DisclosureGroup("About these numbers") {
+                    Text(
+                        "Estimated at API prices — not a subscription charge. ≈ marks a LiteLLM estimate. Rows marked LiteLLM spend are what LiteLLM charged. Reasoning tokens are already part of output tokens."
+                    )
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                }
+                .font(.footnote)
             } header: {
                 if let sectionTitle {
                     Text(sectionTitle)
-                }
-            } footer: {
-                if metric == .cost {
-                    Text("≈ marks a LiteLLM estimate.")
                 }
             }
             .onChange(of: availableSources) { _, sources in
@@ -390,7 +395,10 @@ struct PushedUsagePage: View {
     }
 
     private var rankedModels: [T3ModelUsage] {
-        sortedModels(selectedPeriod?.models ?? [])
+        let models = (selectedPeriod?.models ?? []).filter {
+            ($0.tokens ?? 0) > 0 || ($0.costUsd ?? 0) > 0
+        }
+        return sortedModels(models)
     }
 
     private func sortedModels(_ models: [T3ModelUsage]) -> [T3ModelUsage] {
@@ -554,7 +562,6 @@ struct PushedUsagePage: View {
     private func hasUsage(_ period: T3UsagePeriod?) -> Bool {
         guard let period else { return false }
         return (period.displayTokens ?? 0) > 0
-            || !(period.models ?? []).isEmpty
             || (period.costUsd ?? 0) > 0
     }
 

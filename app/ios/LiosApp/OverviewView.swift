@@ -297,22 +297,20 @@ struct LimitRow: View {
                 VStack(alignment: .leading, spacing: 1) {
                     Text(title)
                         .font(.subheadline.weight(.medium))
-                    Text(verdict)
-                        .font(.caption)
-                        .foregroundStyle(dimmed ? .secondary : tint)
+                    verdictLine
                 }
                 Spacer(minLength: 0)
                 Text(remainingText)
                     .font(.title2.weight(.semibold))
                     .monospacedDigit()
-                    .foregroundStyle(dimmed ? .secondary : .primary)
+                    .foregroundStyle(inactive ? .secondary : .primary)
             }
             HStack(alignment: .center, spacing: 8) {
                 GeometryReader { area in
                     ZStack(alignment: .leading) {
                         Capsule().fill(.quaternary)
                         Capsule()
-                            .fill(dimmed ? .gray : color(provider))
+                            .fill(inactive ? .gray : color(provider))
                             .frame(width: area.size.width * remainingShare)
                         if let elapsed = limit.elapsed {
                             Rectangle()
@@ -326,7 +324,7 @@ struct LimitRow: View {
                     }
                 }
                 .frame(height: 12)
-                if let resetsAt = limit.resetsAt {
+                if let resetsAt = limit.resetsAt, resetsAt > now {
                     Text(countdownText(resetsAt, from: now))
                         .font(.caption2.monospacedDigit())
                         .foregroundStyle(.secondary)
@@ -337,6 +335,35 @@ struct LimitRow: View {
             }
         }
         .accessibilityElement(children: .combine)
+    }
+
+    @ViewBuilder
+    private var verdictLine: some View {
+        if resetPassed, let resetsAt = limit.resetsAt {
+            Text("reset passed \(dayTime(resetsAt)) · not current")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        } else {
+            HStack(alignment: .firstTextBaseline, spacing: 4) {
+                Text(verdict)
+                    .font(.caption)
+                    .foregroundStyle(inactive ? .secondary : tint)
+                if let resetsAt = limit.resetsAt {
+                    Text("· resets \(dayTime(resetsAt))")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
+
+    private var resetPassed: Bool {
+        guard let resetsAt = limit.resetsAt else { return false }
+        return resetsAt <= now
+    }
+
+    private var inactive: Bool {
+        dimmed || resetPassed
     }
 
     private var remainingPercent: Double {

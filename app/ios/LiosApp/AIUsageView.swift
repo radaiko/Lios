@@ -97,7 +97,7 @@ struct AIUsageView: View {
                         refreshAlertSection(errorText)
                     }
 
-                    if model.response == nil && !model.isLoading {
+                    if page == .limits && model.response == nil && !model.isLoading {
                         Section {
                             Text("No data yet. Set the server URL and token in Settings, then pull to refresh.")
                                 .font(.footnote)

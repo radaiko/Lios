@@ -565,8 +565,9 @@ alerts show on every page, and pull to refresh works on every page.
 Limits answers which of Claude and Codex to use. On top is one sentence of advice, when there
 is something to act on, and a short pace line. Below, each provider (Claude, Codex) has a header
 and a compact card per window (Session, Weekly and any per-model extras): the remaining
-percentage, the verdict, a bar filled to the remaining share in the provider's colour with a
-marker for the time remaining, and a reset countdown. The weekly graph and the "Week resets"
+percentage, the verdict with the exact reset time, a bar filled to the remaining share in the
+provider's colour with a marker for the time remaining, and a reset countdown (once the reset
+has passed it says so and is dimmed). The weekly graph and the "Week resets"
 line are in a collapsed "Week trend" disclosure. There is no projection during the first tenth
 of a window, and values that are not current take no part in the recommendation. A null
 `recommendation` means nothing to act on. Per-model weekly windows show only when reached or
@@ -586,7 +587,9 @@ total, the output token count and ranked model rows by tokens. On Total, one row
 and Hermes shows its value, its share and the other metric. Model rows show the provider/source
 caption and share of the known total, with a thin provider-coloured bar (anthropic orange,
 openai blue, otherwise teal); the Cost page marks a LiteLLM estimate with "≈" and shows "—"
-when there is no cost. Up to five model rows are shown, with a button for the rest. A source
+when there is no cost. All-zero model rows are left out, as are periods with no positive tokens
+or cost. Up to five model rows are shown, with a button for the rest, and a collapsed "About
+these numbers" disclosure explains the estimate markers and reasoning tokens. A source
 has data when its response has machines. Total is offered only when both T3 and Hermes have
 data and were loaded for the same day; with a single source the switcher is hidden and the
 section header names the source. Stale machines are flagged with the machine name and last
