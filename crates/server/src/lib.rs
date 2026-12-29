@@ -25,6 +25,7 @@ pub mod infra_api;
 pub mod infra_config;
 pub mod infra_store;
 pub mod litellm_pricing;
+pub mod litellm_spend;
 pub mod mail;
 pub mod mail_api;
 pub mod mail_classify;

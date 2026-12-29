@@ -1,8 +1,10 @@
-//! Estimated cost for usage of LiteLLM aliases, which T3 and Hermes cannot price.
+//! Cost for usage of LiteLLM aliases, which T3 and Hermes cannot price.
 //!
 //! The rates come from `GET {LITELLM_BASE_URL}/model/info` and are cached for a short
 //! time, because an alias's upstream model and rates can change from one day to the next.
-//! Nothing here can fail an upload: without rates a bucket stays unpriced.
+//! An alias without rates is priced from LiteLLM's spend log when that is set up (see
+//! [`crate::litellm_spend`]). Nothing here can fail an upload: without either a bucket
+//! stays unpriced.
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
@@ -14,12 +16,13 @@ use tokio::sync::Mutex;
 use tracing::warn;
 
 use crate::hermes_usage::HermesBucket;
+use crate::litellm_spend::{LiteLlmSpend, Usage};
 use crate::t3_usage::T3Bucket;
 
 pub const ALIAS_PREFIX: &str = "litellm/";
 pub const CACHE_TTL: Duration = Duration::from_secs(3600);
 /// Uploads that arrive together do not each wait for a LiteLLM that just failed.
-const FAILURE_TTL: Duration = Duration::from_secs(30);
+pub(crate) const FAILURE_TTL: Duration = Duration::from_secs(30);
 const TIMEOUT: Duration = Duration::from_secs(5);
 
 /// USD per token.
@@ -50,6 +53,7 @@ pub struct LiteLlmPricing {
     ttl: Duration,
     /// The last lookup; `None` rates mean it failed.
     cache: Mutex<Option<(Instant, Option<RateTable>)>>,
+    spend: Option<LiteLlmSpend>,
 }
 
 impl LiteLlmPricing {
@@ -64,7 +68,14 @@ impl LiteLlmPricing {
                 .build()?,
             ttl: CACHE_TTL,
             cache: Mutex::new(None),
+            spend: None,
         })
+    }
+
+    /// Price aliases that have no rates from what LiteLLM says they cost.
+    pub fn with_spend(mut self, spend: Option<LiteLlmSpend>) -> Self {
+        self.spend = spend;
+        self
     }
 
     pub fn with_ttl(mut self, ttl: Duration) -> Self {
@@ -72,9 +83,10 @@ impl LiteLlmPricing {
         self
     }
 
-    /// Set the estimate on every bucket of a LiteLLM alias that T3 left unpriced. A
-    /// bucket T3 priced in part is left alone, so that no token is counted twice.
-    pub async fn estimate(&self, buckets: &mut [T3Bucket]) {
+    /// Price every bucket of a LiteLLM alias that T3 left unpriced: from the alias's
+    /// rates, else from its spend. A bucket T3 priced in part is left alone, so that no
+    /// token is counted twice.
+    pub async fn estimate(&self, machine: &str, buckets: &mut [T3Bucket]) {
         let wanted = |b: &T3Bucket| {
             b.model.starts_with(ALIAS_PREFIX) && b.unpriced_tokens > 0 && b.cost_usd == 0.0
         };
@@ -84,10 +96,12 @@ impl LiteLlmPricing {
         let Some(rates) = self.rates().await else {
             return;
         };
-        let mut unknown = BTreeSet::new();
-        for bucket in buckets.iter_mut().filter(|b| wanted(b)) {
-            let alias = &bucket.model[ALIAS_PREFIX.len()..];
-            match rates.get(alias) {
+        let mut unrated = Vec::new();
+        for (index, bucket) in buckets.iter_mut().enumerate() {
+            if !wanted(bucket) {
+                continue;
+            }
+            match rates.get(&bucket.model[ALIAS_PREFIX.len()..]) {
                 Some(rates) => {
                     let cost = rates.cost(
                         bucket.uncached_input_tokens,
@@ -97,17 +111,42 @@ impl LiteLlmPricing {
                     );
                     bucket.estimated_cost_usd = cost.is_finite().then_some(cost);
                 }
-                None => {
-                    unknown.insert(alias.to_string());
+                None => unrated.push(index),
+            }
+        }
+        let costs = {
+            let usage: Vec<Usage> = unrated
+                .iter()
+                .map(|&i| &buckets[i])
+                .map(|b| Usage {
+                    day: &b.day,
+                    alias: &b.model[ALIAS_PREFIX.len()..],
+                    tokens: b.tokens(),
+                })
+                .collect();
+            let mut reported = HashMap::new();
+            for b in buckets.iter().filter(|b| b.cost_usd > 0.0) {
+                if let Some(alias) = b.model.strip_prefix(ALIAS_PREFIX) {
+                    *reported.entry((b.day.as_str(), alias)).or_default() += b.cost_usd;
                 }
+            }
+            self.spend_costs(machine, &usage, &reported).await
+        };
+        let mut unknown = BTreeSet::new();
+        for (index, cost) in unrated.into_iter().zip(costs) {
+            let bucket = &mut buckets[index];
+            bucket.litellm_spend_usd = cost;
+            if cost.is_none() {
+                unknown.insert(bucket.model[ALIAS_PREFIX.len()..].to_string());
             }
         }
         warn_unknown(unknown);
     }
 
-    /// Set the estimate on every Hermes bucket without a cost Hermes can be trusted on.
-    /// Hermes names a model by its alias, with or without the `litellm/` prefix.
-    pub async fn estimate_hermes(&self, buckets: &mut [HermesBucket]) {
+    /// The same for every Hermes bucket without a cost Hermes can be trusted on. Hermes
+    /// names a model by its alias, with or without the `litellm/` prefix. Spend is only
+    /// used for a model Hermes says it ran through LiteLLM.
+    pub async fn estimate_hermes(&self, machine: &str, buckets: &mut [HermesBucket]) {
         let wanted = |b: &HermesBucket| !b.has_trusted_cost() && b.tokens() > 0;
         if !buckets.iter().any(wanted) {
             return;
@@ -115,13 +154,15 @@ impl LiteLlmPricing {
         let Some(rates) = self.rates().await else {
             return;
         };
-        let mut unknown = BTreeSet::new();
-        for bucket in buckets.iter_mut().filter(|b| wanted(b)) {
-            let found = rates.get(&bucket.model).or_else(|| {
-                let alias = bucket.model.strip_prefix(ALIAS_PREFIX)?;
-                rates.get(alias)
-            });
-            match found {
+        let mut unrated = Vec::new();
+        for (index, bucket) in buckets.iter_mut().enumerate() {
+            if !wanted(bucket) {
+                continue;
+            }
+            match rates
+                .get(&bucket.model)
+                .or_else(|| rates.get(bucket.alias()))
+            {
                 Some(rates) => {
                     let cost = rates.cost(
                         bucket.input_tokens,
@@ -131,12 +172,46 @@ impl LiteLlmPricing {
                     );
                     bucket.litellm_cost_usd = cost.is_finite().then_some(cost);
                 }
-                None => {
-                    unknown.insert(bucket.model.clone());
-                }
+                None => unrated.push(index),
             }
         }
-        warn_unknown(unknown);
+        let (routed, mut other): (Vec<usize>, Vec<usize>) =
+            unrated.into_iter().partition(|&i| buckets[i].via_litellm());
+        let costs = {
+            let usage: Vec<Usage> = routed
+                .iter()
+                .map(|&i| &buckets[i])
+                .map(|b| Usage {
+                    day: &b.day,
+                    alias: b.alias(),
+                    tokens: b.tokens(),
+                })
+                .collect();
+            let mut reported = HashMap::new();
+            for b in buckets.iter().filter(|b| b.via_litellm()) {
+                *reported.entry((b.day.as_str(), b.alias())).or_default() += b.reported_cost_usd();
+            }
+            self.spend_costs(machine, &usage, &reported).await
+        };
+        for (index, cost) in routed.into_iter().zip(costs) {
+            buckets[index].litellm_spend_usd = cost;
+            if cost.is_none() {
+                other.push(index);
+            }
+        }
+        warn_unknown(other.iter().map(|&i| buckets[i].model.clone()).collect());
+    }
+
+    async fn spend_costs(
+        &self,
+        machine: &str,
+        usage: &[Usage<'_>],
+        reported: &HashMap<(&str, &str), f64>,
+    ) -> Vec<Option<f64>> {
+        match &self.spend {
+            Some(spend) => spend.costs(machine, usage, reported).await,
+            None => vec![None; usage.len()],
+        }
     }
 
     async fn rates(&self) -> Option<RateTable> {
@@ -179,7 +254,7 @@ impl LiteLlmPricing {
 fn warn_unknown(unknown: BTreeSet<String>) {
     if !unknown.is_empty() {
         let names: Vec<String> = unknown.into_iter().take(10).collect();
-        warn!("LiteLLM has no rates for: {}", names.join(", "));
+        warn!("LiteLLM has no price for: {}", names.join(", "));
     }
 }
 

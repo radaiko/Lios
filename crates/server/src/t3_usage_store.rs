@@ -23,6 +23,7 @@ CREATE TABLE IF NOT EXISTS t3_usage_buckets (
     cost_usd REAL NOT NULL,
     unpriced_tokens INTEGER NOT NULL,
     estimated_cost_usd REAL,
+    litellm_spend_usd REAL,
     PRIMARY KEY (machine, day, provider, model)
 );
 CREATE INDEX IF NOT EXISTS idx_t3_usage_buckets_day
@@ -46,6 +47,7 @@ pub struct T3UsageRow {
     pub cost_usd: f64,
     pub unpriced_tokens: u64,
     pub estimated_cost_usd: Option<f64>,
+    pub litellm_spend_usd: Option<f64>,
 }
 
 #[derive(Debug, Clone)]
@@ -54,13 +56,19 @@ pub struct T3MachineRecord {
     pub last_uploaded_at: String,
 }
 
-/// Add the column that databases from before the estimates lack.
+/// Add the columns that databases from before the LiteLLM costs lack.
 pub(crate) fn migrate(conn: &Connection) -> Result<(), rusqlite::Error> {
-    let present = conn
-        .prepare("SELECT 1 FROM pragma_table_info('t3_usage_buckets') WHERE name = ?1")?
-        .exists(["estimated_cost_usd"])?;
-    if !present {
-        conn.execute_batch("ALTER TABLE t3_usage_buckets ADD COLUMN estimated_cost_usd REAL")?;
+    for (table, column) in [
+        ("t3_usage_buckets", "estimated_cost_usd"),
+        ("t3_usage_buckets", "litellm_spend_usd"),
+        ("hermes_usage_buckets", "litellm_spend_usd"),
+    ] {
+        let present = conn
+            .prepare("SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2")?
+            .exists([table, column])?;
+        if !present {
+            conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} REAL"))?;
+        }
     }
     Ok(())
 }
@@ -87,8 +95,9 @@ impl Store {
                 "INSERT OR REPLACE INTO t3_usage_buckets
                      (machine, day, provider, model, uncached_input_tokens,
                       cached_input_tokens, cache_creation_tokens, output_tokens,
-                      reasoning_tokens, cost_usd, unpriced_tokens, estimated_cost_usd)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                      reasoning_tokens, cost_usd, unpriced_tokens, estimated_cost_usd,
+                      litellm_spend_usd)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             )?;
             for bucket in buckets {
                 stmt.execute(params![
@@ -104,6 +113,7 @@ impl Store {
                     bucket.cost_usd,
                     bucket.unpriced_tokens as i64,
                     bucket.estimated_cost_usd,
+                    bucket.litellm_spend_usd,
                 ])?;
             }
         }
@@ -127,7 +137,7 @@ impl Store {
         let mut stmt = conn.prepare(
             "SELECT day, provider, model, uncached_input_tokens, cached_input_tokens,
                     cache_creation_tokens, output_tokens, reasoning_tokens, cost_usd,
-                    unpriced_tokens, estimated_cost_usd
+                    unpriced_tokens, estimated_cost_usd, litellm_spend_usd
              FROM t3_usage_buckets
              WHERE day >= ?1 AND day <= ?2
              ORDER BY day, provider, model",
@@ -145,6 +155,7 @@ impl Store {
                 cost_usd: row.get::<_, f64>(8)?.max(0.0),
                 unpriced_tokens: nonneg(row.get::<_, i64>(9)?),
                 estimated_cost_usd: row.get(10)?,
+                litellm_spend_usd: row.get(11)?,
             })
         })?;
         rows.collect()
@@ -174,10 +185,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn migrate_adds_the_estimate_column_once_and_keeps_rows() {
+    fn migrate_adds_the_cost_columns_once_and_keeps_rows() {
         let conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch(&SCHEMA.replace("    estimated_cost_usd REAL,\n", ""))
-            .unwrap();
+        let old = |schema: &str| {
+            schema.replace(
+                "    estimated_cost_usd REAL,\n    litellm_spend_usd REAL,\n",
+                "",
+            )
+        };
+        conn.execute_batch(&old(SCHEMA)).unwrap();
+        conn.execute_batch(
+            &crate::hermes_usage_store::SCHEMA.replace("    litellm_spend_usd REAL,\n", ""),
+        )
+        .unwrap();
         conn.execute(
             "INSERT INTO t3_usage_buckets VALUES ('m','2030-01-01','p','x',1,0,0,0,0,0.5,0)",
             [],
@@ -185,13 +205,15 @@ mod tests {
         .unwrap();
         migrate(&conn).unwrap();
         migrate(&conn).unwrap();
-        let row: (f64, Option<f64>) = conn
+        let row: (f64, Option<f64>, Option<f64>) = conn
             .query_row(
-                "SELECT cost_usd, estimated_cost_usd FROM t3_usage_buckets",
+                "SELECT cost_usd, estimated_cost_usd, litellm_spend_usd FROM t3_usage_buckets",
                 [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .unwrap();
-        assert_eq!(row, (0.5, None));
+        assert_eq!(row, (0.5, None, None));
+        conn.prepare("SELECT litellm_spend_usd FROM hermes_usage_buckets")
+            .unwrap();
     }
 }
