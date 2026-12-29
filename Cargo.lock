@@ -847,6 +847,7 @@ dependencies = [
  "http-body-util",
  "lios-connector-sdk",
  "lios-connectors",
+ "log",
  "reqwest",
  "rusqlite",
  "serde",

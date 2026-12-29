@@ -16,6 +16,7 @@ use chrono::{DateTime, Utc};
 use lios_connector_sdk::{ConnectorError, ErrorKind, FindingKind, InfraFinding, Severity};
 use serde_json::Value;
 use tokio_tungstenite::tungstenite::handshake::client::generate_key;
+use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
 use tokio_tungstenite::tungstenite::protocol::Role;
 use tokio_tungstenite::WebSocketStream;
 
@@ -155,19 +156,28 @@ impl<'a> Client<'a> {
         let failed = |e: reqwest::Error| {
             ConnectorError::network(format!("{what}: {}", transport_reason(&e)))
         };
+        let key = generate_key();
         let response = self
             .http
             .get(url)
             .header("Connection", "Upgrade")
             .header("Upgrade", "websocket")
             .header("Sec-WebSocket-Version", "13")
-            .header("Sec-WebSocket-Key", generate_key())
+            .header("Sec-WebSocket-Key", &key)
             .send()
             .await
             .map_err(failed)?;
         let status = response.status();
         if status != reqwest::StatusCode::SWITCHING_PROTOCOLS {
             return Err(ConnectorError::http(status.as_u16(), what));
+        }
+        let header = |name: &str| response.headers().get(name).and_then(|v| v.to_str().ok());
+        let accepted = header("Upgrade").is_some_and(|v| v.eq_ignore_ascii_case("websocket"))
+            && header("Sec-WebSocket-Accept") == Some(&derive_accept_key(key.as_bytes()));
+        if !accepted {
+            return Err(ConnectorError::parse(format!(
+                "{what}: the answer is not a WebSocket"
+            )));
         }
         let upgraded = response.upgrade().await.map_err(failed)?;
         Ok(WebSocketStream::from_raw_socket(upgraded, Role::Client, None).await)

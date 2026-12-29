@@ -104,11 +104,13 @@ impl Session {
             let mut answer: Value = serde_json::from_str(&text).map_err(|_| {
                 ConnectorError::parse(format!("{what}: the answer is not valid JSON"))
             })?;
-            // Anything else is a notification.
-            if answer["id"] != id {
+            let error = answer.get("error").filter(|e| !e.is_null());
+            // A request the server cannot read is refused without an id. Anything
+            // else with another id is a notification.
+            if answer["id"] != id && !(answer["id"].is_null() && error.is_some()) {
                 continue;
             }
-            if let Some(error) = answer.get("error").filter(|e| !e.is_null()) {
+            if let Some(error) = error {
                 return Err(call_error(error, what));
             }
             return answer

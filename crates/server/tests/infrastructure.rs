@@ -22,6 +22,7 @@ use lios_server::infra::InfraService;
 use lios_server::infra_config::{CheckDefault, InCluster, InfraDefaults};
 use lios_server::store::Store;
 use serde_json::{json, Value};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tower::ServiceExt;
 
 const TOKEN: &str = "test-token-0123456789abcdef";
@@ -876,6 +877,8 @@ struct NasMock {
     calls: Vec<(String, Value)>,
     /// The `Authorization` header of every handshake.
     handshakes: Vec<Option<String>>,
+    /// Errors are sent with a null id, as for a request that cannot be read.
+    no_error_id: bool,
 }
 
 #[derive(Clone)]
@@ -935,10 +938,10 @@ async fn rpc(mock: Arc<Mutex<NasMock>>, mut socket: WebSocket) {
         let request: Value = serde_json::from_str(&text).unwrap();
         assert_eq!(request["jsonrpc"], "2.0");
         let method = request["method"].as_str().unwrap().to_string();
-        let answer = {
+        let (answer, no_error_id) = {
             let mut mock = mock.lock().unwrap();
             mock.calls.push((method.clone(), request["params"].clone()));
-            mock.answers.get(&method).cloned()
+            (mock.answers.get(&method).cloned(), mock.no_error_id)
         };
         let (key, value) = match answer {
             Some(Ok(result)) => ("result", result),
@@ -950,6 +953,9 @@ async fn rpc(mock: Arc<Mutex<NasMock>>, mut socket: WebSocket) {
         };
         let mut reply = json!({ "jsonrpc": "2.0", "id": request["id"] });
         reply[key] = value;
+        if key == "error" && no_error_id {
+            reply["id"] = Value::Null;
+        }
         // A notification first: it is not the answer.
         let notice = json!({ "jsonrpc": "2.0", "method": "collection_update", "params": {} });
         for message in [notice, reply] {
@@ -1085,6 +1091,73 @@ async fn a_rejected_truenas_key_asks_nothing_else() {
     );
     assert_eq!(nas.calls().len(), 1);
     assert!(!body.to_string().contains("nas-secret-key"));
+}
+
+#[tokio::test]
+async fn a_truenas_error_without_an_id_is_not_waited_out() {
+    let nas = nas().await;
+    nas.set("auth.login_with_api_key", Err(json!({ "code": -32700 })));
+    nas.mock.lock().unwrap().no_error_id = true;
+    let lios = lios(
+        "nas-null-id",
+        defaults(&[
+            ("truenas", "url", &nas.url),
+            ("truenas", "api_key", "nas-key"),
+        ]),
+    );
+    let body = tokio::time::timeout(Duration::from_secs(5), lios.poll("truenas"))
+        .await
+        .expect("answered at once");
+    assert_eq!(
+        source(&body, "truenas")["error"],
+        "login: TrueNAS could not answer"
+    );
+}
+
+/// An upgrade without the proof that the other side speaks WebSocket. Returns the
+/// address and, once the client has hung up, what it sent after the handshake.
+async fn false_upgrade(headers: &'static str) -> (String, tokio::task::JoinHandle<Vec<u8>>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let after = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut request = Vec::new();
+        while !request.ends_with(b"\r\n\r\n") {
+            request.push(stream.read_u8().await.unwrap());
+        }
+        let answer = format!("HTTP/1.1 101 Switching Protocols\r\n{headers}\r\n");
+        stream.write_all(answer.as_bytes()).await.unwrap();
+        let mut after = Vec::new();
+        let _ = stream.read_to_end(&mut after).await;
+        after
+    });
+    (url, after)
+}
+
+#[tokio::test]
+async fn the_truenas_key_waits_for_a_real_websocket() {
+    for headers in [
+        "Connection: Upgrade\r\nUpgrade: websocket\r\n",
+        "Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: wrong\r\n",
+    ] {
+        let (url, after) = false_upgrade(headers).await;
+        let lios = lios(
+            "nas-false-upgrade",
+            defaults(&[("truenas", "url", &url), ("truenas", "api_key", "nas-key")]),
+        );
+        let body = lios.poll("truenas").await;
+        assert_eq!(
+            source(&body, "truenas")["error"],
+            "pools: the answer is not a WebSocket"
+        );
+        assert!(after.await.unwrap().is_empty());
+    }
+}
+
+/// A trace record of the WebSocket library would hold a token.
+#[test]
+fn frames_are_never_traced() {
+    assert!(log::STATIC_MAX_LEVEL <= log::LevelFilter::Debug);
 }
 
 #[tokio::test]
