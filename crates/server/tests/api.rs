@@ -1739,7 +1739,11 @@ async fn latest_compares_claude_and_codex() {
 async fn health_takes_steps_and_sleep_and_replaces_a_window() {
     let store = Arc::new(Store::open_in_memory().unwrap());
     let app = router(state(store.clone()));
-    let start = Utc::now() - chrono::Duration::hours(10);
+    // 23:00 UTC is always at night in Europe/Vienna, and two days ago is recent.
+    let start = (Utc::now().date_naive() - chrono::Duration::days(2))
+        .and_hms_opt(23, 0, 0)
+        .unwrap()
+        .and_utc();
     let item = |id: &str, metric: &str, value: f64, unit: &str| {
         json!({ "id": id, "metric": metric, "value": value, "unit": unit,
                 "measured_at": start.to_rfc3339() })

@@ -524,6 +524,16 @@ mod tests {
     }
 
     #[test]
+    fn a_lone_step_sample_from_days_ago_has_nothing_to_show() {
+        let now = at("2026-03-20T12:00:00Z");
+        let samples = [sample("steps", now - Duration::days(5), 1200.0)];
+        let result = steps(&samples, Some(now), now, Tz::UTC).unwrap();
+        assert_eq!(result.today, None);
+        assert!(result.today_curve.is_empty());
+        assert!(result.usual_curve.is_empty());
+    }
+
+    #[test]
     fn a_single_heavy_reading_moves_the_trend_only_a_little() {
         let start = at("2026-03-01T07:00:00Z");
         let mut samples: Vec<HealthMeasurement> = (0..20)

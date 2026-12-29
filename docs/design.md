@@ -415,8 +415,9 @@ categories: an Apple Watch records stages instead of the unspecified `sleep_asle
 
 Limits of the continuity part: awake samples are not uploaded, so only gaps are seen. A
 second source that reports one unbroken stretch (for example the iPhone next to a Watch)
-hides them. A gap of more than 90 minutes splits a sleep, and only the longest part is
-the night, which then shows as a shorter night instead.
+hides them. A gap of more than 90 minutes splits a sleep. The longest part per wake-up
+date is kept, so parts ending on different dates (for example 20:00–23:00 and
+01:00–06:00) become two nights.
 
 ### What the Health tab shows
 

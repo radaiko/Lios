@@ -153,7 +153,10 @@ struct HealthView: View {
     private func serverSections(_ response: HealthResponse) -> some View {
         let status = model.effectiveStatus(response, at: clock)
         let sleep = showSleep ? response.sleep : nil
-        let steps = showSteps ? response.steps : nil
+        let steps = (showSteps ? response.steps : nil).flatMap { summary -> StepsSummary? in
+            (summary.today != nil || !summary.todayCurve.isEmpty || !summary.usualCurve.isEmpty)
+                ? summary : nil
+        }
         let latest = showWeight ? response.latest : nil
         let nothingUploaded = response.latest == nil && response.sleep == nil && response.steps == nil
         if !showWeight && !showSleep && !showSteps {
