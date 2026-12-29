@@ -557,7 +557,7 @@ loaded values marked as not current without affecting the rest of the tab. The H
 usage section works the same, but stays with a note while no machine has uploaded; it is
 hidden only when the server answers 404. When both have uploads, a Total usage section
 above them adds the two up in the app, one row per model (`litellm/x` and `x` are one
-model). Missing
+model). It is left out while the two were loaded for different days. Missing
 values are shown as "—", never 0.
 
 ## License

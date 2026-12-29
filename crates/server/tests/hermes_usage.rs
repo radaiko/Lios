@@ -226,9 +226,9 @@ async fn periods_sum_by_utc_day_and_trust_only_named_costs() {
     let (app, store) = new_app();
     let mut unknown_with_cost = bucket(&day(0), "mixed");
     unknown_with_cost["estimated_cost_usd"] = json!(9.0);
-    let mut billed = priced(&day(0), "billed", 9.0);
+    let mut billed = priced(&day(0), "billed", 0.25);
     billed["cost_status"] = json!("actual");
-    billed["actual_cost_usd"] = json!(0.5);
+    billed["actual_cost_usd"] = json!(0.25);
     let free = priced(&day(6), "free", 0.0);
     let buckets = vec![
         priced(&day(0), "mixed", 0.25),
@@ -395,4 +395,7 @@ async fn a_failed_price_request_keeps_the_upload_and_the_key_out_of_the_log() {
     let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
     assert!(text.contains("HTTP 500"), "{text}");
     assert!(!text.contains(PRICING_KEY));
+    // The next upload does not wait for LiteLLM again.
+    upload_today(&app, vec![work("deepseek-cheap")]).await;
+    assert_eq!(mock.lock().unwrap().calls, 1);
 }

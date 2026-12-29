@@ -49,14 +49,13 @@ impl HermesBucket {
         known(&self.cost_status) && known(&self.cost_source)
     }
 
-    /// The cost Hermes itself reported, the billed one before its estimate.
+    /// The cost Hermes itself reported. The collector keeps one of the two per row, so
+    /// in a bucket they cover different usage and add up.
     pub fn reported_cost_usd(&self) -> f64 {
         if !self.has_trusted_cost() {
             0.0
-        } else if self.actual_cost_usd > 0.0 {
-            self.actual_cost_usd
         } else {
-            self.estimated_cost_usd
+            self.actual_cost_usd + self.estimated_cost_usd
         }
     }
 }

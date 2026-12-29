@@ -110,7 +110,9 @@ struct AIUsageView: View {
 
                 // With one source only, the total would repeat its section.
                 if let t3Usage = model.t3Usage, !(t3Usage.machines ?? []).isEmpty,
-                    let hermesUsage = model.hermesUsage, !(hermesUsage.machines ?? []).isEmpty
+                    let hermesUsage = model.hermesUsage, !(hermesUsage.machines ?? []).isEmpty,
+                    // After a failed refresh across midnight the days differ.
+                    t3Usage.periods?.today?.untilDay == hermesUsage.periods?.today?.untilDay
                 {
                     PushedUsageSection(
                         title: "Total usage",

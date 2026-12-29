@@ -177,8 +177,10 @@ Summing and the response shape are shared with T3.
 **Day.** Hermes keeps one running total per session, model, provider and task, with
 `first_seen` and `last_seen`. The whole row counts on the UTC day of `last_seen`. This needs
 no state on the host and re-uploads are stable, because an upload replaces its day range.
-The limit: when a session is idle for longer than the upload window (7 days) and then used
-again, its earlier total stays on the old day and is counted again on the new one.
+The limit: when a session is used again and its last use is older than the upload window
+(7 UTC days, so from a little over 6 days idle), its earlier total stays on the old day and
+is counted again on the new one. Uploading with `--days 30` again corrects the periods the
+app shows.
 
 **Sessions.** Every usage row counts, also of archived or hidden sessions: the tokens were
 spent. The `sessions` table is not read. A session that Hermes deletes leaves the totals of
@@ -189,7 +191,8 @@ the days still in the upload window.
 
 **Cost.** Hermes writes 0.0 for a model it cannot price. A bucket's cost is trusted when
 `cost_status` and `cost_source` are both set and neither is `unknown` or `none`;
-`actual_cost_usd` is preferred over `estimated_cost_usd`, and zero means a free model. All
+per row the collector keeps `actual_cost_usd` in place of `estimated_cost_usd`, and zero
+means a free model. All
 other buckets are priced by model name (with or without `litellm/`) from `/model/info`, as
 for T3; without rates their tokens are unpriced. The collector keeps buckets with different
 status and source apart, so trusted and untrusted rows of one model never mix. Within one

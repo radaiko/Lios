@@ -147,6 +147,32 @@ class CollectTests(Base):
         )
         self.assertEqual(len(self.payload("--days", "30")["buckets"]), 4)
 
+    def test_the_billed_cost_is_chosen_row_by_row(self):
+        labels = {"cost_status": "actual", "cost_source": "provider_cost_api"}
+        make_db(
+            self.hermes / "state.db",
+            [
+                row(estimated_cost_usd=9.0, actual_cost_usd=0.5, **labels),
+                row(estimated_cost_usd=1.0, **labels),
+            ],
+        )
+        bucket = self.payload()["buckets"][0]
+        self.assertEqual((bucket["actual_cost_usd"], bucket["estimated_cost_usd"]), (0.5, 1.0))
+
+    @unittest.skipIf(os.geteuid() == 0, "root reads everything")
+    def test_an_inaccessible_profile_uploads_nothing(self):
+        make_db(self.hermes / "state.db", [row()])
+        profile = self.hermes / "profiles" / "dev"
+        make_db(profile / "state.db", [row()])
+        for locked in (profile, profile.parent):
+            locked.chmod(0)
+            try:
+                done = self.run_script("--dry-run")
+            finally:
+                locked.chmod(0o700)
+            self.assertEqual(done.returncode, 1, done.stdout)
+            self.assertIn("cannot", done.stderr)
+
     def test_cost_variants_stay_apart(self):
         make_db(
             self.hermes / "state.db",
@@ -217,7 +243,7 @@ class CollectTests(Base):
 
 
 class UploadTests(Base):
-    def serve(self, status, accept=True):
+    def serve(self, status, accept=True, error="nope"):
         received = []
 
         class Handler(BaseHTTPRequestHandler):
@@ -225,7 +251,7 @@ class UploadTests(Base):
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 received.append((self.path, self.headers["Authorization"], body))
                 reply = json.dumps(
-                    {"accepted": len(body["buckets"]) if accept else 0, "error": "nope"}
+                    {"accepted": len(body["buckets"]) if accept else 0, "error": error}
                 ).encode()
                 self.send_response(status)
                 self.send_header("Content-Length", str(len(reply)))
@@ -261,6 +287,18 @@ class UploadTests(Base):
             done = self.run_script(LIOS_URL=url, LIOS_HERMES_UPLOAD_TOKEN=TOKEN)
             self.assertEqual(done.returncode, 1, status)
             self.assertNotIn(TOKEN, done.stdout + done.stderr)
+
+    def test_the_token_stays_out_of_errors(self):
+        make_db(self.hermes / "state.db", [row()])
+        url, _ = self.serve(401, error=f"bad header: Bearer {TOKEN}")
+        done = self.run_script(LIOS_URL=url, LIOS_HERMES_UPLOAD_TOKEN=TOKEN)
+        self.assertEqual(done.returncode, 1)
+        self.assertNotIn(TOKEN, done.stderr)
+        two_lines = self.home / "token"
+        two_lines.write_text(f"{TOKEN}\n{TOKEN}\n")
+        done = self.run_script(LIOS_URL=url, LIOS_HERMES_UPLOAD_TOKEN_FILE=str(two_lines))
+        self.assertEqual(done.returncode, 1)
+        self.assertNotIn(TOKEN, done.stderr)
 
     def test_machine_name_is_required(self):
         make_db(self.hermes / "state.db", [row()])

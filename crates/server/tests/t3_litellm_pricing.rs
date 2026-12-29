@@ -261,7 +261,9 @@ async fn failures_leave_usage_unpriced_and_the_key_out_of_the_log() {
     );
     let (url, mock) = mock_litellm().await;
     let store = Arc::new(Store::open_in_memory().unwrap());
-    let app_under_test = app(store.clone(), Some(pricing(&url)));
+    // Without caching, so that every status is asked for.
+    let uncached = pricing(&url).with_ttl(Duration::ZERO);
+    let app_under_test = app(store.clone(), Some(uncached));
     let buckets = || vec![unpriced("litellm/deepseek-cheap")];
 
     for status in [403, 500, 302] {

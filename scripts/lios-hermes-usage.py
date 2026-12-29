@@ -16,6 +16,7 @@ import math
 import os
 import pathlib
 import sqlite3
+import stat
 import sys
 import time
 import urllib.error
@@ -59,19 +60,39 @@ def warn(message):
     print(f"lios-hermes-usage: warning: {message}", file=sys.stderr)
 
 
+def is_file(path):
+    """Like Path.is_file, but an unreadable path is an error and not "no file"."""
+    try:
+        return stat.S_ISREG(os.stat(path).st_mode)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError as e:
+        # A partial upload would erase this profile's days.
+        raise CollectorError(f"cannot access {path}: {e.strerror}") from None
+
+
+def profile_names(home):
+    try:
+        with os.scandir(home / "profiles") as entries:
+            return sorted(entry.name for entry in entries)
+    except FileNotFoundError:
+        return []
+    except OSError as e:
+        raise CollectorError(f"cannot list Hermes profiles: {e.strerror}") from None
+
+
 def discover(home, wanted):
     """Return (profile, state.db path) pairs; `wanted` limits them to those names."""
-    found = {}
-    if (home / "state.db").is_file():
-        found[DEFAULT_PROFILE] = home / "state.db"
-    for path in sorted(home.glob("profiles/*/state.db")):
-        if path.is_file():
-            found[path.parent.name] = path
-    if wanted:
-        missing = sorted(set(wanted) - set(found))
-        if missing:
-            raise CollectorError(f"no state.db for HERMES_PROFILE {', '.join(missing)}")
-        found = {name: path for name, path in found.items() if name in wanted}
+    candidates = [(DEFAULT_PROFILE, home / "state.db")]
+    candidates += [(name, home / "profiles" / name / "state.db") for name in profile_names(home)]
+    found = {
+        name: path
+        for name, path in candidates
+        if (not wanted or name in wanted) and is_file(path)
+    }
+    missing = sorted(set(wanted) - set(found))
+    if missing:
+        raise CollectorError(f"no state.db for HERMES_PROFILE {', '.join(missing)}")
     if not found:
         # An empty upload would erase this machine's days on the server.
         raise CollectorError(f"no Hermes state.db found under {home}")
@@ -149,6 +170,9 @@ def parse_row(row):
         if not is_number(value) or value < 0:
             raise BadRow
         values[field] = float(value)
+    # The billed cost replaces the estimate of the same usage.
+    if values["actual_cost_usd"] > 0:
+        values["estimated_cost_usd"] = 0.0
     return day, key, values
 
 
@@ -206,6 +230,14 @@ def build_payload(databases, machine, since, until):
 
 
 def read_token():
+    token = configured_token()
+    # Anything else makes urllib fail with the whole header in its message.
+    if not all("!" <= ch <= "~" for ch in token):
+        raise CollectorError("the upload token must be one line of printable ASCII")
+    return token
+
+
+def configured_token():
     token = os.environ.get("LIOS_HERMES_UPLOAD_TOKEN", "").strip()
     if token:
         return token
@@ -271,11 +303,13 @@ def send_payload(payload, url, token):
         detail = ""
         try:
             text = e.read().decode("utf-8", "replace").strip()
+            # A proxy or debug server may echo the request headers.
+            text = text.replace(token, "[token]")
             if text:
                 try:
                     parsed = json.loads(text)
                     if isinstance(parsed, dict) and isinstance(parsed.get("error"), str):
-                        detail = f": {parsed['error'][:200]}"
+                        detail = f": {parsed['error'].replace(token, '[token]')[:200]}"
                     else:
                         detail = f": {text[:200]}"
                 except json.JSONDecodeError:

@@ -18,6 +18,8 @@ use crate::t3_usage::T3Bucket;
 
 pub const ALIAS_PREFIX: &str = "litellm/";
 pub const CACHE_TTL: Duration = Duration::from_secs(3600);
+/// Uploads that arrive together do not each wait for a LiteLLM that just failed.
+const FAILURE_TTL: Duration = Duration::from_secs(30);
 const TIMEOUT: Duration = Duration::from_secs(5);
 
 /// USD per token.
@@ -46,7 +48,8 @@ pub struct LiteLlmPricing {
     key: String,
     http: reqwest::Client,
     ttl: Duration,
-    cache: Mutex<Option<(Instant, RateTable)>>,
+    /// The last lookup; `None` rates mean it failed.
+    cache: Mutex<Option<(Instant, Option<RateTable>)>>,
 }
 
 impl LiteLlmPricing {
@@ -139,8 +142,12 @@ impl LiteLlmPricing {
     async fn rates(&self) -> Option<RateTable> {
         let mut cache = self.cache.lock().await;
         if let Some((at, rates)) = cache.as_ref() {
-            if at.elapsed() < self.ttl {
-                return Some(rates.clone());
+            let ttl = match rates {
+                Some(_) => self.ttl,
+                None => self.ttl.min(FAILURE_TTL),
+            };
+            if at.elapsed() < ttl {
+                return rates.clone();
             }
         }
         let fetched = get_json(
@@ -156,12 +163,12 @@ impl LiteLlmPricing {
         match fetched {
             Ok(rates) => {
                 let rates = Arc::new(rates);
-                *cache = Some((Instant::now(), rates.clone()));
+                *cache = Some((Instant::now(), Some(rates.clone())));
                 Some(rates)
             }
             Err(message) => {
                 // Old rates are not used: they may no longer be the alias's rates.
-                *cache = None;
+                *cache = Some((Instant::now(), None));
                 warn!("LiteLLM usage stays unpriced: {message}");
                 None
             }
