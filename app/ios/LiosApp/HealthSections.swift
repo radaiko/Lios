@@ -120,40 +120,12 @@ struct SleepSection: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
-            ForEach(sleep.nights.reversed()) { night in
-                row(night)
-            }
         }
     }
 
     private var legend: String {
         let score = "Above each night: its sleep score, 0 to 100, computed by Lios."
         return sleep.usual == nil ? score : "\(score) Dotted lines: your usual bedtime and wake-up."
-    }
-
-    private func row(_ night: SleepNight) -> some View {
-        HStack {
-            VStack(alignment: .leading) {
-                Text(dayLabel(night.date))
-                Text("\(clockTime(night.bedOffset)) to \(clockTime(night.wakeOffset)) · \(duration(night.asleepMinutes))")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-            Spacer()
-            Text(night.score.map(String.init) ?? "—")
-                .font(.headline)
-                .monospacedDigit()
-        }
-        .accessibilityElement(children: .combine)
-    }
-
-    /// "2026-12-29" as "Tue, Dec 29" in the phone's language.
-    private func dayLabel(_ date: String) -> String {
-        guard let day = try? Date(date, strategy: .iso8601.year().month().day()) else { return date }
-        var style = Date.FormatStyle.dateTime.weekday(.abbreviated).month(.abbreviated).day()
-        // The date was read as midnight UTC.
-        style.timeZone = .gmt
-        return day.formatted(style)
     }
 
     private func stages(_ night: SleepNight) -> String {
