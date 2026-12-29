@@ -404,7 +404,8 @@ output instead of running `t3` (it must carry valid `sinceDay`/`untilDay`), and
 a short message, while malformed records only print a warning. Uploads refuse HTTP
 redirects (so the bearer token is never forwarded) and require HTTP 200 with an
 `accepted` count matching the buckets sent. Cost is an estimate at API list prices, not
-a subscription charge; periods with unpriced tokens are marked incomplete.
+a subscription charge; the API flags periods with unpriced
+tokens as `cost_incomplete`, which the app does not show.
 
 T3 has no prices for LiteLLM aliases such as `litellm/deepseek-cheap`. With
 `LIOS_LITELLM_PRICING_KEY` and `LITELLM_BASE_URL` set, the server reads the alias's rates
