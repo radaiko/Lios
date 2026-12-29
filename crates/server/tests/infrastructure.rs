@@ -6,9 +6,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::body::Body;
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::State;
 use axum::http::{HeaderMap, Method, Request, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
+use axum::routing::get;
 use axum::Router;
 use chrono::Utc;
 use chrono_tz::Tz;
@@ -864,16 +866,120 @@ async fn k3s_inside_the_cluster_keeps_its_token_there() {
     assert!(elsewhere.seen().is_empty());
 }
 
+/// A mock TrueNAS: JSON-RPC over a WebSocket at `/api/current`. A method without an
+/// answer does not exist, as on the real one.
+#[derive(Default)]
+struct NasMock {
+    /// Method to `result` or `error`.
+    answers: HashMap<String, Result<Value, Value>>,
+    /// `(method, params)` of every call.
+    calls: Vec<(String, Value)>,
+    /// The `Authorization` header of every handshake.
+    handshakes: Vec<Option<String>>,
+}
+
+#[derive(Clone)]
+struct Nas {
+    url: String,
+    mock: Arc<Mutex<NasMock>>,
+}
+
+impl Nas {
+    fn set(&self, method: &str, answer: Result<Value, Value>) {
+        let mut mock = self.mock.lock().unwrap();
+        mock.answers.insert(method.to_string(), answer);
+    }
+
+    fn remove(&self, method: &str) {
+        self.mock.lock().unwrap().answers.remove(method);
+    }
+
+    fn calls(&self) -> Vec<(String, Value)> {
+        std::mem::take(&mut self.mock.lock().unwrap().calls)
+    }
+}
+
+async fn nas() -> Nas {
+    let mock = Arc::new(Mutex::new(NasMock::default()));
+    let app = Router::new()
+        .route("/api/current", get(upgrade))
+        .with_state(mock.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let nas = Nas { url, mock };
+    nas.set("auth.login_with_api_key", Ok(json!(true)));
+    nas
+}
+
+async fn upgrade(
+    State(mock): State<Arc<Mutex<NasMock>>>,
+    headers: HeaderMap,
+    socket: WebSocketUpgrade,
+) -> Response {
+    let auth = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    mock.lock().unwrap().handshakes.push(auth);
+    socket.on_upgrade(move |socket| rpc(mock, socket))
+}
+
+async fn rpc(mock: Arc<Mutex<NasMock>>, mut socket: WebSocket) {
+    while let Some(Ok(message)) = socket.recv().await {
+        let Message::Text(text) = message else {
+            continue;
+        };
+        let request: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(request["jsonrpc"], "2.0");
+        let method = request["method"].as_str().unwrap().to_string();
+        let answer = {
+            let mut mock = mock.lock().unwrap();
+            mock.calls.push((method.clone(), request["params"].clone()));
+            mock.answers.get(&method).cloned()
+        };
+        let (key, value) = match answer {
+            Some(Ok(result)) => ("result", result),
+            Some(Err(error)) => ("error", error),
+            None => (
+                "error",
+                json!({ "code": -32601, "message": "Method does not exist" }),
+            ),
+        };
+        let mut reply = json!({ "jsonrpc": "2.0", "id": request["id"] });
+        reply[key] = value;
+        // A notification first: it is not the answer.
+        let notice = json!({ "jsonrpc": "2.0", "method": "collection_update", "params": {} });
+        for message in [notice, reply] {
+            if socket
+                .send(Message::Text(message.to_string().into()))
+                .await
+                .is_err()
+            {
+                return;
+            }
+        }
+    }
+}
+
+/// A refused method call, as TrueNAS words it.
+fn call_error(errname: &str) -> Value {
+    json!({ "code": -32001, "message": "Method call error",
+            "data": { "errname": errname, "reason": "leaky reason" } })
+}
+
 #[tokio::test]
 async fn truenas_reports_pools_disks_alerts_and_smart() {
-    let nas = server().await;
+    let nas = nas().await;
     let disk = |name: &str, status: &str, errors: u32| {
         json!({ "type": "DISK", "disk": name, "status": status, "children": [],
                 "stats": { "read_errors": errors, "write_errors": 0, "checksum_errors": 0 } })
     };
     nas.set(
-        "/api/v2.0/pool",
-        json!([
+        "pool.query",
+        Ok(json!([
             { "name": "tank", "status": "DEGRADED", "healthy": false, "warning": false,
               "size": 100, "allocated": 40,
               "topology": {
@@ -883,25 +989,25 @@ async fn truenas_reports_pools_disks_alerts_and_smart() {
             { "name": "fast", "status": "ONLINE", "healthy": true, "warning": false,
               "size": 100, "allocated": 93,
               "topology": { "data": [disk("sdc", "ONLINE", 4)] } },
-        ]),
+        ])),
     );
     nas.set(
-        "/api/v2.0/alert/list",
-        json!([
+        "alert.list",
+        Ok(json!([
             { "klass": "SMARTFailed", "level": "CRITICAL", "dismissed": false,
               "formatted": "Disk <b>sdb</b> has errors.", "datetime": { "$date": 1_767_323_045_000_i64 } },
             { "klass": "ScrubPaused", "level": "WARNING", "dismissed": false,
               "formatted": "A scrub is paused." },
             { "klass": "Updated", "level": "INFO", "dismissed": false, "formatted": "Updated." },
             { "klass": "Old", "level": "CRITICAL", "dismissed": true, "formatted": "Old." },
-        ]),
+        ])),
     );
     nas.set(
-        "/api/v2.0/smart/test/results",
-        json!([
+        "smart.test.results",
+        Ok(json!([
             { "disk": "sda", "tests": [{ "status": "SUCCESS" }, { "status": "FAILED" }] },
             { "disk": "sdb", "tests": [{ "status": "FAILED", "status_verbose": "read failure" }] },
-        ]),
+        ])),
     );
     let lios = lios(
         "nas",
@@ -928,22 +1034,76 @@ async fn truenas_reports_pools_disks_alerts_and_smart() {
     for absent in ["sdz", "Alert: Updated", "Alert: Old", "SMART sda"] {
         assert!(finding(&body, absent).is_none(), "{absent}");
     }
-    only_gets(&nas, "Bearer nas-key");
+    let calls = nas.calls();
+    assert_eq!(
+        calls[0],
+        ("auth.login_with_api_key".to_string(), json!(["nas-key"]))
+    );
+    let methods: Vec<&str> = calls.iter().map(|(method, _)| method.as_str()).collect();
+    assert_eq!(
+        methods[1..],
+        ["pool.query", "alert.list", "smart.test.results"]
+    );
+    assert_eq!(nas.mock.lock().unwrap().handshakes, [None]);
 
-    // 25.10 has no SMART endpoint; TrueNAS 26 has no REST API at all.
-    nas.status("/api/v2.0/smart/test/results", 404, json!({}));
+    // 25.10 has no SMART method.
+    nas.remove("smart.test.results");
     assert_eq!(
         source(&lios.poll("truenas").await, "truenas")["status"],
         "ok"
     );
-    nas.status("/api/v2.0/pool", 404, json!({}));
+
+    // A part that is refused leaves the rest, and keeps the earlier problems.
+    nas.set("alert.list", Err(call_error("EACCES")));
     let body = lios.poll("truenas").await;
+    let error = source(&body, "truenas")["error"].as_str().unwrap();
+    assert!(
+        error.contains("alerts: the API key is not allowed"),
+        "{error}"
+    );
+    assert_finding(&body, "tank", "failed", "DEGRADED");
+    assert_finding(&body, "Alert: ScrubPaused", "warning", "paused");
+    assert!(!body.to_string().contains("leaky"));
+}
+
+#[tokio::test]
+async fn a_rejected_truenas_key_asks_nothing_else() {
+    let nas = nas().await;
+    nas.set("auth.login_with_api_key", Ok(json!(false)));
+    let lios = lios(
+        "nas-rejected",
+        defaults(&[
+            ("truenas", "url", &nas.url),
+            ("truenas", "api_key", "nas-secret-key"),
+        ]),
+    );
+    let body = lios.poll("truenas").await;
+    assert_eq!(source(&body, "truenas")["status"], "not_connected");
+    assert_eq!(
+        source(&body, "truenas")["error"],
+        "login: the API key was rejected"
+    );
+    assert_eq!(nas.calls().len(), 1);
+    assert!(!body.to_string().contains("nas-secret-key"));
+}
+
+#[tokio::test]
+async fn a_truenas_without_the_websocket_api_says_so() {
+    let old = server().await;
+    let lios = lios(
+        "nas-old",
+        defaults(&[
+            ("truenas", "url", &old.url),
+            ("truenas", "api_key", "nas-key"),
+        ]),
+    );
+    let body = lios.poll("truenas").await;
+    assert_eq!(source(&body, "truenas")["status"], "failed");
     assert!(source(&body, "truenas")["error"]
         .as_str()
         .unwrap()
-        .contains("TrueNAS 26"));
-    assert_eq!(body["counts"]["ok"], 0);
-    assert_finding(&body, "tank", "failed", "DEGRADED");
+        .contains("25.04 or newer"));
+    only_gets(&old, "");
 }
 
 #[tokio::test]

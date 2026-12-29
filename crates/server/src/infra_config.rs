@@ -317,7 +317,8 @@ impl Registry {
             PROXMOX => proxmox::authorization(&secret),
             PBS => pbs::authorization(&secret),
             K3S => k3s::authorization(&secret),
-            _ => truenas::authorization(&secret),
+            // TrueNAS takes the key in its login call, not in a header.
+            _ => secret.clone(),
         };
         let api = Api {
             url: url.clone(),

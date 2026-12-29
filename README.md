@@ -303,8 +303,8 @@ the first sync on. A day without data has no entry. The database also keeps ever
 ### Infrastructure
 
 Settings → Connectors → Infrastructure has five connectors, each with its own settings, status
-and poll, so that a slow or failing one holds no other back. All of them only send `GET`
-requests: Lios never restarts, changes or acknowledges anything. A value set in the app wins
+and poll, so that a slow or failing one holds no other back. All of them only read (`GET`
+requests; for TrueNAS, query methods over its WebSocket API): Lios never restarts, changes or acknowledges anything. A value set in the app wins
 over the variables above, secrets are never returned, and a URL entered in the app needs the
 token entered in the app. A source that is not reached, or only in part, is reported as such and
 never counts as "no problems".
@@ -320,9 +320,10 @@ never counts as "no problems".
 "Accept a self-signed certificate" switches certificate checking off for that source, so
 whoever can intercept the connection can read the token; for k3s prefer the CA certificate.
 
-TrueNAS is read over its REST API (`/api/v2.0`), which is deprecated since 25.04 and **removed
-in TrueNAS 26**; there the connector shows "failed". TrueNAS 25.10 dropped the SMART results
-endpoint, so failing disks show through its alerts only. TrueNAS revokes an API key that arrives
+TrueNAS is read over its JSON-RPC 2.0 WebSocket API (`wss://…/api/current`), so it needs
+TrueNAS 25.04 or newer. Lios logs in with the API key and calls only `pool.query`, `alert.list`
+and `smart.test.results`; TrueNAS 25.10 dropped the last one, so failing disks show through its
+alerts only. TrueNAS revokes an API key that arrives
 over plain HTTP, so Lios refuses to send it that way.
 
 The database keeps the last findings per source and, per day, the number of failed and warning
