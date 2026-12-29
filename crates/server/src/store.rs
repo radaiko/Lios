@@ -107,8 +107,8 @@ impl Store {
         conn.execute_batch(crate::documents_store::SCHEMA)?;
         conn.execute_batch(crate::infra_store::SCHEMA)?;
         conn.execute_batch(crate::t3_usage_store::SCHEMA)?;
-        crate::t3_usage_store::migrate(&conn)?;
         conn.execute_batch(crate::hermes_usage_store::SCHEMA)?;
+        crate::t3_usage_store::migrate(&conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
         })

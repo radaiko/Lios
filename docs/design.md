@@ -168,6 +168,21 @@ rates are not reused. The estimate is stored beside T3's own `cost_usd` and
 range, so those days are repriced with the rates of that moment, or lose their estimate if
 LiteLLM is unreachable until the next upload.
 
+**Spend of auto routers.** A router such as `auto-cloud` has no rates, but LiteLLM logs what
+it cost. For an alias that `/model/info` answered without rates, the server reads
+`/user/daily/activity` (env `LITELLM_API_KEY` and `LITELLM_BASE_URL`) and sums
+`breakdown.model_groups.<alias>.api_key_breakdown.<hash>.metrics.spend` over the keys that
+`LIOS_LITELLM_SPEND_KEYS` lists for the uploading machine. That is an actual cost, stored in
+its own column and marked `litellm_spend`. A missing day, group or key, an unreadable figure
+or a failed request leaves the bucket unpriced; a figure of 0 prices it at 0. The spend of a
+day and alias is split over the upload's buckets by tokens, after taking off what T3 or
+Hermes already reported for it, so it is counted once per upload.
+
+Limits: the figure covers all use of the key, also outside T3 and Hermes. T3 and Hermes
+uploads are priced apart, so one machine using one key for both is counted twice. A Hermes
+session counts on its last day, while LiteLLM spreads its spend over the days it ran, so the
+spend of earlier days shows only if Hermes has a bucket for that alias on them.
+
 ### Hermes Agent usage
 
 Hermes hosts push `session_model_usage` totals to `POST /v1/hermes-usage`. It is a slice of
@@ -201,7 +216,8 @@ the days still in the upload window.
 per row the collector keeps `actual_cost_usd` in place of `estimated_cost_usd`, and zero
 means a free model. All
 other buckets are priced by model name (with or without `litellm/`) from `/model/info`, as
-for T3; without rates their tokens are unpriced. The collector keeps buckets with different
+for T3; without rates a model run through LiteLLM is priced from its spend (see above), and
+anything else is unpriced. The collector keeps buckets with different
 status and source apart, so trusted and untrusted rows of one model never mix. Within one
 Hermes row the status is that of its last call, so a row that was only partly priced by
 Hermes is taken as Hermes reports it.

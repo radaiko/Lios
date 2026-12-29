@@ -10,6 +10,7 @@ use lios_server::documents::DocumentService;
 use lios_server::home::HomeService;
 use lios_server::infra::InfraService;
 use lios_server::litellm_pricing::LiteLlmPricing;
+use lios_server::litellm_spend::{parse_spend_keys, LiteLlmSpend};
 use lios_server::mail::MailService;
 use lios_server::news::NewsService;
 use lios_server::scheduler;
@@ -180,6 +181,33 @@ async fn main() {
             }
         }
     });
+
+    // Spend prices only what the rates cannot, so it needs the pricing set up as well.
+    let litellm_spend = config.litellm_spend_keys.and_then(|raw| {
+        let off = |why: &str| {
+            warn!("LiteLLM spend is not used: {why}");
+            None
+        };
+        let keys = match parse_spend_keys(&raw) {
+            Ok(keys) if keys.is_empty() => return None,
+            Ok(keys) => keys,
+            Err(e) => return off(&format!("LIOS_LITELLM_SPEND_KEYS {e}")),
+        };
+        if litellm_pricing.is_none() {
+            return off("it needs LIOS_LITELLM_PRICING_KEY and LITELLM_BASE_URL");
+        }
+        let (Some(base_url), Some(key)) = (
+            defaults.litellm_base_url.as_deref(),
+            defaults.litellm_api_key.clone(),
+        ) else {
+            return off("LITELLM_BASE_URL or LITELLM_API_KEY is not set");
+        };
+        match LiteLlmSpend::new(base_url, key, keys) {
+            Ok(spend) => Some(spend),
+            Err(e) => off(&e.without_url().to_string()),
+        }
+    });
+    let litellm_pricing = litellm_pricing.map(|pricing| pricing.with_spend(litellm_spend));
 
     let state = AppState::new(store, config.app_token, config.stale_after, config.tz)
         .with_t3_upload_token(config.t3_upload_token)

@@ -76,7 +76,9 @@ pub async fn upload(
         }
     };
     if let Some(pricing) = state.litellm_pricing.as_deref() {
-        pricing.estimate_hermes(&mut upload.buckets).await;
+        pricing
+            .estimate_hermes(&upload.machine, &mut upload.buckets)
+            .await;
     }
     let now = Utc::now();
     match state.store.replace_hermes_usage(

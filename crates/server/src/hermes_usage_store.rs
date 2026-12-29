@@ -25,6 +25,7 @@ CREATE TABLE IF NOT EXISTS hermes_usage_buckets (
     cost_usd REAL NOT NULL,
     unpriced_tokens INTEGER NOT NULL,
     estimated_cost_usd REAL,
+    litellm_spend_usd REAL,
     PRIMARY KEY (machine, day, provider, model, cost_status, cost_source)
 );
 CREATE INDEX IF NOT EXISTS idx_hermes_usage_buckets_day
@@ -37,7 +38,8 @@ CREATE TABLE IF NOT EXISTS hermes_usage_machines (
 
 impl Store {
     /// Replace all rows of `machine` in the inclusive day range and record the upload.
-    /// `cost_usd` is what Hermes reported, `estimated_cost_usd` what LiteLLM rates give.
+    /// `cost_usd` is what Hermes reported, `estimated_cost_usd` what LiteLLM rates give,
+    /// `litellm_spend_usd` what LiteLLM says was spent.
     pub fn replace_hermes_usage(
         &self,
         machine: &str,
@@ -58,8 +60,9 @@ impl Store {
                 "INSERT INTO hermes_usage_buckets
                      (machine, day, provider, model, cost_status, cost_source,
                       input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
-                      reasoning_tokens, cost_usd, unpriced_tokens, estimated_cost_usd)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                      reasoning_tokens, cost_usd, unpriced_tokens, estimated_cost_usd,
+                      litellm_spend_usd)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
             )?;
             for bucket in buckets {
                 let unpriced = if bucket.has_trusted_cost() {
@@ -82,6 +85,7 @@ impl Store {
                     bucket.reported_cost_usd(),
                     stored(unpriced),
                     bucket.litellm_cost_usd,
+                    bucket.litellm_spend_usd,
                 ])?;
             }
         }
@@ -105,7 +109,7 @@ impl Store {
         let mut stmt = conn.prepare(
             "SELECT day, provider, model, input_tokens, cache_read_tokens,
                     cache_write_tokens, output_tokens, reasoning_tokens, cost_usd,
-                    unpriced_tokens, estimated_cost_usd
+                    unpriced_tokens, estimated_cost_usd, litellm_spend_usd
              FROM hermes_usage_buckets
              WHERE day >= ?1 AND day <= ?2
              ORDER BY day, provider, model",
@@ -124,6 +128,7 @@ impl Store {
                 cost_usd: row.get::<_, f64>(8)?.max(0.0),
                 unpriced_tokens: count(row, 9)?,
                 estimated_cost_usd: row.get(10)?,
+                litellm_spend_usd: row.get(11)?,
             })
         })?;
         rows.collect()

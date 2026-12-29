@@ -74,7 +74,7 @@ pub async fn upload(
         }
     };
     if let Some(pricing) = state.litellm_pricing.as_deref() {
-        pricing.estimate(&mut upload.buckets).await;
+        pricing.estimate(&upload.machine, &mut upload.buckets).await;
     }
     let now = Utc::now();
     match state.store.replace_t3_usage(
