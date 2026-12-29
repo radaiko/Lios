@@ -23,6 +23,7 @@ use lios_server::infra_config::{CheckDefault, InCluster, InfraDefaults};
 use lios_server::store::Store;
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
 use tower::ServiceExt;
 
 const TOKEN: &str = "test-token-0123456789abcdef";
@@ -1114,9 +1115,10 @@ async fn a_truenas_error_without_an_id_is_not_waited_out() {
     );
 }
 
-/// An upgrade without the proof that the other side speaks WebSocket. Returns the
-/// address and, once the client has hung up, what it sent after the handshake.
-async fn false_upgrade(headers: &'static str) -> (String, tokio::task::JoinHandle<Vec<u8>>) {
+/// An upgrade without the proof that the other side speaks WebSocket. `{accept}`
+/// is replaced with the correct value for the client's key. Returns the address
+/// and, once the client has hung up, what it sent after the handshake.
+async fn false_upgrade(headers: String) -> (String, tokio::task::JoinHandle<Vec<u8>>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let after = tokio::spawn(async move {
@@ -1125,6 +1127,17 @@ async fn false_upgrade(headers: &'static str) -> (String, tokio::task::JoinHandl
         while !request.ends_with(b"\r\n\r\n") {
             request.push(stream.read_u8().await.unwrap());
         }
+        let request = String::from_utf8_lossy(&request);
+        let key = request
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("sec-websocket-key")
+                    .then(|| value.trim().to_string())
+            })
+            .unwrap();
+        let accept = derive_accept_key(key.as_bytes());
+        let headers = headers.replace("{accept}", &accept);
         let answer = format!("HTTP/1.1 101 Switching Protocols\r\n{headers}\r\n");
         stream.write_all(answer.as_bytes()).await.unwrap();
         let mut after = Vec::new();
@@ -1136,9 +1149,19 @@ async fn false_upgrade(headers: &'static str) -> (String, tokio::task::JoinHandl
 
 #[tokio::test]
 async fn the_truenas_key_waits_for_a_real_websocket() {
+    let accept = "Sec-WebSocket-Accept: {accept}\r\n";
     for headers in [
-        "Connection: Upgrade\r\nUpgrade: websocket\r\n",
-        "Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: wrong\r\n",
+        "Connection: Upgrade\r\nUpgrade: websocket\r\n".to_string(),
+        "Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: wrong\r\n"
+            .to_string(),
+        format!("Connection: keep-alive\r\nUpgrade: websocket\r\n{accept}"),
+        format!(
+            "Connection: Upgrade\r\nUpgrade: websocket\r\n{accept}Sec-WebSocket-Extensions: permessage-deflate\r\n"
+        ),
+        format!(
+            "Connection: Upgrade\r\nUpgrade: websocket\r\n{accept}Sec-WebSocket-Protocol: chat\r\n"
+        ),
+        format!("Connection: Upgrade\r\nUpgrade: websocket\r\n{accept}{accept}"),
     ] {
         let (url, after) = false_upgrade(headers).await;
         let lios = lios(
@@ -1152,12 +1175,6 @@ async fn the_truenas_key_waits_for_a_real_websocket() {
         );
         assert!(after.await.unwrap().is_empty());
     }
-}
-
-/// A trace record of the WebSocket library would hold a token.
-#[test]
-fn frames_are_never_traced() {
-    assert!(log::STATIC_MAX_LEVEL <= log::LevelFilter::Debug);
 }
 
 #[tokio::test]

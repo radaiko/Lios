@@ -171,9 +171,28 @@ impl<'a> Client<'a> {
         if status != reqwest::StatusCode::SWITCHING_PROTOCOLS {
             return Err(ConnectorError::http(status.as_u16(), what));
         }
-        let header = |name: &str| response.headers().get(name).and_then(|v| v.to_str().ok());
-        let accepted = header("Upgrade").is_some_and(|v| v.eq_ignore_ascii_case("websocket"))
-            && header("Sec-WebSocket-Accept") == Some(&derive_accept_key(key.as_bytes()));
+        let headers = response.headers();
+        let connection_upgrade = headers.get_all("Connection").iter().any(|value| {
+            value.to_str().is_ok_and(|value| {
+                value
+                    .split(',')
+                    .any(|token| token.trim().eq_ignore_ascii_case("upgrade"))
+            })
+        });
+        let mut accepts = headers.get_all("Sec-WebSocket-Accept").iter();
+        let accept = match (accepts.next(), accepts.next()) {
+            (Some(value), None) => value.to_str().ok(),
+            _ => None,
+        };
+        let expected = derive_accept_key(key.as_bytes());
+        let accepted = connection_upgrade
+            && headers
+                .get("Upgrade")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.eq_ignore_ascii_case("websocket"))
+            && accept == Some(expected.as_str())
+            && !headers.contains_key("Sec-WebSocket-Extensions")
+            && !headers.contains_key("Sec-WebSocket-Protocol");
         if !accepted {
             return Err(ConnectorError::parse(format!(
                 "{what}: the answer is not a WebSocket"
