@@ -168,6 +168,44 @@ rates are not reused. The estimate is stored beside T3's own `cost_usd` and
 range, so those days are repriced with the rates of that moment, or lose their estimate if
 LiteLLM is unreachable until the next upload.
 
+### Hermes Agent usage
+
+Hermes hosts push `session_model_usage` totals to `POST /v1/hermes-usage`. It is a slice of
+its own (route, upload token, tables), so T3 and Hermes can never replace each other's rows.
+Summing and the response shape are shared with T3.
+
+**Day.** Hermes keeps one running total per session, model, provider and task, with
+`first_seen` and `last_seen`. The whole row counts on the UTC day of `last_seen`. This needs
+no state on the host and re-uploads are stable, because an upload replaces its day range.
+
+**Window.** The collector uploads 30 days, the app's longest period. A session that is used
+again moves to a new day, and the upload replaces the day it left. A day older than the
+window keeps its copy, but no period shows it. With a 7-day window, a session resumed after
+a little over 6 days was counted twice. The same still holds for a shorter `--days`. Each
+upload also reprices all 30 days, so while LiteLLM is unreachable every period loses its
+estimates until the next upload.
+
+**Total with T3.** The app adds T3 and Hermes and assumes they do not overlap. They would if
+one host reported both and Hermes ran a tool whose logs T3 reads, such as the Claude Code
+CLI. Hermes's own API calls are not in those logs.
+
+**Sessions.** Every usage row counts, also of archived or hidden sessions: the tokens were
+spent. The `sessions` table is not read. A session that Hermes deletes leaves the totals of
+the days still in the upload window.
+
+**Tokens.** As Hermes normalizes them: `input_tokens` excludes both cache counts, and
+`output_tokens` includes the reasoning tokens.
+
+**Cost.** Hermes writes 0.0 for a model it cannot price. A bucket's cost is trusted when
+`cost_status` and `cost_source` are both set and neither is `unknown` or `none`;
+per row the collector keeps `actual_cost_usd` in place of `estimated_cost_usd`, and zero
+means a free model. All
+other buckets are priced by model name (with or without `litellm/`) from `/model/info`, as
+for T3; without rates their tokens are unpriced. The collector keeps buckets with different
+status and source apart, so trusted and untrusted rows of one model never mix. Within one
+Hermes row the status is that of its last call, so a row that was only partly priced by
+Hermes is taken as Hermes reports it.
+
 ### Trait and layout
 
 ```

@@ -1,4 +1,4 @@
-//! Estimated cost for T3 usage of LiteLLM aliases, which T3 cannot price.
+//! Estimated cost for usage of LiteLLM aliases, which T3 and Hermes cannot price.
 //!
 //! The rates come from `GET {LITELLM_BASE_URL}/model/info` and are cached for a short
 //! time, because an alias's upstream model and rates can change from one day to the next.
@@ -13,10 +13,13 @@ use serde_json::Value;
 use tokio::sync::Mutex;
 use tracing::warn;
 
+use crate::hermes_usage::HermesBucket;
 use crate::t3_usage::T3Bucket;
 
 pub const ALIAS_PREFIX: &str = "litellm/";
 pub const CACHE_TTL: Duration = Duration::from_secs(3600);
+/// Uploads that arrive together do not each wait for a LiteLLM that just failed.
+const FAILURE_TTL: Duration = Duration::from_secs(30);
 const TIMEOUT: Duration = Duration::from_secs(5);
 
 /// USD per token.
@@ -30,11 +33,11 @@ struct Rates {
 
 impl Rates {
     /// Reasoning tokens are part of the output tokens, so they are not priced again.
-    fn cost(&self, bucket: &T3Bucket) -> f64 {
-        bucket.uncached_input_tokens as f64 * self.input
-            + bucket.cached_input_tokens as f64 * self.cache_read.unwrap_or(self.input)
-            + bucket.cache_creation_tokens as f64 * self.cache_creation.unwrap_or(self.input)
-            + bucket.output_tokens as f64 * self.output
+    fn cost(&self, input: u64, cache_read: u64, cache_creation: u64, output: u64) -> f64 {
+        input as f64 * self.input
+            + cache_read as f64 * self.cache_read.unwrap_or(self.input)
+            + cache_creation as f64 * self.cache_creation.unwrap_or(self.input)
+            + output as f64 * self.output
     }
 }
 
@@ -45,7 +48,8 @@ pub struct LiteLlmPricing {
     key: String,
     http: reqwest::Client,
     ttl: Duration,
-    cache: Mutex<Option<(Instant, RateTable)>>,
+    /// The last lookup; `None` rates mean it failed.
+    cache: Mutex<Option<(Instant, Option<RateTable>)>>,
 }
 
 impl LiteLlmPricing {
@@ -85,7 +89,12 @@ impl LiteLlmPricing {
             let alias = &bucket.model[ALIAS_PREFIX.len()..];
             match rates.get(alias) {
                 Some(rates) => {
-                    let cost = rates.cost(bucket);
+                    let cost = rates.cost(
+                        bucket.uncached_input_tokens,
+                        bucket.cached_input_tokens,
+                        bucket.cache_creation_tokens,
+                        bucket.output_tokens,
+                    );
                     bucket.estimated_cost_usd = cost.is_finite().then_some(cost);
                 }
                 None => {
@@ -93,17 +102,52 @@ impl LiteLlmPricing {
                 }
             }
         }
-        if !unknown.is_empty() {
-            let names: Vec<String> = unknown.into_iter().take(10).collect();
-            warn!("LiteLLM has no rates for: {}", names.join(", "));
+        warn_unknown(unknown);
+    }
+
+    /// Set the estimate on every Hermes bucket without a cost Hermes can be trusted on.
+    /// Hermes names a model by its alias, with or without the `litellm/` prefix.
+    pub async fn estimate_hermes(&self, buckets: &mut [HermesBucket]) {
+        let wanted = |b: &HermesBucket| !b.has_trusted_cost() && b.tokens() > 0;
+        if !buckets.iter().any(wanted) {
+            return;
         }
+        let Some(rates) = self.rates().await else {
+            return;
+        };
+        let mut unknown = BTreeSet::new();
+        for bucket in buckets.iter_mut().filter(|b| wanted(b)) {
+            let found = rates.get(&bucket.model).or_else(|| {
+                let alias = bucket.model.strip_prefix(ALIAS_PREFIX)?;
+                rates.get(alias)
+            });
+            match found {
+                Some(rates) => {
+                    let cost = rates.cost(
+                        bucket.input_tokens,
+                        bucket.cache_read_tokens,
+                        bucket.cache_write_tokens,
+                        bucket.output_tokens,
+                    );
+                    bucket.litellm_cost_usd = cost.is_finite().then_some(cost);
+                }
+                None => {
+                    unknown.insert(bucket.model.clone());
+                }
+            }
+        }
+        warn_unknown(unknown);
     }
 
     async fn rates(&self) -> Option<RateTable> {
         let mut cache = self.cache.lock().await;
         if let Some((at, rates)) = cache.as_ref() {
-            if at.elapsed() < self.ttl {
-                return Some(rates.clone());
+            let ttl = match rates {
+                Some(_) => self.ttl,
+                None => self.ttl.min(FAILURE_TTL),
+            };
+            if at.elapsed() < ttl {
+                return rates.clone();
             }
         }
         let fetched = get_json(
@@ -119,16 +163,23 @@ impl LiteLlmPricing {
         match fetched {
             Ok(rates) => {
                 let rates = Arc::new(rates);
-                *cache = Some((Instant::now(), rates.clone()));
+                *cache = Some((Instant::now(), Some(rates.clone())));
                 Some(rates)
             }
             Err(message) => {
                 // Old rates are not used: they may no longer be the alias's rates.
-                *cache = None;
-                warn!("T3 usage stays unpriced: {message}");
+                *cache = Some((Instant::now(), None));
+                warn!("LiteLLM usage stays unpriced: {message}");
                 None
             }
         }
+    }
+}
+
+fn warn_unknown(unknown: BTreeSet<String>) {
+    if !unknown.is_empty() {
+        let names: Vec<String> = unknown.into_iter().take(10).collect();
+        warn!("LiteLLM has no rates for: {}", names.join(", "));
     }
 }
 

@@ -1,0 +1,10 @@
+[Unit]
+Description=Upload Hermes Agent token usage to Lios every 15 minutes
+
+[Timer]
+OnCalendar=*:0/15
+Persistent=true
+Unit=lios-hermes-usage.service
+
+[Install]
+WantedBy=timers.target
