@@ -8,6 +8,7 @@ use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde_json::Value;
 
+use crate::litellm_pricing::ALIAS_PREFIX;
 use crate::store::Store;
 use crate::t3_usage::{nonneg, parse_day, usage_json, usage_range, validate_name};
 
@@ -32,6 +33,8 @@ pub struct HermesBucket {
     pub cost_source: String,
     /// Computed from LiteLLM rates when Hermes has no trustworthy cost.
     pub litellm_cost_usd: Option<f64>,
+    /// What LiteLLM says was spent, for an alias without rates. An actual cost.
+    pub litellm_spend_usd: Option<f64>,
 }
 
 impl HermesBucket {
@@ -40,6 +43,15 @@ impl HermesBucket {
             .saturating_add(self.output_tokens)
             .saturating_add(self.cache_read_tokens)
             .saturating_add(self.cache_write_tokens)
+    }
+
+    /// The model without the `litellm/` prefix.
+    pub fn alias(&self) -> &str {
+        self.model.strip_prefix(ALIAS_PREFIX).unwrap_or(&self.model)
+    }
+
+    pub fn via_litellm(&self) -> bool {
+        self.provider == "litellm" || self.model.starts_with(ALIAS_PREFIX)
     }
 
     /// Hermes writes 0.0 for a model it cannot price, so a cost counts only when both
@@ -149,6 +161,7 @@ pub fn validate_upload(body: &Value) -> Result<ValidatedHermesUpload, String> {
             cost_status: validate_label("cost_status", &raw.cost_status)?,
             cost_source: validate_label("cost_source", &raw.cost_source)?,
             litellm_cost_usd: None,
+            litellm_spend_usd: None,
         };
         let key = (
             bucket.day.clone(),

@@ -1,7 +1,7 @@
 //! Validation and aggregation for T3 Code token usage pushed by developer machines.
 
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use chrono::{DateTime, NaiveDate, Utc};
 use serde::Deserialize;
@@ -33,6 +33,17 @@ pub struct T3Bucket {
     /// Computed from LiteLLM rates for usage T3 left unpriced; `cost_usd` and
     /// `unpriced_tokens` keep what T3 reported.
     pub estimated_cost_usd: Option<f64>,
+    /// What LiteLLM says was spent, for an alias without rates. An actual cost.
+    pub litellm_spend_usd: Option<f64>,
+}
+
+impl T3Bucket {
+    pub fn tokens(&self) -> u64 {
+        self.uncached_input_tokens
+            .saturating_add(self.cached_input_tokens)
+            .saturating_add(self.cache_creation_tokens)
+            .saturating_add(self.output_tokens)
+    }
 }
 
 #[derive(Debug)]
@@ -116,6 +127,7 @@ pub fn validate_upload(body: &Value) -> Result<ValidatedT3Upload, String> {
             "T3 usage day range must not exceed {MAX_RANGE_DAYS} days inclusive"
         ));
     }
+    let mut seen = HashSet::new();
     let mut buckets = Vec::with_capacity(request.buckets.len());
     for raw in request.buckets {
         let day = parse_day("bucket day", &raw.day)?;
@@ -126,6 +138,10 @@ pub fn validate_upload(body: &Value) -> Result<ValidatedT3Upload, String> {
         let model = validate_name("model", &raw.model)?;
         if !raw.cost_usd.is_finite() || raw.cost_usd < 0.0 {
             return Err("cost_usd must be a finite number >= 0".to_string());
+        }
+        // Only one of two would be stored, after both had taken a share of a spend.
+        if !seen.insert((raw.day.clone(), provider.clone(), model.clone())) {
+            return Err("duplicate bucket in one upload".to_string());
         }
         buckets.push(T3Bucket {
             day: day.format("%Y-%m-%d").to_string(),
@@ -139,6 +155,7 @@ pub fn validate_upload(body: &Value) -> Result<ValidatedT3Upload, String> {
             cost_usd: raw.cost_usd,
             unpriced_tokens: nonneg("unpriced_tokens", raw.unpriced_tokens)?,
             estimated_cost_usd: None,
+            litellm_spend_usd: None,
         });
     }
     Ok(ValidatedT3Upload {
@@ -161,12 +178,14 @@ fn row_tokens(row: &T3UsageRow) -> u64 {
 }
 
 pub const COST_SOURCE_LITELLM: &str = "litellm_estimated";
+pub const COST_SOURCE_SPEND: &str = "litellm_spend";
 
 #[derive(Default)]
 struct ModelTotal {
     tokens: u64,
     cost_usd: f64,
     estimated_cost_usd: Option<f64>,
+    litellm_spend_usd: Option<f64>,
     unpriced_tokens: u64,
 }
 
@@ -185,10 +204,11 @@ impl PeriodTotal {
         let tokens = row_tokens(row);
         self.tokens = self.tokens.saturating_add(tokens);
         self.output_tokens = self.output_tokens.saturating_add(row.output_tokens);
-        // An estimate replaces the unpriced tokens of its row.
+        // An estimate or a spend figure replaces the unpriced tokens of its row.
         let estimate = row.estimated_cost_usd;
-        let cost = row.cost_usd + estimate.unwrap_or(0.0);
-        let unpriced = if estimate.is_some() {
+        let spend = row.litellm_spend_usd;
+        let cost = row.cost_usd + estimate.unwrap_or(0.0) + spend.unwrap_or(0.0);
+        let unpriced = if estimate.is_some() || spend.is_some() {
             0
         } else {
             row.unpriced_tokens
@@ -204,6 +224,9 @@ impl PeriodTotal {
         model.cost_usd += cost;
         if let Some(estimate) = estimate {
             *model.estimated_cost_usd.get_or_insert(0.0) += estimate;
+        }
+        if let Some(spend) = spend {
+            *model.litellm_spend_usd.get_or_insert(0.0) += spend;
         }
         model.unpriced_tokens = model.unpriced_tokens.saturating_add(unpriced);
     }
@@ -236,6 +259,11 @@ fn period_json(rows: &[T3UsageRow], from: NaiveDate, to: NaiveDate) -> Value {
                 "cost_usd": round_cost(values.cost_usd),
                 "unpriced_tokens": values.unpriced_tokens,
             });
+            // With any estimated part the whole is an estimate.
+            if let Some(spend) = values.litellm_spend_usd {
+                entry["cost_source"] = json!(COST_SOURCE_SPEND);
+                entry["litellm_spend_usd"] = json!(round_cost(spend));
+            }
             if let Some(estimate) = values.estimated_cost_usd {
                 entry["cost_source"] = json!(COST_SOURCE_LITELLM);
                 entry["estimated_cost_usd"] = json!(round_cost(estimate));
@@ -382,6 +410,15 @@ mod tests {
     }
 
     #[test]
+    fn validate_rejects_a_bucket_sent_twice() {
+        let twice = body(vec![
+            bucket("2030-01-02", "pi", "litellm/x", 0.0, 10),
+            bucket("2030-01-02", "pi", " litellm/x", 0.0, 10),
+        ]);
+        assert!(validate_upload(&twice).is_err());
+    }
+
+    #[test]
     fn validate_accepts_reasoning_separately_from_output() {
         let mut value = body(vec![bucket("2030-01-02", "codex", "gpt-x", 0.25, 10)]);
         value["buckets"][0]["output_tokens"] = json!(20);
@@ -403,6 +440,7 @@ mod tests {
                 cost_usd: 0.25,
                 unpriced_tokens: 0,
                 estimated_cost_usd: None,
+                litellm_spend_usd: None,
             }),
             30
         );

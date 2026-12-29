@@ -117,6 +117,16 @@ extension T3UsageResponse {
 }
 
 extension T3UsagePeriod {
+    /// Estimated if any part is; "LiteLLM spend" only if every part with a cost is.
+    fileprivate static func totalCostSource(_ rows: [T3ModelUsage]) -> String? {
+        if rows.contains(where: { $0.costSource == "litellm_estimated" }) {
+            return "litellm_estimated"
+        }
+        let priced = rows.filter { $0.costSource != nil || ($0.costUsd ?? 0) > 0 }
+        return !priced.isEmpty && priced.allSatisfy { $0.costSource == "litellm_spend" }
+            ? "litellm_spend" : nil
+    }
+
     fileprivate static func total(_ parts: [(source: String, period: T3UsagePeriod)])
         -> T3UsagePeriod
     {
@@ -154,7 +164,7 @@ extension T3UsagePeriod {
                 tokens: sum(rows.map(\.usage.tokens)),
                 costUsd: sum(rows.map(\.usage.costUsd)),
                 unpricedTokens: sum(rows.map(\.usage.unpricedTokens)),
-                costSource: rows.compactMap(\.usage.costSource).first
+                costSource: totalCostSource(rows.map(\.usage))
             )
         }
         // The server's order: cost, then tokens, then name.

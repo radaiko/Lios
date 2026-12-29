@@ -55,6 +55,7 @@ Environment variables:
 | `LITELLM_BASE_URL` | no | — | LiteLLM proxy base URL; with `LITELLM_API_KEY`, per-day request/token counts are kept in history only (not shown in the Codex UI) |
 | `LITELLM_API_KEY` | no | — | dedicated key allowed to read `GET /user/daily/activity` |
 | `LIOS_LITELLM_PRICING_KEY` | no | — | read-only LiteLLM key allowed to call only `GET /model/info`; with `LITELLM_BASE_URL`, estimates the cost of T3 usage of `litellm/` models and of Hermes usage without a cost |
+| `LIOS_LITELLM_SPEND_KEYS` | no | — | JSON object, machine name to a list of LiteLLM API-key hash prefixes (12+ hex characters); prices aliases without rates from LiteLLM's spend. Needs `LIOS_LITELLM_PRICING_KEY`, `LITELLM_API_KEY` and `LITELLM_BASE_URL` |
 | `LIOS_MAIL_ACCOUNTS` | no | — | comma list of account names on the mail MCP server; one activation (`mail:<account>`) each. Accounts can be added, switched off and removed in the app |
 | `MAIL_MCP_URL` | no | — | mail MCP server (Streamable HTTP); `/mcp` is added to a URL without a path |
 | `MAIL_MCP_TOKEN` | no | — | bearer token for it |
@@ -114,6 +115,7 @@ Endpoints (all except `/healthz` require `Authorization: Bearer <LIOS_...>`):
   `deleted` and `last_uploaded_at`.
 - `POST /v1/t3-usage` — upload token only (`LIOS_T3_UPLOAD_TOKEN`); body
   `{"machine", "since_day", "until_day", "buckets": [{"day", "provider", "model", "uncached_input_tokens", "cached_input_tokens", "cache_creation_tokens", "output_tokens", "reasoning_tokens", "cost_usd", "unpriced_tokens"}]}`.
+  One bucket per day, provider and model.
   Replaces that machine's rows in the inclusive day range atomically and records its
   last upload time; other machines stay untouched. Reasoning tokens are already part
   of output tokens and are never added to totals. With `LIOS_LITELLM_PRICING_KEY`,
@@ -122,7 +124,9 @@ Endpoints (all except `/healthz` require `Authorization: Bearer <LIOS_...>`):
   ending today), each with total `tokens`, `output_tokens`, `cost_usd`,
   `cost_incomplete` when unpriced tokens are present, and `models` sorted by cost
   descending; `estimated_cost_usd` is the part of `cost_usd` estimated from LiteLLM
-  rates, and a model with such a part has `cost_source: "litellm_estimated"`; `machines` lists each machine with `last_uploaded_at` and `stale` after
+  rates, and a model with such a part has `cost_source: "litellm_estimated"`;
+  `litellm_spend_usd` is the part taken from LiteLLM's spend, and a model with such a part
+  and no estimated one has `cost_source: "litellm_spend"` (not an estimate); `machines` lists each machine with `last_uploaded_at` and `stale` after
   one hour without an upload. Empty when no machine ever uploaded.
 - `POST /v1/hermes-usage` — upload token only (`LIOS_HERMES_UPLOAD_TOKEN`); body
   `{"machine", "since_day", "until_day", "buckets": [{"day", "provider", "model", "input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens", "reasoning_tokens", "estimated_cost_usd", "actual_cost_usd", "cost_status", "cost_source"}]}`.
@@ -406,7 +410,8 @@ T3 has no prices for LiteLLM aliases such as `litellm/deepseek-cheap`. With
 `LIOS_LITELLM_PRICING_KEY` and `LITELLM_BASE_URL` set, the server reads the alias's rates
 from LiteLLM's `GET /model/info` (cached for one hour) when an upload contains such usage,
 and marks the result as an estimate. An alias without input and output rates (for example
-an auto router) and any failed request leave the usage unpriced; the upload still succeeds.
+an auto router) is priced from LiteLLM's spend (below) or stays unpriced. A failed request
+also leaves it unpriced; the upload still succeeds.
 The rates are those at upload time, so each upload reprices its whole day range: with the
 default collector, the last 7 days follow the current rates and older days keep theirs.
 Days uploaded before this was set up stay unpriced until they are uploaded again. A machine
@@ -415,6 +420,23 @@ whose last upload is older than an hour is shown as stale.
 The database tables are `t3_usage_buckets` and `t3_usage_machines`; like the rest of
 the SQLite file they are covered by a whole-file backup. The append-only snapshot
 history is not changed.
+
+An auto router sends each request to another model, so it has no rates. For it the server
+can take what LiteLLM says was spent, from `GET /user/daily/activity` with
+`LITELLM_API_KEY` (cached for one hour):
+
+```sh
+LIOS_LITELLM_SPEND_KEYS='{"example-host": ["0123456789ab"]}'
+```
+
+The names are the machine names of the uploads, the values the start of each LiteLLM key
+hash that machine uses. The spend of those keys for the alias on the bucket's UTC day is
+the cost (`cost_source: "litellm_spend"`, shown as "LiteLLM spend"); a spend of 0 means
+free. Without a day, group or matching key the usage stays unpriced, and the log names the
+key hashes LiteLLM did report, to fill the mapping with. It is the spend of the whole key,
+so give each machine a key of its own: a key listed for two machines switches the feature
+off, and a machine that reports the same key's usage through both T3 and Hermes is counted
+twice.
 
 ### Hermes Agent usage
 
@@ -461,7 +483,8 @@ with a shorter `--days`, a resumed session can be counted twice (see `docs/desig
 
 Hermes writes a cost of 0 for models it cannot price. A cost is used only when Hermes
 names both its status and its source; everything else is priced by the server from
-LiteLLM's `/model/info` as for T3, marked as an estimate, or left unpriced.
+LiteLLM's `/model/info` as for T3, marked as an estimate, taken from LiteLLM's spend
+(for `billing_provider` `litellm`), or left unpriced.
 
 The database tables are `hermes_usage_buckets` and `hermes_usage_machines`.
 
