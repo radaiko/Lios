@@ -30,6 +30,7 @@ use crate::home_api;
 use crate::infra::InfraService;
 use crate::infra_api;
 use crate::infra_config::{CHECKS, INFRA};
+use crate::litellm_pricing::LiteLlmPricing;
 use crate::mail::MailService;
 use crate::mail_api;
 use crate::news::NewsService;
@@ -45,6 +46,8 @@ pub struct AppState {
     pub store: Arc<Store>,
     pub app_token: Arc<String>,
     pub t3_upload_token: Option<Arc<String>>,
+    /// Prices T3 usage of LiteLLM aliases; `None` leaves it unpriced.
+    pub litellm_pricing: Option<Arc<LiteLlmPricing>>,
     pub stale_after: Duration,
     /// Timezone for server-side day and month boundaries (env LIOS_TZ).
     pub tz: Tz,
@@ -68,6 +71,7 @@ impl AppState {
             store,
             app_token: Arc::new(app_token),
             t3_upload_token: None,
+            litellm_pricing: None,
             stale_after,
             tz,
             http: reqwest::Client::new(),
@@ -87,6 +91,11 @@ impl AppState {
 
     pub fn with_t3_upload_token(mut self, token: Option<String>) -> Self {
         self.t3_upload_token = token.map(Arc::new);
+        self
+    }
+
+    pub fn with_litellm_pricing(mut self, pricing: Option<LiteLlmPricing>) -> Self {
+        self.litellm_pricing = pricing.map(Arc::new);
         self
     }
 

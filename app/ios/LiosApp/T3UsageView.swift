@@ -91,17 +91,23 @@ struct T3UsageSection: View {
                             Text(model.provider)
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
+                            if isEstimated(model) {
+                                Text("Estimated from LiteLLM rates")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
                         }
                         Spacer()
                         VStack(alignment: .trailing, spacing: 2) {
                             Text(compactTokens(model.tokens))
                                 .monospacedDigit()
                             Text(
-                                costText(
-                                    cost: model.costUsd,
-                                    unpricedTokens: model.unpricedTokens,
-                                    incomplete: (model.unpricedTokens ?? 0) > 0
-                                )
+                                (isEstimated(model) ? "≈ " : "")
+                                    + costText(
+                                        cost: model.costUsd,
+                                        unpricedTokens: model.unpricedTokens,
+                                        incomplete: (model.unpricedTokens ?? 0) > 0
+                                    )
                             )
                             .font(.caption)
                             .foregroundStyle(.secondary)
@@ -115,6 +121,11 @@ struct T3UsageSection: View {
         } footer: {
             Text("Estimated at API prices — not a subscription charge. Reasoning tokens are already part of output tokens.")
         }
+    }
+
+    /// Part of the model's cost comes from the server's LiteLLM rates, not from T3.
+    private func isEstimated(_ model: T3ModelUsage) -> Bool {
+        model.costSource == "litellm_estimated"
     }
 
     private func row(_ label: String, _ value: String) -> some View {

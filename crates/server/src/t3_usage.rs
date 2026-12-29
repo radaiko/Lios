@@ -30,6 +30,9 @@ pub struct T3Bucket {
     pub reasoning_tokens: u64,
     pub cost_usd: f64,
     pub unpriced_tokens: u64,
+    /// Computed from LiteLLM rates for usage T3 left unpriced; `cost_usd` and
+    /// `unpriced_tokens` keep what T3 reported.
+    pub estimated_cost_usd: Option<f64>,
 }
 
 #[derive(Debug)]
@@ -135,6 +138,7 @@ pub fn validate_upload(body: &Value) -> Result<ValidatedT3Upload, String> {
             reasoning_tokens: nonneg("reasoning_tokens", raw.reasoning_tokens)?,
             cost_usd: raw.cost_usd,
             unpriced_tokens: nonneg("unpriced_tokens", raw.unpriced_tokens)?,
+            estimated_cost_usd: None,
         });
     }
     Ok(ValidatedT3Upload {
@@ -156,10 +160,13 @@ fn row_tokens(row: &T3UsageRow) -> u64 {
         .saturating_add(row.output_tokens)
 }
 
+pub const COST_SOURCE_LITELLM: &str = "litellm_estimated";
+
 #[derive(Default)]
 struct ModelTotal {
     tokens: u64,
     cost_usd: f64,
+    estimated_cost_usd: Option<f64>,
     unpriced_tokens: u64,
 }
 
@@ -168,6 +175,7 @@ struct PeriodTotal {
     tokens: u64,
     output_tokens: u64,
     cost_usd: f64,
+    estimated_cost_usd: f64,
     unpriced_tokens: u64,
     models: BTreeMap<(String, String), ModelTotal>,
 }
@@ -177,15 +185,27 @@ impl PeriodTotal {
         let tokens = row_tokens(row);
         self.tokens = self.tokens.saturating_add(tokens);
         self.output_tokens = self.output_tokens.saturating_add(row.output_tokens);
-        self.cost_usd += row.cost_usd;
-        self.unpriced_tokens = self.unpriced_tokens.saturating_add(row.unpriced_tokens);
+        // An estimate replaces the unpriced tokens of its row.
+        let estimate = row.estimated_cost_usd;
+        let cost = row.cost_usd + estimate.unwrap_or(0.0);
+        let unpriced = if estimate.is_some() {
+            0
+        } else {
+            row.unpriced_tokens
+        };
+        self.cost_usd += cost;
+        self.estimated_cost_usd += estimate.unwrap_or(0.0);
+        self.unpriced_tokens = self.unpriced_tokens.saturating_add(unpriced);
         let model = self
             .models
             .entry((row.provider.clone(), row.model.clone()))
             .or_default();
         model.tokens = model.tokens.saturating_add(tokens);
-        model.cost_usd += row.cost_usd;
-        model.unpriced_tokens = model.unpriced_tokens.saturating_add(row.unpriced_tokens);
+        model.cost_usd += cost;
+        if let Some(estimate) = estimate {
+            *model.estimated_cost_usd.get_or_insert(0.0) += estimate;
+        }
+        model.unpriced_tokens = model.unpriced_tokens.saturating_add(unpriced);
     }
 }
 
@@ -209,13 +229,18 @@ fn period_json(rows: &[T3UsageRow], from: NaiveDate, to: NaiveDate) -> Value {
     let models: Vec<Value> = models
         .into_iter()
         .map(|((provider, model), values)| {
-            json!({
+            let mut entry = json!({
                 "provider": provider,
                 "model": model,
                 "tokens": values.tokens,
                 "cost_usd": round_cost(values.cost_usd),
                 "unpriced_tokens": values.unpriced_tokens,
-            })
+            });
+            if let Some(estimate) = values.estimated_cost_usd {
+                entry["cost_source"] = json!(COST_SOURCE_LITELLM);
+                entry["estimated_cost_usd"] = json!(round_cost(estimate));
+            }
+            entry
         })
         .collect();
     json!({
@@ -225,6 +250,7 @@ fn period_json(rows: &[T3UsageRow], from: NaiveDate, to: NaiveDate) -> Value {
         "total_tokens": total.tokens,
         "output_tokens": total.output_tokens,
         "cost_usd": round_cost(total.cost_usd),
+        "estimated_cost_usd": round_cost(total.estimated_cost_usd),
         "cost_incomplete": total.unpriced_tokens > 0,
         "unpriced_tokens": total.unpriced_tokens,
         "models": models,
@@ -360,6 +386,7 @@ mod tests {
                 reasoning_tokens: 7,
                 cost_usd: 0.25,
                 unpriced_tokens: 0,
+                estimated_cost_usd: None,
             }),
             30
         );

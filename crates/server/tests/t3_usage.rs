@@ -98,6 +98,7 @@ fn stored_bucket(day: &str, provider: &str, model: &str, tokens: u64, cost: f64)
         reasoning_tokens: 0,
         cost_usd: cost,
         unpriced_tokens: 0,
+        estimated_cost_usd: None,
     }
 }
 

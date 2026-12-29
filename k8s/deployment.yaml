@@ -84,6 +84,12 @@ spec:
                   name: lios-secret
                   key: LITELLM_API_KEY
                   optional: true
+            - name: LIOS_LITELLM_PRICING_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: lios-secret
+                  key: LIOS_LITELLM_PRICING_KEY
+                  optional: true
             - name: MAIL_MCP_URL
               valueFrom:
                 secretKeyRef:

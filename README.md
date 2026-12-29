@@ -53,6 +53,7 @@ Environment variables:
 | `LIOS_CODEX_USAGE_URL` | no | `https://chatgpt.com/backend-api/wham/usage` | Codex usage endpoint override (fixture/E2E runs) |
 | `LITELLM_BASE_URL` | no | — | LiteLLM proxy base URL; with `LITELLM_API_KEY`, per-day request/token counts are kept in history only (not shown in the Codex UI) |
 | `LITELLM_API_KEY` | no | — | dedicated key allowed to read `GET /user/daily/activity` |
+| `LIOS_LITELLM_PRICING_KEY` | no | — | read-only LiteLLM key allowed to call only `GET /model/info`; with `LITELLM_BASE_URL`, estimates the cost of T3 usage of `litellm/` models |
 | `LIOS_MAIL_ACCOUNTS` | no | — | comma list of account names on the mail MCP server; one activation (`mail:<account>`) each. Accounts can be added, switched off and removed in the app |
 | `MAIL_MCP_URL` | no | — | mail MCP server (Streamable HTTP); `/mcp` is added to a URL without a path |
 | `MAIL_MCP_TOKEN` | no | — | bearer token for it |
@@ -114,11 +115,13 @@ Endpoints (all except `/healthz` require `Authorization: Bearer <LIOS_...>`):
   `{"machine", "since_day", "until_day", "buckets": [{"day", "provider", "model", "uncached_input_tokens", "cached_input_tokens", "cache_creation_tokens", "output_tokens", "reasoning_tokens", "cost_usd", "unpriced_tokens"}]}`.
   Replaces that machine's rows in the inclusive day range atomically and records its
   last upload time; other machines stay untouched. Reasoning tokens are already part
-  of output tokens and are never added to totals.
+  of output tokens and are never added to totals. With `LIOS_LITELLM_PRICING_KEY`,
+  usage of `litellm/` models that T3 left unpriced gets an estimated cost (see below).
 - `GET /v1/t3-usage` — app token; `periods` for `today`, `7_days` and `30_days` (UTC,
   ending today), each with total `tokens`, `output_tokens`, `cost_usd`,
   `cost_incomplete` when unpriced tokens are present, and `models` sorted by cost
-  descending; `machines` lists each machine with `last_uploaded_at` and `stale` after
+  descending; `estimated_cost_usd` is the part of `cost_usd` estimated from LiteLLM
+  rates, and a model with such a part has `cost_source: "litellm_estimated"`; `machines` lists each machine with `last_uploaded_at` and `stale` after
   one hour without an upload. Empty when no machine ever uploaded.
 - `GET /v1/health/latest` — latest weight with its measurement time, changes for
   `today` / `7_days` / `30_days` / `longer` (each `delta`, `from`, `to` or `null` when
@@ -389,7 +392,16 @@ output instead of running `t3` (it must carry valid `sinceDay`/`untilDay`), and
 a short message, while malformed records only print a warning. Uploads refuse HTTP
 redirects (so the bearer token is never forwarded) and require HTTP 200 with an
 `accepted` count matching the buckets sent. Cost is an estimate at API list prices, not
-a subscription charge; periods with unpriced tokens are marked incomplete. A machine
+a subscription charge; periods with unpriced tokens are marked incomplete.
+
+T3 has no prices for LiteLLM aliases such as `litellm/deepseek-cheap`. With
+`LIOS_LITELLM_PRICING_KEY` and `LITELLM_BASE_URL` set, the server reads the alias's rates
+from LiteLLM's `GET /model/info` (cached for one hour) when an upload contains such usage,
+and marks the result as an estimate. An alias without input and output rates (for example
+an auto router) and any failed request leave the usage unpriced; the upload still succeeds.
+The rates are those at upload time, so each upload reprices its whole day range: with the
+default collector, the last 7 days follow the current rates and older days keep theirs.
+Days uploaded before this was set up stay unpriced until they are uploaded again. A machine
 whose last upload is older than an hour is shown as stale.
 
 The database tables are `t3_usage_buckets` and `t3_usage_machines`; like the rest of
