@@ -555,7 +555,9 @@ flagged with the machine name and last upload time. The section stays hidden whe
 machine has uploaded or the server answers 404, and a failed T3 refresh keeps the last
 loaded values marked as not current without affecting the rest of the tab. The Hermes
 usage section works the same, but stays with a note while no machine has uploaded; it is
-hidden only when the server answers 404. Missing
+hidden only when the server answers 404. When both have uploads, a Total usage section
+above them adds the two up in the app, one row per model (`litellm/x` and `x` are one
+model). Missing
 values are shown as "—", never 0.
 
 ## License

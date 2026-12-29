@@ -108,6 +108,16 @@ struct AIUsageView: View {
                     }
                 }
 
+                // With one source only, the total would repeat its section.
+                if let t3Usage = model.t3Usage, !(t3Usage.machines ?? []).isEmpty,
+                    let hermesUsage = model.hermesUsage, !(hermesUsage.machines ?? []).isEmpty
+                {
+                    PushedUsageSection(
+                        title: "Total usage",
+                        response: .total(t3: t3Usage, hermes: hermesUsage),
+                        refreshError: model.t3ErrorText ?? model.hermesErrorText)
+                }
+
                 if let t3Usage = model.t3Usage, !(t3Usage.machines ?? []).isEmpty {
                     PushedUsageSection(
                         title: "T3 usage", response: t3Usage, refreshError: model.t3ErrorText)

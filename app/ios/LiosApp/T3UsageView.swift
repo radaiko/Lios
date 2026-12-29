@@ -3,7 +3,7 @@ import SwiftUI
 /// Token usage pushed by machines (T3 Code, Hermes Agent), shown below the
 /// subscription limits on the AI Usage tab.
 struct PushedUsageSection: View {
-    /// "T3 usage" or "Hermes usage".
+    /// "Total usage", "T3 usage" or "Hermes usage".
     let title: String
     let response: T3UsageResponse
     let refreshError: String?
