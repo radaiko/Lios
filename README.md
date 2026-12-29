@@ -418,7 +418,7 @@ history is not changed.
 
 ### Hermes Agent usage
 
-The AI Usage tab shows the token usage of Hermes Agent hosts in the usage section, alongside T3.
+The AI Usage tab shows the token usage of Hermes Agent hosts on its Cost and Tokens pages, alongside T3.
 
 1. Set `LIOS_HERMES_UPLOAD_TOKEN` in the server secret (same rules as the T3 token).
 2. On each Hermes host, as the user that runs Hermes, copy `scripts/lios-hermes-usage.py`
@@ -535,36 +535,42 @@ week with the single readings faded. There is no comparison before a week of dat
 verdict when the last upload is stale; missing values are shown as "—", never 0. Days and
 nights follow the phone's timezone (`GET /v1/health/latest?tz=`).
 
-The AI Usage tab answers which of Claude and Codex to use. On top is one sentence of advice, when there is something
-to act on, a short line on the pace needed to reach the reset, and a compact graph of both weekly
-limits: the horizontal axis is how far each one is through its own week (they reset on different
-days), so both share one "safe pace" line. A solid line is the stored history of this week, a
-dashed one the projection at the average pace since the week started. Below are the session
-(5-hour) limits in tight rows with a mark for the time gone.
+The AI Usage tab has three pages behind a segmented control: Limits, Cost and Tokens. Refresh
+alerts show on every page, and pull to refresh works on every page.
 
-There is no projection during the first tenth of a window, and values that are not current
-take no part in the recommendation. A null `recommendation` means nothing to act on. Per-model
-weekly windows show only when reached or about to be. Missing values are never shown as 0% or
-100%. `GET /v1/ai-usage/latest` carries all of this in `overview`.
+Limits answers which of Claude and Codex to use. On top is one sentence of advice, when there
+is something to act on, and a short pace line. Below, each provider (Claude, Codex) has a header
+and a compact card per window (Session, Weekly and any per-model extras): the remaining
+percentage, the verdict, a bar filled to the remaining share in the provider's colour with a
+marker for the time remaining, and a reset countdown. The weekly graph and the "Week resets"
+line are in a collapsed "Week trend" disclosure. There is no projection during the first tenth
+of a window, and values that are not current take no part in the recommendation. A null
+`recommendation` means nothing to act on. Per-model weekly windows show only when reached or
+about to be. Missing values are never shown as 0% or 100%. `GET /v1/ai-usage/latest` carries
+all of this in `overview`. One Connectors section holds all connectors: OpenRouter always, and
+Claude or Codex only when something is wrong. Each shows its name, status badge and, for
+OpenRouter, the balance with the days it lasts at recent spend; request counts and activity
+notes sit behind a disclosure and request counts show only when a management key is set. A
+non-OK connector shows its last good time, its Connect/Reconnect button and a collapsible
+Details with the last attempt and error; its values are greyed. A connector that is off or
+not connected is not in the graph.
 
-One Connectors section holds all connectors: OpenRouter always, and Claude or Codex only when
-something is wrong. Each shows its name, status badge and, for OpenRouter, the balance with
-the days it lasts at recent spend; request counts and activity notes sit behind a disclosure
-and request counts show only when a management key is set. A non-OK connector shows its last
-good time, its Connect/Reconnect button and a collapsible Details with the last attempt and
-error; its values are greyed. A connector that is off or not connected is not in the graph.
-
-Below that is one usage section with a segmented Total | T3 | Hermes switcher (when more than
-one source has data) and a shared Today / 7 days / 30 days picker. It shows token totals,
-output tokens, estimated cost at API prices (not a subscription charge; ≈ marks an estimate)
-and up to five model rows, with a button for the rest. A source has data when its response has
-machines. Total is offered only when both T3 and Hermes have data and were loaded for the same
-day; with a single source the switcher is hidden and the section header names the source.
-Stale machines are flagged with the machine name and last upload time (more than one behind a
-disclosure); a failed refresh keeps the last loaded values with per-source errors in
-collapsible details. The section is hidden when both responses are 404; a source that answered
-with no machines shows "No machine has uploaded yet.", and a period with no usage shows an
-empty state without hiding the switcher. Missing values are shown as "—", never 0.
+Cost and Tokens share the Today / 7 days / 30 days period picker and the Total | T3 | Hermes
+source switcher (shown when more than one source has data). Cost has the estimated total at
+API prices, not a subscription charge, with ranked model rows by cost; Tokens shows the token
+total, the output token count and ranked model rows by tokens. On Total, one row each for T3
+and Hermes shows its value, its share and the other metric. Model rows show the provider/source
+caption and share of the known total, with a thin provider-coloured bar (anthropic orange,
+openai blue, otherwise teal); the Cost page marks a LiteLLM estimate with "≈" and shows "—"
+when there is no cost. Up to five model rows are shown, with a button for the rest. A source
+has data when its response has machines. Total is offered only when both T3 and Hermes have
+data and were loaded for the same day; with a single source the switcher is hidden and the
+section header names the source. Stale machines are flagged with the machine name and last
+upload time (more than one behind a disclosure); a failed refresh keeps the last loaded values
+with per-source errors in collapsible details. The section is hidden when both responses are
+404; a source that answered with no machines shows "No machine has uploaded yet.", and a
+period with no usage shows an empty state without hiding the switcher. Missing values are
+shown as "—", never 0.
 
 ## License
 

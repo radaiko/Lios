@@ -56,99 +56,142 @@ final class UsageModel: ObservableObject {
     }
 }
 
+enum AIUsagePage: String, CaseIterable, Identifiable {
+    case limits
+    case cost
+    case tokens
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .limits: return "Limits"
+        case .cost: return "Cost"
+        case .tokens: return "Tokens"
+        }
+    }
+}
+
 struct AIUsageView: View {
     @StateObject private var model = UsageModel()
     @State private var clock = Date()
+    @State private var page: AIUsagePage = .limits
+    @State private var usagePeriod = "today"
+    @State private var chosenUsageSource: UsageSource?
 
     var body: some View {
         NavigationStack {
-            List {
-                if let errorText = model.errorText {
-                    Section {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Label {
-                                Text("Could not refresh")
-                            } icon: {
-                                Image(systemName: "exclamationmark.triangle.fill")
-                            }
-                            .font(.footnote)
-                            .foregroundStyle(.orange)
-                            DisclosureGroup("Details") {
-                                Text(errorText)
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-                            .font(.caption)
-                        }
-                        .listRowInsets(EdgeInsets(top: 5, leading: 16, bottom: 5, trailing: 16))
+            VStack(spacing: 0) {
+                Picker("Page", selection: $page) {
+                    ForEach(AIUsagePage.allCases) { item in
+                        Text(item.title).tag(item)
                     }
                 }
+                .pickerStyle(.segmented)
+                .padding(.horizontal, 16)
+                .padding(.top, 8)
+                .padding(.bottom, 4)
 
-                if let response = model.response {
-                    if response.sources.isEmpty {
+                List {
+                    if let errorText = model.errorText {
+                        refreshAlertSection(errorText)
+                    }
+
+                    if model.response == nil && !model.isLoading {
                         Section {
-                            Text("All AI connectors are turned off in Settings.")
+                            Text("No data yet. Set the server URL and token in Settings, then pull to refresh.")
                                 .font(.footnote)
                                 .foregroundStyle(.secondary)
                         }
                     }
 
-                    let statuses = Dictionary(
-                        uniqueKeysWithValues: response.sources.map {
-                            ($0.provider, effectiveStatus($0, response: response))
-                        })
-
-                    OverviewSections(overview: response.overview, statuses: statuses)
-
-                    // Claude and Codex are in the overview; they need their own
-                    // row only when something is wrong. OpenRouter is always shown.
-                    let connectorSources = response.sources.filter { source in
-                        let status = statuses[source.provider] ?? source.status
-                        return source.provider == "openrouter" || status != "ok"
-                    }
-                    if !connectorSources.isEmpty {
-                        Section {
-                            ForEach(connectorSources) { source in
-                                SourceSection(
-                                    source: source,
-                                    status: statuses[source.provider] ?? source.status,
-                                    onRefresh: { Task { await model.load() } }
-                                )
-                                .listRowInsets(
-                                    EdgeInsets(top: 5, leading: 16, bottom: 5, trailing: 16))
-                            }
-                        } header: {
-                            Text("Connectors")
-                        }
-                    }
-                } else if !model.isLoading {
-                    Section {
-                        Text("No data yet. Set the server URL and token in Settings, then pull to refresh.")
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
+                    if page == .limits {
+                        limitsContent
+                    } else {
+                        PushedUsagePage(
+                            metric: page == .cost ? .cost : .tokens,
+                            t3Usage: model.t3Usage,
+                            hermesUsage: model.hermesUsage,
+                            t3Error: model.t3ErrorText,
+                            hermesError: model.hermesErrorText,
+                            period: $usagePeriod,
+                            chosenSource: $chosenUsageSource
+                        )
                     }
                 }
-
-                // Both 404: no section at all. One response with no machines keeps
-                // its "No machine has uploaded yet." note.
-                if model.t3Usage != nil || model.hermesUsage != nil {
-                    PushedUsageSection(
-                        t3Usage: model.t3Usage,
-                        hermesUsage: model.hermesUsage,
-                        t3Error: model.t3ErrorText,
-                        hermesError: model.hermesErrorText)
+                .listSectionSpacing(.compact)
+                .refreshable {
+                    await model.load()
                 }
             }
-            .listSectionSpacing(.compact)
             .toolbar(.hidden, for: .navigationBar)
-            .refreshable {
-                await model.load()
-            }
             .task {
                 await model.load()
             }
             .onReceive(Timer.publish(every: 15, on: .main, in: .common).autoconnect()) { _ in
                 clock = Date()
+            }
+        }
+    }
+
+    private func refreshAlertSection(_ errorText: String) -> some View {
+        Section {
+            VStack(alignment: .leading, spacing: 2) {
+                Label {
+                    Text("Could not refresh")
+                } icon: {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                }
+                .font(.footnote)
+                .foregroundStyle(.orange)
+                DisclosureGroup("Details") {
+                    Text(errorText)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .font(.caption)
+            }
+            .listRowInsets(EdgeInsets(top: 5, leading: 16, bottom: 5, trailing: 16))
+        }
+    }
+
+    @ViewBuilder
+    private var limitsContent: some View {
+        if let response = model.response {
+            if response.sources.isEmpty {
+                Section {
+                    Text("All AI connectors are turned off in Settings.")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            let statuses = Dictionary(
+                uniqueKeysWithValues: response.sources.map {
+                    ($0.provider, effectiveStatus($0, response: response))
+                })
+
+            OverviewSections(overview: response.overview, statuses: statuses, now: clock)
+
+            // Claude and Codex are in the overview; they need their own
+            // row only when something is wrong. OpenRouter is always shown.
+            let connectorSources = response.sources.filter { source in
+                let status = statuses[source.provider] ?? source.status
+                return source.provider == "openrouter" || status != "ok"
+            }
+            if !connectorSources.isEmpty {
+                Section {
+                    ForEach(connectorSources) { source in
+                        SourceSection(
+                            source: source,
+                            status: statuses[source.provider] ?? source.status,
+                            onRefresh: { Task { await model.load() } }
+                        )
+                        .listRowInsets(EdgeInsets(top: 5, leading: 16, bottom: 5, trailing: 16))
+                    }
+                } header: {
+                    Text("Connectors")
+                }
             }
         }
     }
