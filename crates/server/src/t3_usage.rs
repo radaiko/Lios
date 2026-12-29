@@ -1,7 +1,7 @@
 //! Validation and aggregation for T3 Code token usage pushed by developer machines.
 
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use chrono::{DateTime, NaiveDate, Utc};
 use serde::Deserialize;
@@ -127,6 +127,7 @@ pub fn validate_upload(body: &Value) -> Result<ValidatedT3Upload, String> {
             "T3 usage day range must not exceed {MAX_RANGE_DAYS} days inclusive"
         ));
     }
+    let mut seen = HashSet::new();
     let mut buckets = Vec::with_capacity(request.buckets.len());
     for raw in request.buckets {
         let day = parse_day("bucket day", &raw.day)?;
@@ -137,6 +138,10 @@ pub fn validate_upload(body: &Value) -> Result<ValidatedT3Upload, String> {
         let model = validate_name("model", &raw.model)?;
         if !raw.cost_usd.is_finite() || raw.cost_usd < 0.0 {
             return Err("cost_usd must be a finite number >= 0".to_string());
+        }
+        // Only one of two would be stored, after both had taken a share of a spend.
+        if !seen.insert((raw.day.clone(), provider.clone(), model.clone())) {
+            return Err("duplicate bucket in one upload".to_string());
         }
         buckets.push(T3Bucket {
             day: day.format("%Y-%m-%d").to_string(),
@@ -402,6 +407,15 @@ mod tests {
         let mut too_long = at_max.clone();
         too_long["until_day"] = json!("2030-02-05");
         assert!(validate_upload(&too_long).is_err());
+    }
+
+    #[test]
+    fn validate_rejects_a_bucket_sent_twice() {
+        let twice = body(vec![
+            bucket("2030-01-02", "pi", "litellm/x", 0.0, 10),
+            bucket("2030-01-02", "pi", " litellm/x", 0.0, 10),
+        ]);
+        assert!(validate_upload(&twice).is_err());
     }
 
     #[test]

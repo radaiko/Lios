@@ -256,14 +256,16 @@ async fn without_a_day_group_or_key_the_usage_stays_unpriced() {
         activity_day(&day(2), "auto-cloud", &[(hash('c'), json!(1.0))]),
         activity_day(&day(3), "auto-cloud", &[(hash('a'), Value::Null)]),
         activity_day(&day(4), "auto-cloud", &[(hash('a'), json!("1.0"))]),
+        // Not a full hash, though it starts with a configured prefix.
+        activity_day(&day(5), "auto-cloud", &[("a".repeat(12), json!(1.0))]),
     ])
     .await;
-    let buckets: Vec<Value> = (0..5)
+    let buckets: Vec<Value> = (0..6)
         .map(|back| t3(&day(back), "litellm/auto-cloud", 100))
         .collect();
     let period = upload(&app, T3, "box", buckets).await;
     assert_eq!(period["cost_usd"], 0.0);
-    assert_eq!(period["unpriced_tokens"], 500);
+    assert_eq!(period["unpriced_tokens"], 600);
     assert_eq!(period["cost_incomplete"], true);
     assert!(period["models"][0].get("cost_source").is_none());
 }

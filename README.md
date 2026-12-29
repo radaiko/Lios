@@ -115,6 +115,7 @@ Endpoints (all except `/healthz` require `Authorization: Bearer <LIOS_...>`):
   `deleted` and `last_uploaded_at`.
 - `POST /v1/t3-usage` — upload token only (`LIOS_T3_UPLOAD_TOKEN`); body
   `{"machine", "since_day", "until_day", "buckets": [{"day", "provider", "model", "uncached_input_tokens", "cached_input_tokens", "cache_creation_tokens", "output_tokens", "reasoning_tokens", "cost_usd", "unpriced_tokens"}]}`.
+  One bucket per day, provider and model.
   Replaces that machine's rows in the inclusive day range atomically and records its
   last upload time; other machines stay untouched. Reasoning tokens are already part
   of output tokens and are never added to totals. With `LIOS_LITELLM_PRICING_KEY`,

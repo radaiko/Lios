@@ -176,6 +176,9 @@ impl LiteLlmSpend {
     }
 
     async fn activity(&self, from: &str, to: &str) -> Option<std::sync::Arc<Activity>> {
+        // The lock is not held while fetching: uploads that queued for a slow LiteLLM
+        // one after another would outlast the collectors' timeout.
+        let range = (from.to_string(), to.to_string());
         let mut cache = self.cache.lock().await;
         let ttl = self.ttl;
         cache.retain(|_, (at, activity)| {
@@ -185,10 +188,10 @@ impl LiteLlmSpend {
             };
             at.elapsed() < ttl
         });
-        let range = (from.to_string(), to.to_string());
         if let Some((_, activity)) = cache.get(&range) {
             return activity.clone();
         }
+        drop(cache);
         let fetched = tokio::time::timeout(TIMEOUT, self.fetch(from, to))
             .await
             .unwrap_or_else(|_| Err(format!("{LABEL}: timed out")));
@@ -199,7 +202,10 @@ impl LiteLlmSpend {
                 None
             }
         };
-        cache.insert(range, (Instant::now(), activity.clone()));
+        self.cache
+            .lock()
+            .await
+            .insert(range, (Instant::now(), activity.clone()));
         activity
     }
 
@@ -222,14 +228,13 @@ impl LiteLlmSpend {
     }
 }
 
+fn is_hash(value: &str) -> bool {
+    value.len() == HASH_LEN && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 /// The first 12 characters of the hashes, for the operator to fill the mapping with.
-/// Anything that is not a full hash is not printed.
 fn short_hashes(group: &KeySpend) -> String {
-    let hashes: BTreeSet<&str> = group
-        .keys()
-        .filter(|h| h.len() == HASH_LEN && h.bytes().all(|b| b.is_ascii_hexdigit()))
-        .map(|h| &h[..MIN_PREFIX_LEN])
-        .collect();
+    let hashes: BTreeSet<&str> = group.keys().map(|h| &h[..MIN_PREFIX_LEN]).collect();
     if hashes.is_empty() {
         return "none".to_string();
     }
@@ -258,7 +263,8 @@ fn add_page(activity: &mut Activity, body: &Value) -> Result<bool, String> {
             let Some(breakdown) = group.get("api_key_breakdown").and_then(Value::as_object) else {
                 continue;
             };
-            for (hash, entry) in breakdown {
+            // Only a full hash can be matched to a configured prefix.
+            for (hash, entry) in breakdown.iter().filter(|(hash, _)| is_hash(hash)) {
                 let spend = entry
                     .pointer("/metrics/spend")
                     .and_then(Value::as_f64)
