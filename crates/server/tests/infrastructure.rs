@@ -1155,6 +1155,7 @@ async fn the_truenas_key_waits_for_a_real_websocket() {
         "Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: wrong\r\n"
             .to_string(),
         format!("Connection: keep-alive\r\nUpgrade: websocket\r\n{accept}"),
+        format!("Connection: Upgrade\r\nUpgrade: websocket\r\nUpgrade: h2c\r\n{accept}"),
         format!(
             "Connection: Upgrade\r\nUpgrade: websocket\r\n{accept}Sec-WebSocket-Extensions: permessage-deflate\r\n"
         ),

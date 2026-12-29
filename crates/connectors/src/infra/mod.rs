@@ -184,12 +184,14 @@ impl<'a> Client<'a> {
             (Some(value), None) => value.to_str().ok(),
             _ => None,
         };
+        let mut upgrades = headers.get_all("Upgrade").iter();
+        let upgrade = match (upgrades.next(), upgrades.next()) {
+            (Some(value), None) => value.to_str().ok(),
+            _ => None,
+        };
         let expected = derive_accept_key(key.as_bytes());
         let accepted = connection_upgrade
-            && headers
-                .get("Upgrade")
-                .and_then(|v| v.to_str().ok())
-                .is_some_and(|v| v.eq_ignore_ascii_case("websocket"))
+            && upgrade.is_some_and(|v| v.eq_ignore_ascii_case("websocket"))
             && accept == Some(expected.as_str())
             && !headers.contains_key("Sec-WebSocket-Extensions")
             && !headers.contains_key("Sec-WebSocket-Protocol");
